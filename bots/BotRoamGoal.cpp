@@ -22,7 +22,8 @@ LTFLOAT BotRoamGoal::GetBid()
 {
     // a Stalker's run for spears in a fight outbids the attack (AttackSeeEnemy 60); feeding the attack on a
     // target out of sight (AttackOther 30)
-    if (BotMgr_AmmoRunWanted(GetAIPtr()))
+    // (as does a Predalien pouncing away from a fight it would lose: bots.cfg pounceaway)
+    if (BotMgr_AmmoRunWanted(GetAIPtr()) || BotMgr_RetreatWanted(GetAIPtr()))
         return 65.0f;
     // ... and a facehugger with no victim keeps moving instead of the attack's 5-12 s wait (BotMgr_HugRoam), as does a
     // bot whose target has just died (BotMgr_KillMove, bots.cfg killmove)
@@ -51,7 +52,8 @@ void BotRoamGoal::Start()
     m_fRetryTime = 0.0f;
     // back from a glance (at most 2 s away): go on to the same place, as a person would
     const LTFLOAT now = g_pLTServer->GetTime();
-    if (BotMgr_HearSteps() && m_bHasLastDest && now - m_fEndTime < 2.0f && m_Follow.Set(m_vLastDest))
+    if (BotMgr_HearSteps() && m_bHasLastDest && now - m_fEndTime < 2.0f && !BotMgr_RetreatWanted(GetAIPtr()) &&
+        m_Follow.Set(m_vLastDest))
     {
         m_fGiveUpTime += now - m_fEndTime;
         return;
@@ -178,6 +180,14 @@ void BotRoamGoal::PickDestination()
     if (BotMgr_HideDest(GetAIPtr(), &hide) && m_Follow.Set(hide))
     {
         m_fGiveUpTime = now + 10.0f + (hide - p).Mag() / 150.0f;
+        return;
+    }
+
+    // a Predalien leaving a fight it would lose (bots.cfg pounceaway)
+    LTVector away;
+    if (BotMgr_RetreatDest(GetAIPtr(), &away) && m_Follow.Set(away))
+    {
+        m_fGiveUpTime = now + 10.0f + (away - p).Mag() / 150.0f;
         return;
     }
 

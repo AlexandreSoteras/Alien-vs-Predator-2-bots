@@ -16,6 +16,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
 endif()
 
 set(GAME "${CMAKE_SOURCE_DIR}/game")
+set(OBJECT_SOURCE_LIST "${CMAKE_SOURCE_DIR}/object_sources.txt")
 set(AVP2 "${GAME}/AVP2")
 set(LS   "${GAME}/LT2/lithshared")       # Monolith's headers (and WONAPI source)
 set(LSS  "${GAME}/LT2/lithshared_src")   # library sources (see PROVENANCE.txt)
@@ -88,7 +89,7 @@ target_compile_definitions(WONAPI PRIVATE NDEBUG _MBCS _LIB __WON_MASTER_CPP_BUI
 
 # --- object.lto ---------------------------------------------------------------
 # Source list = every .cpp of Monolith's ObjectDLL/Object.dsp ("Win32 Final").
-file(STRINGS "${CMAKE_SOURCE_DIR}/object_sources.txt" OBJECT_SOURCES)
+file(STRINGS "${OBJECT_SOURCE_LIST}" OBJECT_SOURCES)
 list(TRANSFORM OBJECT_SOURCES PREPEND "${AVP2}/")
 
 add_library(object SHARED ${OBJECT_SOURCES})

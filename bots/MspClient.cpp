@@ -118,6 +118,7 @@ bool DecodeOne(uint8* d)
 }
 } // namespace
 
+
 bool Msp_LoadKey()
 {
     if (g_mspKeyState)

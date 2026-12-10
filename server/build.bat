@@ -17,16 +17,18 @@ set "CMAKE=%VSPATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake
 if not exist "%CMAKE%" (echo CMake not found at "%CMAKE%" & exit /b 1)
 set VSLANG=1033
 
-if /i not "%~1"=="fast" if exist "%ROOT%build" rmdir /s /q "%ROOT%build"
+set "B=build" & set "O=out" & set "EXTRA="
 
-"%CMAKE%" -S "%ROOT%." -B "%ROOT%build" -G "Visual Studio 17 2022" -A Win32 || exit /b 1
-"%CMAKE%" --build "%ROOT%build" --config Release --target object -- -v:m -nologo || exit /b 1
+if /i not "%~1"=="fast" if exist "%ROOT%%B%" rmdir /s /q "%ROOT%%B%"
 
-if not exist "%ROOT%out" mkdir "%ROOT%out"
-copy /y "%ROOT%build\Release\object.lto" "%ROOT%out\" >nul || exit /b 1
-copy /y "%ROOT%build\Release\object.pdb" "%ROOT%out\" >nul
-copy /y "%ROOT%build\Release\object.map" "%ROOT%out\" >nul
+"%CMAKE%" -S "%ROOT%." -B "%ROOT%%B%" -G "Visual Studio 17 2022" -A Win32 %EXTRA% || exit /b 1
+"%CMAKE%" --build "%ROOT%%B%" --config Release --target object -- -v:m -nologo || exit /b 1
+
+if not exist "%ROOT%%O%" mkdir "%ROOT%%O%"
+copy /y "%ROOT%%B%\Release\object.lto" "%ROOT%%O%\" >nul || exit /b 1
+copy /y "%ROOT%%B%\Release\object.pdb" "%ROOT%%O%\" >nul
+copy /y "%ROOT%%B%\Release\object.map" "%ROOT%%O%\" >nul
 echo.
-echo Built "%ROOT%out\object.lto"
-for %%f in ("%ROOT%out\object.lto") do echo   %%~zf bytes
+echo Built "%ROOT%%O%\object.lto"
+for %%f in ("%ROOT%%O%\object.lto") do echo   %%~zf bytes
 endlocal

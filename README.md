@@ -24,6 +24,10 @@ Then, if you want, edit `botnav\bots.cfg`: for example `fill = 8` keeps the serv
 
 Players need nothing: they join with their normal game.
 
+## Primal Hunt
+
+A Primal Hunt server with the bots already runs on our side: look for the Team Deathmatch server with "Bots" in its name in the Primal Hunt server browser. The Primal Hunt version of the bots will be released here in 2027, when the Primal Hunt Master Server Patch 1.2 is out.
+
 ## Commands
 
 The bot commands work in three places:

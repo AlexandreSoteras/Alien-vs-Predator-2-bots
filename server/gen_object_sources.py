@@ -12,7 +12,8 @@ import re
 import sys
 
 root, out = sys.argv[1], sys.argv[2]
-dsp = open(os.path.join(root, "ObjectDLL", "Object.dsp"), encoding="latin-1").read().replace("\r", "")
+dsp_name = "Object.dsp"
+dsp = open(os.path.join(root, "ObjectDLL", dsp_name), encoding="latin-1").read().replace("\r", "")
 
 disk = {}
 for d in ("ObjectDLL", "Shared"):

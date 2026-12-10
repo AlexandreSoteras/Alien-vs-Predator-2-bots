@@ -88,6 +88,12 @@ bool BotMgr_WeaponUsable(HOBJECT hAI, const char* szWeapon);
 bool BotMgr_PredAmmoBot(HOBJECT hAI);
 // The melee weapon a bot switches to (AttackGoal::Melee); def = the AI template's.
 const char* BotMgr_MeleeWeapon(HOBJECT hAI, const char* def);
+// The squared distance at which a bot enters (bExit: leaves) its melee attack; fDist = the AI template's. Further for
+// a Predator bot whose target lies in a net (bots.cfg netplay).
+float BotMgr_MeleeDistSqr(HOBJECT hAI, float fDist, bool bExit);
+// CAI::IsTargetVisibleFromWeapon: how far (squared) the AI looks for its target from its weapon; fRangeSqr = its
+// barrel's. Further for a bot's net gun and remote bombs, whose projectiles fly beyond it (bots.cfg netplay, hotbomb).
+float BotMgr_ProjRangeSqr(HOBJECT hAI, float fRangeSqr);
 // FindStartPoint: adds the live bots' distances to a start point (as players count), returns how many.
 // While a bot spawns, a start point cut off for its species gets a nearest distance of -1 (never picked
 // when another point is available).
@@ -101,6 +107,15 @@ void BotMgr_PounceHit(CCharacter* pBot, HOBJECT hTouched, DamageStruct& damage);
 // A bot's melee strike (hook 'botmeleepath'): a unit path, as a player's, so the barrel spread applies (the AI's
 // target-length path made all 6 claw vectors converge; bots.cfg clawspread).
 void BotMgr_MeleePath(HOBJECT hAI, LTVector& vPath);
+// bots.cfg nofear (hook 'botnofear'): true for a bot, which then never gets the single-player AI's damage fear.
+bool BotMgr_NoFear(HOBJECT hAI);
+// bots.cfg hurtswitch (hook 'bothurt', AICombatGoal::FindNewTarget): HurtSwitch = this is a bot and the players' rule
+// replaces the AI's; HurtTarget = the enemy that has just hurt the bot when it should turn on it (with where it is),
+// else LTNULL. Each hit is looked at once.
+bool BotMgr_HurtSwitch(HOBJECT hAI);
+HOBJECT BotMgr_HurtTarget(CAI* pAI, LTVector* pPos);
+// bots.cfg spawnwatch (hook 'botspawnwatch'): true when a bot's sight must pass over hChar (spawn-protected).
+bool BotMgr_SpawnWatch(HOBJECT hAI, HOBJECT hChar);
 // May a bot fire at a cloaked target it does not fully see yet (AttackGoal::FireOnTarget)?
 bool BotMgr_CanShootCloaked(HOBJECT hAI, HOBJECT hTarget);
 // sight rate multiplier of a bot for a cloaked Predator (players' eyes); < 0 = keep the AI's own rule
@@ -119,6 +134,12 @@ bool BotMgr_AimError(HOBJECT hShooter, HOBJECT hTarget, const LTVector& vFirePos
 // character closer to the bot than the ammo's blast radius (+ 32): no shot (hook 'botsplash'; log SPLASHHOLD).
 bool BotMgr_SplashSafe(HOBJECT hShooter, const LTVector& vFirePos, const LTVector& vPath);
 LTFLOAT BotMgr_DamageScale();  // bots.cfg 'damage': bots' weapon damage relative to players' (default 1)
+// Shot intervals a new burst's first shot is behind (hook 'botburststart'; bots.cfg burstfix: 1.25, off: 1).
+LTFLOAT BotMgr_BurstLead();
+// False once a burst's target has been out of sight 0.3 s: the burst ends (hook 'botburstsight'; bots.cfg burstsight).
+bool BotMgr_BurstSighted(HOBJECT hAI);
+// a bot in a fire action without a target for 1.5 s: the action ends (hook botfirestale)
+bool BotMgr_FireStale(HOBJECT hAI);
 // A player's client claims a vector-weapon hit on hTarget, which it saw at vTargetPos (MID_WEAPON_HIT): true when
 // hTarget is a live bot near that position, so the hit is applied as on a player (hook botweaponhit).
 bool BotMgr_ValidateHit(HOBJECT hShooter, HOBJECT hTarget, const LTVector& vTargetPos, const LTVector& vFirePos);
@@ -149,6 +170,13 @@ bool BotMgr_PounceTouchIgnored(CharacterMovement* pMovement, CollisionInfo* pInf
 class CAIPathWaypoint;
 bool BotMgr_TravelPounce(CAI* pAI, const CAIPathWaypoint& current, CAIPath& path);
 bool BotMgr_TravelPounceLaunch(CAI* pAI);
+// A Predalien bot pouncing away from a fight it would lose (bots.cfg pounceaway): BotRoam outbids the attack
+// (BotMgr_RetreatWanted) and goes to a place away from that enemy (BotMgr_RetreatDest).
+bool BotMgr_RetreatWanted(CAI* pAI);
+bool BotMgr_RetreatDest(CAI* pAI, LTVector* pDest);
+// Fire from a ladder (bots.cfg ladderfire; hook 'ladderfire', AIActionLadderTo::Update): a Marine or Predator bot
+// climbing a ladder aims and fires at its target in sight, as players do (the ladder action cannot be interrupted).
+void BotMgr_LadderFire(CAI* pAI);
 // Facehugger bots (bots.cfg huglike, hook 'bothugrule'): BotMgr_HugRule says whether this AI leaps by the players'
 // rule (a bot facehugger), BotMgr_HugNow whether to leap now (as BotMgr_PounceNow), BotMgr_HugStarted starts the
 // cooldown; BotMgr_HugRoam: a bot facehugger without a victim keeps moving (BotRoam outbids the attack's wait).
@@ -294,6 +322,9 @@ int BotMgr_EvacCount(int role);
 int BotMgr_EvacAlive(int role);
 int BotMgr_EvacInZone();
 void BotMgr_EvacStart();
+// Overrun shares the four above with Evac (hooks 'ovrcount', 'ovrbotstart', 'ovrround', 'ovralive', 'ovrend');
+// at a round's end the winning team's bots with lives left score like its players (hook 'ovrscore').
+void BotMgr_OverrunRoundEnd(bool defendersWin);
 
 // Server list ('listbots' option): how many bots the GameSpy replies count as players (at most
 // maxPlayers - 1 - humans, so the server never looks full to a person), and their names and races.
