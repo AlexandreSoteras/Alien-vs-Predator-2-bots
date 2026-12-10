@@ -15,7 +15,15 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "object.lto must be 32-bit: configure with -A Win32")
 endif()
 
-set(GAME "${CMAKE_SOURCE_DIR}/game")
+# -DPRIMAL_HUNT=ON builds Primal Hunt's server object from game_ph/ (see README.md)
+option(PRIMAL_HUNT "Build the Primal Hunt server object (game_ph/, Object_PH.dsp)" OFF)
+if(PRIMAL_HUNT)
+    set(GAME "${CMAKE_SOURCE_DIR}/game_ph")
+    set(OBJECT_SOURCE_LIST "${CMAKE_SOURCE_DIR}/object_sources_ph.txt")
+else()
+    set(GAME "${CMAKE_SOURCE_DIR}/game")
+    set(OBJECT_SOURCE_LIST "${CMAKE_SOURCE_DIR}/object_sources.txt")
+endif()
 set(AVP2 "${GAME}/AVP2")
 set(LS   "${GAME}/LT2/lithshared")       # Monolith's headers (and WONAPI source)
 set(LSS  "${GAME}/LT2/lithshared_src")   # library sources (see PROVENANCE.txt)
@@ -88,7 +96,7 @@ target_compile_definitions(WONAPI PRIVATE NDEBUG _MBCS _LIB __WON_MASTER_CPP_BUI
 
 # --- object.lto ---------------------------------------------------------------
 # Source list = every .cpp of Monolith's ObjectDLL/Object.dsp ("Win32 Final").
-file(STRINGS "${CMAKE_SOURCE_DIR}/object_sources.txt" OBJECT_SOURCES)
+file(STRINGS "${OBJECT_SOURCE_LIST}" OBJECT_SOURCES)
 list(TRANSFORM OBJECT_SOURCES PREPEND "${AVP2}/")
 
 add_library(object SHARED ${OBJECT_SOURCES})
@@ -98,6 +106,12 @@ if(NOT DEFINED BOTS)
 endif()
 target_sources(object PRIVATE ${BOTS}/CrashLog.cpp ${BOTS}/BotNav.cpp ${BOTS}/BotMgr.cpp ${BOTS}/BotRoamGoal.cpp ${BOTS}/MspClient.cpp)
 # A server's own extensions (ServerEvents.cpp, BotCamera.cpp: not published) when present, else no-op stubs
+# Primal Hunt MSP 1.1 clients (PhNet.cpp: not published) when present, else a stub (see bots/PhNet.h)
+if(EXISTS "${BOTS}/PhNet.cpp")
+    target_sources(object PRIVATE ${BOTS}/PhNet.cpp)
+else()
+    target_sources(object PRIVATE ${BOTS}/PhNetStub.cpp)
+endif()
 if(EXISTS "${BOTS}/ServerEvents.cpp")
     target_sources(object PRIVATE ${BOTS}/ServerEvents.cpp ${BOTS}/BotCamera.cpp)
 else()
@@ -111,6 +125,9 @@ target_include_directories(object PRIVATE
 # Object.dsp, "Win32 Final" (the configuration the retail .rez game uses)
 target_compile_definitions(object PRIVATE
     _FINAL NDEBUG _OBJECTBUILD _AVP2BUILD LT15_COMPAT)
+if(PRIMAL_HUNT)
+    target_compile_definitions(object PRIVATE PRIMAL_HUNT)   # Object_PH.dsp
+endif()
 target_link_libraries(object PRIVATE
     ButeMgrNoMFC GameSpyMgr WONAPI MFCStub CryptMgr StdLith
     wsock32 winmm kernel32 user32 gdi32 advapi32 shell32 ole32 oleaut32 uuid)

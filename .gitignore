@@ -5,8 +5,11 @@ release/
 testserver/
 pending/
 server/game/
+server/game_ph/
 server/build/
+server/build_ph/
 server/out/
+server/out_ph/
 bots/tests/_build/
 __pycache__/
 *.log

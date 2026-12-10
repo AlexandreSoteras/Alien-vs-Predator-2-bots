@@ -1,6 +1,7 @@
 """Regenerate object_sources.txt from Monolith's ObjectDLL/Object.dsp.
 
     py -I gen_object_sources.py game/AVP2 object_sources.txt
+    py -I gen_object_sources.py game_ph/AVP2 object_sources_ph.txt ph   (Primal Hunt: Object_PH.dsp)
 
 Lists every .cpp of the project, in project order (the order VC6 handed the
 objects to the linker, which is also the order static initialisers run in),
@@ -12,7 +13,8 @@ import re
 import sys
 
 root, out = sys.argv[1], sys.argv[2]
-dsp = open(os.path.join(root, "ObjectDLL", "Object.dsp"), encoding="latin-1").read().replace("\r", "")
+dsp_name = "Object_PH.dsp" if sys.argv[3:4] == ["ph"] else "Object.dsp"
+dsp = open(os.path.join(root, "ObjectDLL", dsp_name), encoding="latin-1").read().replace("\r", "")
 
 disk = {}
 for d in ("ObjectDLL", "Shared"):

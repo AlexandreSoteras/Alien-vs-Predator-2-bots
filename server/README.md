@@ -29,6 +29,24 @@
 
 Requirements: Visual Studio 2022 with the C++ desktop tools (its bundled CMake is used) and Python 3.
 
+## Primal Hunt
+
+The Primal Hunt server object is built from <https://github.com/nolffan/avp2src> (commit `2a08ad16ff725f7761fb7c8156b7e49cfc1c3c21`), which has the expansion's `Object_PH.dsp` and SDK. Monolith's code in it is still under Monolith's EULA, so it is not included here either.
+
+1. Make `game_ph/` from that repository: `src/AVP2` as `game_ph/AVP2`, `src/LT2` as `game_ph/LT2`, `src/lithshared` as `game_ph/LT2/lithshared_src`, and `src/lithshared/gamespy/gamespymgr` as `game_ph/LT2/lithshared_src/gamespymgr`.
+2. Commit it as is, then apply our fixes:
+   ```
+   cd game_ph
+   git init && git add -A && git commit -m "Pristine import"
+   git am ../patches/ph/*.patch
+   ```
+3. From `server/`:
+   ```
+   py -I apply_bot_hooks.py ph
+   build.bat ph
+   ```
+   The result is `out_ph/object.lto`. The source list is `object_sources_ph.txt` (`py -I gen_object_sources.py game_ph/AVP2 object_sources_ph.txt ph` rebuilds it).
+
 ## Hooks
 
 `apply_bot_hooks.py` documents every hook next to its code. The list, with the reason for each, is in [`../docs/HOOKS.md`](../docs/HOOKS.md).

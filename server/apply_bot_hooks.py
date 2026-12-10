@@ -1,13 +1,14 @@
 """Insert the avp2bots hooks into Monolith's ObjectDLL sources (server/game/AVP2).
 
 The hooks are small and marked "avp2bots". The script is idempotent and keeps each file's encoding
-(Windows-1252) and line endings. Run: py -I apply_bot_hooks.py
+(Windows-1252) and line endings. Run: py -I apply_bot_hooks.py      (AvP2: game/)
+                                        py -I apply_bot_hooks.py ph   (Primal Hunt: game_ph/)
 """
 import os
 import re
 import sys
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game", "AVP2")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_ph" if sys.argv[1:2] == ["ph"] else "game", "AVP2")
 MARK = "avp2bots"
 
 
@@ -17,13 +18,18 @@ def patch(rel, edits):
     crlf = b"\r\n" in raw
     text = raw.decode("cp1252").replace("\r\n", "\n")
     changed = False
-    for name, pattern, replacement in edits:
+    for edit in edits:
+        name, pattern, replacement = edit[:3]
+        optional = len(edit) > 3 and edit[3]   # a hook for one game only (e.g. Primal Hunt's own branches)
         tag = f"{MARK}:{name}"
         # whole tag only: "avp2bots:botcburst" must not match "avp2bots:botcburstanim"
         if re.search(re.escape(tag) + r"(?![A-Za-z0-9_])", text):
             print(f"  {rel}: {name} already applied")
             continue
         new, n = re.subn(pattern, lambda m: replacement(m).replace("@TAG", tag), text, count=1, flags=re.M)
+        if n != 1 and optional:
+            print(f"  {rel}: {name} not for this source (anchor absent)")
+            continue
         if n != 1:
             print(f"  {rel}: {name} anchor NOT FOUND")
             sys.exit(1)
@@ -129,6 +135,30 @@ def main():
                    "\t\t\t\tm_fLastShotTime += fShotInterval;\n"
                    "\t\t\t}\n\t\t}\n\t\telse\n"
                    + m.group(1) + m.group(2)),
+        # the first shot of a burst: "now - (now - interval) >= interval" fails in float arithmetic whenever
+        # "now - interval" rounds up (for the Smart Gun's 1/15 s: always, between 32 and 256 s of level time). A fast
+        # server fires on the next frame; under 7.5 frames a second the line above runs again every frame and the
+        # bot stands in its fire action, its fire sound looping, without ever firing (bots.cfg burstfix)
+        ("botburststart",
+         r"^\t\t\t\tm_fLastShotTime = fNow - fShotInterval;  // a new burst: first shot now\n",
+         lambda m: "\t\t\t\t// @TAG: a new burst: first shot now; the lead is more than one interval, or the float\n"
+                   "\t\t\t\t// rounding of \"now - interval\" refuses the shot (and every frame again on a slow server)\n"
+                   "\t\t\t\tm_fLastShotTime = fNow - BotMgr_BurstLead()*fShotInterval;\n"),
+        # a burst goes on whether its target stays in view or not (the AI only looks before it starts): a Smart Gun
+        # bot stood emptying 30-60 rounds into the wall its target had stepped behind (bots.cfg burstsight)
+        ("botburstsight",
+         r"^(\t\t\t\tm_nBurstShotsLeft = 0;  // no weapon or no target any more: end the action\n)",
+         lambda m: m.group(1) + "\t\t\t// @TAG: a burst ends when its target has been out of sight a moment\n"
+                   "\t\t\telse if( !BotMgr_BurstSighted(GetAIPtr()->m_hObject) )\n"
+                   "\t\t\t\tm_nBurstShotsLeft = 0;\n"),
+        # a fire action with an animation (melee, the combistick) ends with its animation only, and its transition
+        # returns early every frame: a Predator bot stood 16 s in such an action after its target died, shot without
+        # answering (farm 2026-12-10, FROZEN). A bot's fire action ends once it has had no target for 1.5 s.
+        ("botfirestale",
+         r"^(void AIActionFireWeapon::Update\(\)\n\{\n)",
+         lambda m: m.group(1) + "\t// @TAG: a bot's fire action without a target for a while ends (BotMgr_FireStale)\n"
+                   "\tif( BotMgr_IsBot(GetAIPtr()->m_hObject) && BotMgr_FireStale(GetAIPtr()->m_hObject) )\n"
+                   "\t{\n\t\tm_bDone = LTTRUE;\n\t\treturn;\n\t}\n\n"),
     ])
 
     patch("ObjectDLL/AI.cpp", [
@@ -412,6 +442,13 @@ def main():
         ("botseesize", r"^(\t// avp2bots:botseecloak: a bot sees a cloaked Predator as a player would\n)",
          lambda m: "\t// @TAG: a bot notices a small target (chestburster, facehugger, a crouching human) more slowly\n"
                    "\tfRateMultiplier *= BotMgr_SizeSeeFactor(GetAIPtr()->m_hObject, hStimulus);\n\n" + m.group(1)),
+        # a bot's sight passes over a spawn-protected player or bot (it cannot be hurt yet; bots.cfg spawnwatch)
+        ("botspawnwatch",
+         r"^(bool CAISenseSeeEnemy::IgnoreCharacter\(const CCharacter \* pChar\)\n\{\n)"
+         r"\treturn !g_pCharacterMgr->AreEnemies\(\*pChar,\*GetAIPtr\(\)\);\n",
+         lambda m: m.group(1) + "\t// @TAG: a bot does not go for someone still under spawn protection\n"
+                   "\treturn !g_pCharacterMgr->AreEnemies(*pChar,*GetAIPtr())\n"
+                   "\t\t|| BotMgr_SpawnWatch(GetAIPtr()->m_hObject, pChar->m_hObject);\n"),
     ])
 
     print("Weapon.cpp")
@@ -475,6 +512,21 @@ def main():
         ("botmelee", r"^(\t\tGetAIPtr\(\)->SetWeapon\( )m_AttackButes\.strMeleeWeapon\.c_str\(\)(, true\);\n)",
          lambda m: m.group(1) + "BotMgr_MeleeWeapon(GetAIPtr()->m_hObject, m_AttackButes.strMeleeWeapon.c_str())"
                    + m.group(2).rstrip("\n") + " // @TAG: the players' melee weapon for bots\n"),
+        ("botmeleeenter", r"^(\tif\( \(target\.GetPosition\(\) - GetAIPtr\(\)->GetPosition\(\)\)\.MagSqr\(\) <= )"
+                          r"m_AttackButes\.fEnterMeleeDist\*m_AttackButes\.fEnterMeleeDist \)\n",
+         lambda m: "\t// @TAG: a Predator bot runs up to a target lying in a net with its blade (bots.cfg netplay)\n"
+                   + m.group(1) + "BotMgr_MeleeDistSqr(GetAIPtr()->m_hObject, m_AttackButes.fEnterMeleeDist, false) )\n"),
+        ("botmeleeexit", r"^(\t\tif\( \(target\.GetPosition\(\) - my_pos\)\.MagSqr\(\) > )"
+                         r"m_AttackButes\.fExitMeleeDist\*m_AttackButes\.fExitMeleeDist \)\n",
+         lambda m: "\t\t// @TAG: ... and stays on it while it lies there\n"
+                   + m.group(1) + "BotMgr_MeleeDistSqr(GetAIPtr()->m_hObject, m_AttackButes.fExitMeleeDist, true) )\n"),
+    ])
+
+    print("AI.cpp (a projectile's reach)")
+    patch("ObjectDLL/AI.cpp", [
+        ("botprojrange", r"^(\t+)LTFLOAT\( m_pCurrentWeapon->GetBarrelData\(\)->nRangeSqr\)(, LTFALSE, pfDistanceSqr, pfDp, pvDir\);\n)",
+         lambda m: m.group(1) + "// @TAG: a bot's net and remote bombs fly beyond their barrel's Range (300)\n" + m.group(1)
+                   + "BotMgr_ProjRangeSqr(m_hObject, LTFLOAT( m_pCurrentWeapon->GetBarrelData()->nRangeSqr))" + m.group(2)),
     ])
 
     print("Door.cpp")
@@ -495,6 +547,38 @@ def main():
                    "\t\tif( GetAIPtr()->GetMovement()->GetMovementState() == CMS_CLIMBING\n"
                    "\t\t\t&& ( !g_pGameServerShell->GetGameType().IsMultiplayer() || m_vDest.Equals(m_vExitDest,1.0f)\n"
                    "\t\t\t\t|| rel_proj_dest.MagSqr() < 24.0f*24.0f ) )\n"),
+    ])
+
+    print("AIActionMoveTo.cpp (fire from a ladder)")
+    patch("ObjectDLL/AIActionMoveTo.cpp", [
+        # the ladder action cannot be interrupted and nothing fires during it: a bot shoots from the ladder as a
+        # player does (bots.cfg ladderfire, BotMgr_LadderFire)
+        ("ladderfire",
+         r"^(void AIActionLadderTo::Update\(\)\n\{\n\t// Update should never happen if the action is done!\n\t_ASSERT\( !m_bDone \);\n)",
+         lambda m: m.group(1)
+         + "\n\t// @TAG: a bot on a ladder aims and fires at its target, as players do (bots.cfg ladderfire)\n"
+         + "\t{\n\t\textern void BotMgr_LadderFire(CAI* pAI);\n\t\tBotMgr_LadderFire(GetAIPtr());\n\t}\n"),
+    ])
+
+    print("AI.cpp (zero-length clip)")
+    patch("ObjectDLL/AI.cpp", [
+        # CharacterMovementState_AIClip (the glide of AIActionWWJumpTo): a clip whose destination is where the alien
+        # already is (a path recomputed while it stands at the last clip's end) divided 0 by 0 on its first frame:
+        # the position and rotation became NaN for a frame (STATUS lines with pos=-nan(ind) around climbs)
+        ("clipzero",
+         r"^(void CharacterMovementState_AIClip\(CharacterMovement \*pMovement\)\n(?:.*\n)*?)\tconst LTFLOAT fPercent = fTimeDelta / fTotalTravelTime;\n",
+         lambda m: m.group(1) + "\t// @TAG: a clip of no length is over at once (0 / 0 gave a NaN position for a frame)\n"
+                   "\tconst LTFLOAT fPercent = fTotalTravelTime > 0.0001f ? fTimeDelta / fTotalTravelTime : 1.0f;\n"),
+        # the same division in the jump glide (AIActionJumpTo)
+        ("jumpzero",
+         r"^(void CharacterMovementState_AIJump\(CharacterMovement \*pMovement\)\n(?:.*\n)*?)\tconst LTFLOAT fPercent = fTimeDelta / fTotalTravelTime;\n",
+         lambda m: m.group(1) + "\t// @TAG: a jump of no length is over at once (0 / 0 gave a NaN position for a frame)\n"
+                   "\tconst LTFLOAT fPercent = fTotalTravelTime > 0.0001f ? fTimeDelta / fTotalTravelTime : 1.0f;\n"),
+        # ... whose end then faces along a flat direction of no length: keep the facing it has
+        ("jumpzerorot",
+         r"^(\t\tvDir\.y = 0\.0f;\n)(\t\tpMath->AlignRotation\(rRot, vDir, vUp\);\n\t\tpMovement->SetRot\(rRot\);\n)",
+         lambda m: m.group(1) + "\t\tif( vDir.MagSqr() > 0.01f ) // @TAG: no facing from a jump of no length\n\t\t{\n"
+                   + m.group(2).replace("\t\t", "\t\t\t") + "\t\t}\n"),
     ])
 
     print("PickupObject.h / .cpp")
@@ -572,7 +656,15 @@ def main():
         ("mspatchkey", r'^(\tSendResponseInfo\("hostname", szName\);\n)',
          lambda m: "\t// @TAG: Master Server Patch 2.4 clients hide servers that do not report this key\n"
                    "\t// (JoinVersionFilter); the MSP server code sends it right before the host name.\n"
+                   "\t// Primal Hunt (#else): its MSP 1.1 clients need \"patchver\" instead.\n"
+                   "#ifndef PRIMAL_HUNT\n"
                    "\t{\n\t\tchar szMSPatch[] = \"2.4\";\n\t\tSendResponseInfo(\"mspatch\", szMSPatch);\n\t}\n"
+                   "#else\n"
+                   "\t// Primal Hunt: its MSP 1.1 clients drop a server without \"patchver\" and filter on 1.1; only\n"
+                   "\t// when they can join (bots/PhNet.h), else they would see a server that refuses them\n"
+                   "\t{\n\t\textern bool PhNet_Active();\n\t\tif(PhNet_Active())\n\t\t{\n"
+                   "\t\t\tchar szPatchVer[] = \"1.1\";\n\t\t\tSendResponseInfo(\"patchver\", szPatchVer);\n\t\t}\n\t}\n"
+                   "#endif\n"
                    + m.group(1)),
     ])
 
@@ -597,6 +689,13 @@ def main():
          lambda m: "\t// @TAG: a player killed by a bot is not a suicide; the kill is scored for the bot's side\n"
                    "\tif(hDamager && pVictim && BotMgr_PlayerKilledByBot(pVictim->GetClient(), hDamager))\n"
                    "\t\treturn;\n\n" + m.group(1)),
+        # Primal Hunt's own killer branch (a mounted turret's kills are its user's): the same rule there
+        ("botkillph",
+         r"^(#ifdef PRIMAL_HUNT\n)(?=\t// PH: a mounted turret's kills are its user's)",
+         lambda m: m.group(1)
+                   + "\t// @TAG: a player killed by a bot is not a suicide; the kill is scored for the bot's side\n"
+                   "\tif(hDamager && pVictim && BotMgr_PlayerKilledByBot(pVictim->GetClient(), hDamager))\n"
+                   "\t\treturn;\n\n", True),
     ])
 
     print("MultiplayerMgr.cpp (game info)")
@@ -637,6 +736,34 @@ def main():
          + "\t\tCWeapon * pCurWeapon = (pAttachedWeapon && pAttachedWeapon->GetWeapons()) ? pAttachedWeapon->GetWeapons()->GetCurWeapon() : LTNULL;\n"
          + "\t\tconst AMMO * pAmmo = pCurWeapon ? pCurWeapon->GetAmmoData() : LTNULL;\n"
          + "\t\tif (pAmmo)\n\t\t{\n"),
+        ("include", r'^(#include "AICombatGoal.h"[^\n]*\n)',
+         lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        # FindNewTarget's damage rule: the AI changes target at most every TargetDelay (5 s) and only to a damager
+        # whose weapon is nominally stronger than the strongest one that ever hurt it (m_hTopDamager, never reset
+        # during a fight): a bot brought into a fight by one attacker never turned on a second one with an equal
+        # weapon (players: "Human bot completely ignored them and their attack, staying focused on me")
+        ("bothurt",
+         r"^(\t// If damaged by someone else, consider switching targets\n)",
+         lambda m: "\t// @TAG: a bot turns on the enemy that is hurting it by a player's rule (bots.cfg hurtswitch)\n"
+                   "\tif( BotMgr_HurtSwitch(GetAIPtr()->m_hObject) )\n\t{\n"
+                   "\t\tLTVector vHurtPos;\n"
+                   "\t\tHOBJECT hHurt = BotMgr_HurtTarget(GetAIPtr(), &vHurtPos);\n"
+                   "\t\tif( hHurt )\n"
+                   "\t\t\treturn NewTarget(hHurt, vHurtPos, NewTarget::Damage);\n"
+                   "\t\treturn NewTarget();\n\t}\n\n" + m.group(1)),
+    ])
+
+    # CAI::ProcessDamageMsg: the single-player "damage fear" (InfluenceSelfDamage 1.5, InfluenceFearDuration
+    # [0.75, 3]): a hit worth a share p of the health left starts it with probability 1.5 p, and AttackGoal's Fear
+    # state then drops its aim (LookAt(NULL)) and runs CAIStrategyRetreat, which needs AI nodes: on a multiplayer
+    # map the bot stands there without aiming or firing until the timer ends (players: "when you hit them they
+    # stop and stare"). Players have no such thing.
+    print("AI.cpp (no damage fear)")
+    patch("ObjectDLL/AI.cpp", [
+        ("botnofear",
+         r"^(\t\tif \(\(GetHitPoints\(\) > 0\.0f\) && m_tmrDamageFear\.Stopped\(\)) \)\n",
+         lambda m: "\t\t// @TAG: no single-player damage fear for bots (bots.cfg nofear)\n"
+                   + m.group(1) + " && !BotMgr_NoFear(m_hObject) )\n"),
     ])
 
     print("MultiplayerMgr.cpp (evac)")
@@ -681,6 +808,45 @@ def main():
          lambda m: "\t\t// @TAG: bots with lives left count as alive, and a defender bot in the zone as a player there\n"
                    "\t\tnDefendersAlive += BotMgr_EvacAlive(0);\n\t\tnAttackersAlive += BotMgr_EvacAlive(1);\n\n"
                    + m.group(1) + "\t\tnEvacAmount += BotMgr_EvacInZone(); // avp2bots:evaczone\n"),
+    ])
+
+    # Overrun (Update_Overrun; MID_MPMGR_START_GAME is shared with Evac: hooks 'evacstartcount', 'evacstart'): bots are
+    # defenders and attackers with lives, as in Evac; the round's survivors score (BotMgr_OverrunRoundEnd)
+    print("MultiplayerMgr.cpp (overrun)")
+    patch("ObjectDLL/MultiplayerMgr.cpp", [
+        ("ovrcount",
+         r"^(void MultiplayerMgr::Update_Overrun\(\)\n\{\n\t// Count the number of defenders and attackers in the level\n"
+         r"\tint nDefenders = NumberOfClass\(m_GameInfo\.m_nTM_DefenderRace, LTTRUE\);\n"
+         r"\tint nAttackers = NumberOfClass\(m_GameInfo\.m_nTM_AttackerRace, LTTRUE\);\n)",
+         lambda m: m.group(1) + "\t// @TAG: bots are defenders and attackers too\n"
+                   "\tnDefenders += BotMgr_EvacCount(0);\n\tnAttackers += BotMgr_EvacCount(1);\n"),
+        # the game starts only from the loop over the connected clients: with nobody in, bots never played
+        ("ovrbotstart",
+         r"(?s)(void MultiplayerMgr::Update_Overrun\(\).*?)(\n\t\}\n\t// Handle waiting on the next round\.\.\.\n)",
+         lambda m: m.group(1)
+         + "\n\n\t\t// @TAG: no player in: the bots start the game themselves after the same delay\n"
+           "\t\tif(!m_nClients && bCanStart)\n\t\t{\n\t\t\tif(!m_fMiscTime)\n\t\t\t\tm_fMiscTime = g_pLTServer->GetTime();\n"
+           "\t\t\tif(g_pLTServer->GetTime() - m_fMiscTime >= MPMGR_ROUND_START_DELAY)\n"
+           "\t\t\t\tOnMessage(LTNULL, MID_MPMGR_START_GAME, LTNULL);\n\t\t}"
+         + m.group(2)),
+        ("ovrround",
+         r"(?s)(void MultiplayerMgr::Update_Overrun\(\).*?\t\t\t\t// Put us back in normal mode\n"
+         r"\t\t\t\tm_nServerSubState = MPMGR_SUBSTATE_TM_GOING;\n)",
+         lambda m: m.group(1) + "\t\t\t\tBotMgr_EvacStart(); // @TAG: the bots' lives back, and they respawn for the new round\n"),
+        ("ovralive",
+         r"(?s)(void MultiplayerMgr::Update_Overrun\(\).*?\t\t\t\telse\n\t\t\t\t\tnAttackersAlive\+\+;\n\t\t\t\}\n\t\t\}\n)",
+         lambda m: m.group(1) + "\t\t// @TAG: bots with lives left count as alive\n"
+                   "\t\tnDefendersAlive += BotMgr_EvacAlive(0);\n\t\tnAttackersAlive += BotMgr_EvacAlive(1);\n"),
+        ("ovrscore",
+         r"(?s)(void MultiplayerMgr::Update_Overrun\(\).*?)(\t\t\t// Handle the scoring\.\.\.\n)",
+         lambda m: m.group(1) + "\t\t\tBotMgr_OverrunRoundEnd(nDefendersAlive > 0); // @TAG: the winning team's surviving bots score too\n"
+                   + m.group(2)),
+        # "the game is over if an entire team quits": a team of bots has not quit
+        ("ovrend",
+         r"(?s)(LTBOOL MultiplayerMgr::CheckEndConditions_Overrun\(\)\n\{\n.*?"
+         r"\tint nAttackers = NumberOfClass\(m_GameInfo\.m_nTM_AttackerRace, LTTRUE\);\n)",
+         lambda m: m.group(1) + "\t// @TAG: bots are defenders and attackers too\n"
+                   "\tnDefenders += BotMgr_EvacCount(0);\n\tnAttackers += BotMgr_EvacCount(1);\n"),
     ])
 
     print("MultiplayerMgr.cpp (survivor)")
@@ -887,6 +1053,14 @@ def main():
         ("discdodge", r"^(\tm_bMoving = fVel != 0;\n)",
          lambda m: m.group(1) + "\n\t// @TAG: bots that see it coming may jump aside (bots.cfg discdodge)\n"
                    "\tif( m_bMoving )\n\t\tBotMgr_DiscFlying(m_hObject, m_hFiredFrom, vPos, vVel);\n"),
+        # stock bug: CPredDisk::Pursue normalized a zero vector when the homing disc reached its target's node (or
+        # stood still): 0/0 gave a NaN heading, the disc flew with a NaN velocity for good, out of reach of the
+        # owner's recall, and its Predator had no disc for the rest of its life. Bots throwing from 200 units made
+        # it common (farm: up to 77 NaN discs a map). Such a disc now stops homing, as when its target is behind it.
+        ("discnan", r"^(\t\t//normalize the vectors\n)",
+         lambda m: "\t\t// @TAG: a disc at its target's node or standing still stops homing (0/0 gave a NaN velocity)\n"
+                   "\t\tif( !(vVel.MagSqr() >= 1.0f) || !(vToTarget.MagSqr() >= 1.0f) )\n"
+                   "\t\t{\n\t\t\tm_hTarget = LTNULL;\n\t\t\treturn;\n\t\t}\n\n" + m.group(1)),
     ])
 
     # Hearing: in multiplayer the AI never heard anything of other characters' movement; players hear every

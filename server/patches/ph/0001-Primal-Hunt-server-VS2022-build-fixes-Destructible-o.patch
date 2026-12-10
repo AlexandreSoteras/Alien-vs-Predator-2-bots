@@ -1,0 +1,485 @@
+From 1fcc64b4db0eb163af703979cbe9104e0e8a621f Mon Sep 17 00:00:00 2001
+From: avp2bots <avp2bots@localhost>
+Date: Thu, 10 Dec 2026 20:03:09 +0100
+Subject: [PATCH] Primal Hunt server: VS2022 build fixes, Destructible
+ out-of-bounds fix, GameSpy name, PH SDK SetModelFilenames/SetObjectFilenames
+ take 4 arguments
+
+---
+ AVP2/ObjectDLL/AIAnimButeMgr.cpp           |  2 ++
+ AVP2/ObjectDLL/AINode.cpp                  |  2 +-
+ AVP2/ObjectDLL/Character.cpp               |  4 ++--
+ AVP2/ObjectDLL/Destructible.cpp            |  5 +++-
+ AVP2/ObjectDLL/PlayerObj.cpp               |  2 +-
+ AVP2/ObjectDLL/Sparam.cpp                  |  4 ++--
+ AVP2/ObjectDLL/fsm.h                       |  9 +++++---
+ AVP2/Shared/MultiplayerMgrDefs.h           |  4 ++++
+ AVP2/Shared/ObjectivesButeMgr.cpp          |  1 +
+ AVP2/Shared/PlugFactoryTemplate.h          |  2 +-
+ LT2/lithshared/butemgr/butemgr.h           | 27 ++++++++++++++++++----
+ LT2/lithshared/incs/butemgr.h              | 27 ++++++++++++++++++----
+ LT2/lithshared/wonapi/WONCommon/BiMap.h    | 11 +++++----
+ LT2/lithshared/wonapi/WONMisc/FTPGetOp.cpp |  2 +-
+ LT2/lithshared_src/ButeMgr/butemgr.cpp     |  2 +-
+ LT2/lithshared_src/MFCStub/mfcs_string.cpp |  4 ++--
+ LT2/lithshared_src/PROVENANCE.txt          | 16 +++++++++++++
+ LT2/sdk/inc/iltclient.h                    |  4 ++--
+ LT2/sdk/inc/iltserver.h                    | 11 ++++++++-
+ 19 files changed, 108 insertions(+), 31 deletions(-)
+ create mode 100644 LT2/lithshared_src/PROVENANCE.txt
+
+diff --git a/AVP2/ObjectDLL/AIAnimButeMgr.cpp b/AVP2/ObjectDLL/AIAnimButeMgr.cpp
+index 298e208..00854a5 100644
+--- a/AVP2/ObjectDLL/AIAnimButeMgr.cpp
++++ b/AVP2/ObjectDLL/AIAnimButeMgr.cpp
+@@ -18,6 +18,8 @@ const char * g_szAnimSetType = "AnimSet";
+ const char * g_szAnimTableType = "AnimTable";
+ 
+ 
++#include <algorithm> // VS2022: std::transform
++
+ // Attribute names.
+ const char * g_szAnimNameAttrib = "Anim";
+ const char * g_szAnimWeightAttrib = "Weight";
+diff --git a/AVP2/ObjectDLL/AINode.cpp b/AVP2/ObjectDLL/AINode.cpp
+index 13e6ed3..54ba791 100644
+--- a/AVP2/ObjectDLL/AINode.cpp
++++ b/AVP2/ObjectDLL/AINode.cpp
+@@ -1001,7 +1001,7 @@ CAINode::CAINode(AINode & node, uint32 dwID)
+ 		LTCounter poly_counter;
+ 		g_pLTServer->StartCounter(&poly_counter);
+ #endif
+-		g_pLTServer->FindPoliesTouchingBox(m_vPos - vDims, m_vPos + vDims, hPolies, nNumPolies, &nNumPoliesFound, IgnoreAIVolumes );
++		g_pLTServer->FindPoliesTouchingBox(m_vPos - vDims, m_vPos + vDims, hPolies, nNumPolies, &nNumPoliesFound, IgnoreAIVolumes, LTNULL ); // VS2022: default argument spelled out (see iltserver.h)
+ 
+ #ifdef WWNODE_PROFILE
+ 		const uint32 nPolyTicks = g_pLTServer->EndCounter(&poly_counter);
+diff --git a/AVP2/ObjectDLL/Character.cpp b/AVP2/ObjectDLL/Character.cpp
+index 5f2f721..8f6eb54 100644
+--- a/AVP2/ObjectDLL/Character.cpp
++++ b/AVP2/ObjectDLL/Character.cpp
+@@ -5159,7 +5159,7 @@ void CCharacter::ResetCharacter()
+ 
+ 	// Set function pointer for exosuit energy
+ #ifndef __LINUX
+-	fpUpdateExoEnergy = IsExosuit(m_cmMovement.GetCharacterButes()) ? UpdateExoEnergy : LTNULL;
++	fpUpdateExoEnergy = IsExosuit(m_cmMovement.GetCharacterButes()) ? &CCharacter::UpdateExoEnergy : LTNULL; // VS2022: pointer to member needs &Class::
+ #else
+ 	if (IsExosuit(m_cmMovement.GetCharacterButes()))
+ 		fpUpdateExoEnergy = &CCharacter::UpdateExoEnergy;
+@@ -8967,7 +8967,7 @@ void CCharacter::Load(HMESSAGEREAD hRead)
+ 
+ 	// Set function pointer for exosuit energy
+ #ifndef __LINUX
+-	fpUpdateExoEnergy = IsExosuit(m_cmMovement.GetCharacterButes()) ? UpdateExoEnergy : LTNULL;
++	fpUpdateExoEnergy = IsExosuit(m_cmMovement.GetCharacterButes()) ? &CCharacter::UpdateExoEnergy : LTNULL; // VS2022: pointer to member needs &Class::
+ #else
+ 	if (IsExosuit(m_cmMovement.GetCharacterButes()))
+ 		fpUpdateExoEnergy = &CCharacter::UpdateExoEnergy;
+diff --git a/AVP2/ObjectDLL/Destructible.cpp b/AVP2/ObjectDLL/Destructible.cpp
+index cabf9c5..91217cd 100644
+--- a/AVP2/ObjectDLL/Destructible.cpp
++++ b/AVP2/ObjectDLL/Destructible.cpp
+@@ -638,7 +638,10 @@ void CDestructible::UpdateProgressiveDamage(LTFLOAT fFrameTime)
+ 	else if(pBodyProp)
+ 		nCharacter = pBodyProp->GetCharacter();
+ 
+-	LTBOOL bCanBeOnFire = g_pCharacterButeMgr->GetCanBeOnFire(nCharacter);
++	// avp2bots fix: for objects that are neither a character nor a body prop nCharacter stays -1 and the
++	// retail code read the bute set at index -1, before the start of the array. VC6's heap layout made that
++	// harmless; with a modern CRT the read intermittently faults at level load. Non-characters can burn.
++	LTBOOL bCanBeOnFire = (nCharacter >= 0) ? g_pCharacterButeMgr->GetCanBeOnFire(nCharacter) : LTTRUE;
+ 
+ 
+ 	// Loop over all the progressive damage done to us...
+diff --git a/AVP2/ObjectDLL/PlayerObj.cpp b/AVP2/ObjectDLL/PlayerObj.cpp
+index a5fc72c..3686166 100644
+--- a/AVP2/ObjectDLL/PlayerObj.cpp
++++ b/AVP2/ObjectDLL/PlayerObj.cpp
+@@ -545,7 +545,7 @@ DDWORD CPlayerObj::ObjectMessageFn(HOBJECT hSender, DDWORD messageID, HMESSAGERE
+ 
+ 			HPOLY hPolys[16];
+ 			uint32 nPolys = 0;
+-			g_pLTServer->FindPoliesTouchingBox(vMin, vMax, hPolys, 16, &nPolys, TurretDropFilterFn);
++			g_pLTServer->FindPoliesTouchingBox(vMin, vMax, hPolys, 16, &nPolys, TurretDropFilterFn, LTNULL); // VS2022: default argument of a function pointer (was implicit LTNULL)
+ 			if(nPolys > 0) break;
+ 
+ 			// and we can see where it goes
+diff --git a/AVP2/ObjectDLL/Sparam.cpp b/AVP2/ObjectDLL/Sparam.cpp
+index 7960e17..13e152a 100644
+--- a/AVP2/ObjectDLL/Sparam.cpp
++++ b/AVP2/ObjectDLL/Sparam.cpp
+@@ -43,7 +43,7 @@ bool Sparam_Get(char* sDest, const char* sSource, const char* sId)
+ 	char sRealId[256];
+ 	wsprintf(sRealId, "[%s:", sId);
+ 
+-	char* sStart = strstr(sSource, sRealId);
++	const char* sStart = strstr(sSource, sRealId); // VS2022: strstr on a const char* returns const char*
+ 	if (!sStart) return(false);
+ 
+ 
+@@ -56,7 +56,7 @@ bool Sparam_Get(char* sDest, const char* sSource, const char* sId)
+ 
+ 	// Find the end of the param...
+ 
+-	char* pEnd = strstr(sStart, "]");
++	const char* pEnd = strstr(sStart, "]"); // VS2022: as above
+ 	if (!pEnd) return(false);
+ 	if (pEnd <= sStart) return(false);
+ 
+diff --git a/AVP2/ObjectDLL/fsm.h b/AVP2/ObjectDLL/fsm.h
+index 184db28..34d522f 100644
+--- a/AVP2/ObjectDLL/fsm.h
++++ b/AVP2/ObjectDLL/fsm.h
+@@ -39,11 +39,14 @@ public :
+ 	typedef Callback2v<const FiniteStateMachine &, MessageType> ProcessingMessageCallbackFunction;
+ 	typedef Callback2v<const FiniteStateMachine &, StateType>   NextStateCallbackFunction;
+ 
+-	typedef MessageBuffer::const_iterator const_MessageIterator;
++	typedef typename MessageBuffer::const_iterator const_MessageIterator;
+ 
+ #ifdef _WIN32
+-	friend ILTMessage & operator<<(ILTMessage & out, const FiniteStateMachine & val);
+-	friend ILTMessage & operator>>(ILTMessage & in, FiniteStateMachine & val);
++	// VS2022: VC6 matched these non-template friend declarations to the operator
++	// templates defined at the end of this file; a conforming compiler takes them
++	// for separate (undefined) functions. Befriend the templates themselves.
++	template< class FsmState, class FsmMsg > friend ILTMessage & operator<<(ILTMessage & out, const FiniteStateMachine<FsmState,FsmMsg> & val);
++	template< class FsmState, class FsmMsg > friend ILTMessage & operator>>(ILTMessage & in, FiniteStateMachine<FsmState,FsmMsg> & val);
+ #else
+ 	friend ILTMessage & operator<< <>(ILTMessage & out, const FiniteStateMachine & val);
+ 	friend ILTMessage & operator>> <>(ILTMessage & in, FiniteStateMachine & val);
+diff --git a/AVP2/Shared/MultiplayerMgrDefs.h b/AVP2/Shared/MultiplayerMgrDefs.h
+index 6223c51..19b0dbc 100644
+--- a/AVP2/Shared/MultiplayerMgrDefs.h
++++ b/AVP2/Shared/MultiplayerMgrDefs.h
+@@ -22,6 +22,10 @@
+ #ifdef _DEMO
+ 	#define GAMESPY_GAME_NAME				"avp2demo"
+ 	#define GAMESPY_SECRET_KEY				"Df3M6Z"
++#elif defined(PRIMAL_HUNT)
++	// avp2ph: retail PHObject.lto's GameSpy game name and secret key (strings at 0x2d33e0)
++	#define GAMESPY_GAME_NAME				"avp2ph"
++	#define GAMESPY_SECRET_KEY				"P4fR9w"
+ #else
+ 	#define GAMESPY_GAME_NAME				"avp2"
+ 	#define GAMESPY_SECRET_KEY				"Df3M6Z"
+diff --git a/AVP2/Shared/ObjectivesButeMgr.cpp b/AVP2/Shared/ObjectivesButeMgr.cpp
+index ffde121..d28ed9a 100644
+--- a/AVP2/Shared/ObjectivesButeMgr.cpp
++++ b/AVP2/Shared/ObjectivesButeMgr.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "stdafx.h"
+ #include "ObjectivesButeMgr.h"
++#include <algorithm> // VS2022: std::sort
+ 
+ //*********************************************************************************
+ 
+diff --git a/AVP2/Shared/PlugFactoryTemplate.h b/AVP2/Shared/PlugFactoryTemplate.h
+index 01278f2..56b71b8 100644
+--- a/AVP2/Shared/PlugFactoryTemplate.h
++++ b/AVP2/Shared/PlugFactoryTemplate.h
+@@ -48,7 +48,7 @@ protected:
+ private:
+ 	// These are protected so the main family factory can make an instance of this
+ 	typedef std::map<KeyT, PlugFactory*> PlugFactoryContainer;
+-	typedef PlugFactoryContainer::iterator PlugIterator;
++	typedef typename PlugFactoryContainer::iterator PlugIterator;
+ 
+ 	// This is needed to force the registry to be initialized before any
+ 	// derived classes use it.
+diff --git a/LT2/lithshared/butemgr/butemgr.h b/LT2/lithshared/butemgr/butemgr.h
+index 01307f2..e0e7271 100644
+--- a/LT2/lithshared/butemgr/butemgr.h
++++ b/LT2/lithshared/butemgr/butemgr.h
+@@ -52,6 +52,10 @@
+ 	#endif
+ #endif
+ 
++// VS2022 port: the pre-standard iostreams' ios::nocreate no longer exists; a
++// standard ifstream never creates a missing file, so it maps to no flag.
++#define BM_IOS_NOCREATE ((std::ios_base::openmode)0)
++
+ struct equal_str
+ {
+ 	bool operator()(const char* s1, const char* s2) const
+@@ -68,6 +72,21 @@ struct equal_str_nocase
+ 	}
+ };
+ 
++// VS2022 port: the string dictionary below used STLport's std::hash<const char*>,
++// which hashes the characters. MSVC's std::hash<const char*> hashes the pointer,
++// so spell out STLport's string hash.
++struct hash_str
++{
++	unsigned long operator()(const char* str) const
++	{
++	  unsigned long hash = 0;
++	  for ( ; *str; ++str)
++		  hash = 5*hash + *str;
++
++	  return hash;
++	}
++};
++
+ struct hash_str_nocase
+ {
+ 	// Copied for stl-port's std::hash<const char*>.
+@@ -299,7 +318,7 @@ private:
+ 
+ 	// Used to define dictionary of strings.
+ 	// This must be case sensitive!
+-	typedef std::hash_set< CString, std::hash< char const* >, equal_str > StringHolder;
++	typedef std::hash_set< CString, hash_str, equal_str > StringHolder;
+ 
+ 	// Used to define map of strings to CSymTabItems.
+ 	typedef std::hash_map< char const*, CSymTabItem*, hash_str_nocase, equal_str_nocase > TableOfItems;
+@@ -458,7 +477,7 @@ inline bool CButeMgr::Parse( istream& iCrypt, int nLen, const char* cryptKey)
+ 	ostrstream* pOss = new ostrstream(buf2, nLen);
+ 	m_cryptMgr.Decrypt(iCrypt, *pOss);
+ 
+-	istrstream* pIStream = new istrstream(buf2, pOss->pcount());
++	istrstream* pIStream = new istrstream(buf2, (int)pOss->pcount()); // VS2022: pcount() is a streamsize, ambiguous overload
+ 
+ 	delete pOss;
+ 
+@@ -551,7 +570,7 @@ inline bool CButeMgr::Parse(void* pData, unsigned long size, const char* cryptKe
+ 
+ inline bool CButeMgr::Parse(CString sAttributeFilename, int decryptCode)
+ {
+-	ifstream* pIStream = new ifstream(sAttributeFilename, ios::in | ios::nocreate);
++	ifstream* pIStream = new ifstream(sAttributeFilename, ios::in | BM_IOS_NOCREATE);
+ 	if( !pIStream )
+ 		return false;
+ 	if (pIStream->fail())
+@@ -574,7 +593,7 @@ inline bool CButeMgr::Parse(CString sAttributeFilename, int decryptCode)
+ 
+ inline bool CButeMgr::Parse(CString sAttributeFilename, const char* cryptKey)
+ {
+-	ifstream* pIs = new ifstream(sAttributeFilename, ios::nocreate | ios::binary);
++	ifstream* pIs = new ifstream(sAttributeFilename, BM_IOS_NOCREATE | ios::binary);
+ 	if (!pIs)
+ 		return false;
+ 	if (pIs->fail())
+diff --git a/LT2/lithshared/incs/butemgr.h b/LT2/lithshared/incs/butemgr.h
+index 01307f2..e0e7271 100644
+--- a/LT2/lithshared/incs/butemgr.h
++++ b/LT2/lithshared/incs/butemgr.h
+@@ -52,6 +52,10 @@
+ 	#endif
+ #endif
+ 
++// VS2022 port: the pre-standard iostreams' ios::nocreate no longer exists; a
++// standard ifstream never creates a missing file, so it maps to no flag.
++#define BM_IOS_NOCREATE ((std::ios_base::openmode)0)
++
+ struct equal_str
+ {
+ 	bool operator()(const char* s1, const char* s2) const
+@@ -68,6 +72,21 @@ struct equal_str_nocase
+ 	}
+ };
+ 
++// VS2022 port: the string dictionary below used STLport's std::hash<const char*>,
++// which hashes the characters. MSVC's std::hash<const char*> hashes the pointer,
++// so spell out STLport's string hash.
++struct hash_str
++{
++	unsigned long operator()(const char* str) const
++	{
++	  unsigned long hash = 0;
++	  for ( ; *str; ++str)
++		  hash = 5*hash + *str;
++
++	  return hash;
++	}
++};
++
+ struct hash_str_nocase
+ {
+ 	// Copied for stl-port's std::hash<const char*>.
+@@ -299,7 +318,7 @@ private:
+ 
+ 	// Used to define dictionary of strings.
+ 	// This must be case sensitive!
+-	typedef std::hash_set< CString, std::hash< char const* >, equal_str > StringHolder;
++	typedef std::hash_set< CString, hash_str, equal_str > StringHolder;
+ 
+ 	// Used to define map of strings to CSymTabItems.
+ 	typedef std::hash_map< char const*, CSymTabItem*, hash_str_nocase, equal_str_nocase > TableOfItems;
+@@ -458,7 +477,7 @@ inline bool CButeMgr::Parse( istream& iCrypt, int nLen, const char* cryptKey)
+ 	ostrstream* pOss = new ostrstream(buf2, nLen);
+ 	m_cryptMgr.Decrypt(iCrypt, *pOss);
+ 
+-	istrstream* pIStream = new istrstream(buf2, pOss->pcount());
++	istrstream* pIStream = new istrstream(buf2, (int)pOss->pcount()); // VS2022: pcount() is a streamsize, ambiguous overload
+ 
+ 	delete pOss;
+ 
+@@ -551,7 +570,7 @@ inline bool CButeMgr::Parse(void* pData, unsigned long size, const char* cryptKe
+ 
+ inline bool CButeMgr::Parse(CString sAttributeFilename, int decryptCode)
+ {
+-	ifstream* pIStream = new ifstream(sAttributeFilename, ios::in | ios::nocreate);
++	ifstream* pIStream = new ifstream(sAttributeFilename, ios::in | BM_IOS_NOCREATE);
+ 	if( !pIStream )
+ 		return false;
+ 	if (pIStream->fail())
+@@ -574,7 +593,7 @@ inline bool CButeMgr::Parse(CString sAttributeFilename, int decryptCode)
+ 
+ inline bool CButeMgr::Parse(CString sAttributeFilename, const char* cryptKey)
+ {
+-	ifstream* pIs = new ifstream(sAttributeFilename, ios::nocreate | ios::binary);
++	ifstream* pIs = new ifstream(sAttributeFilename, BM_IOS_NOCREATE | ios::binary);
+ 	if (!pIs)
+ 		return false;
+ 	if (pIs->fail())
+diff --git a/LT2/lithshared/wonapi/WONCommon/BiMap.h b/LT2/lithshared/wonapi/WONCommon/BiMap.h
+index b59252a..f1bb958 100644
+--- a/LT2/lithshared/wonapi/WONCommon/BiMap.h
++++ b/LT2/lithshared/wonapi/WONCommon/BiMap.h
+@@ -15,11 +15,12 @@ public:
+ 	struct KeyMapValue;
+ 
+ 	typedef std::multimap<Key, KeyMapValue*, KeyMapPred> KeyMap;
+-	typedef std::multimap<Val, KeyMap::iterator, ValMapPred> ValMap;
+-	typedef KeyMap::iterator KeyItr;
+-	typedef ValMap::iterator ValItr;
+-	typedef KeyMap::const_iterator ConstKeyItr;
+-	typedef ValMap::const_iterator ConstValItr;
++	// VS2022: typename for dependent types
++	typedef std::multimap<Val, typename KeyMap::iterator, ValMapPred> ValMap;
++	typedef typename KeyMap::iterator KeyItr;
++	typedef typename ValMap::iterator ValItr;
++	typedef typename KeyMap::const_iterator ConstKeyItr;
++	typedef typename ValMap::const_iterator ConstValItr;
+ 
+ 	typedef KeyItr iterator;
+ 	typedef ConstKeyItr const_iterator;
+diff --git a/LT2/lithshared/wonapi/WONMisc/FTPGetOp.cpp b/LT2/lithshared/wonapi/WONMisc/FTPGetOp.cpp
+index 3d9cc44..b6d66c4 100644
+--- a/LT2/lithshared/wonapi/WONMisc/FTPGetOp.cpp
++++ b/LT2/lithshared/wonapi/WONMisc/FTPGetOp.cpp
+@@ -206,7 +206,7 @@ bool FTPGetOp::SendRequest()
+ ///////////////////////////////////////////////////////////////////////////////
+ bool FTPGetOp::ParsePasv(const char *theStatusLine)
+ {
+-	char *aBufP = strchr(theStatusLine,'(');
++	const char *aBufP = strchr(theStatusLine,'('); // VS2022: strchr on a const char* returns const char*
+ 	if(aBufP==NULL)
+ 	{
+ 		Finish(WS_FTP_InvalidPasvResponse);
+diff --git a/LT2/lithshared_src/ButeMgr/butemgr.cpp b/LT2/lithshared_src/ButeMgr/butemgr.cpp
+index 33a8a4e..fa4225c 100644
+--- a/LT2/lithshared_src/ButeMgr/butemgr.cpp
++++ b/LT2/lithshared_src/ButeMgr/butemgr.cpp
+@@ -1041,7 +1041,7 @@ bool CButeMgr::Save(const char* szNewFileName)
+ 
+ 	char buf[4096];
+ 
+-	ifstream is(m_sAttributeFilename, ios::nocreate | ios::binary);	
++	ifstream is(m_sAttributeFilename, BM_IOS_NOCREATE | ios::binary);	
+ 
+ 	long nFileLength=0;
+ 	if (is.is_open())
+diff --git a/LT2/lithshared_src/MFCStub/mfcs_string.cpp b/LT2/lithshared_src/MFCStub/mfcs_string.cpp
+index b6bde36..5b30b9f 100644
+--- a/LT2/lithshared_src/MFCStub/mfcs_string.cpp
++++ b/LT2/lithshared_src/MFCStub/mfcs_string.cpp
+@@ -321,7 +321,7 @@ int CString::Find(char ch, DWORD start) const
+ 	if (start >= GetLength())
+ 		return -1;
+ 
+-	char *pResult = strchr(&(GetBuffer()[start]), ch);
++	const char *pResult = strchr(&(GetBuffer()[start]), ch);
+ 
+ 	return (pResult) ? pResult - GetBuffer() : -1;
+ }
+@@ -331,7 +331,7 @@ int CString::Find(LPCTSTR pSub, DWORD start) const
+ 	if (start >= GetLength())
+ 		return -1;
+ 
+-	char *pResult = strstr(&(GetBuffer()[start]), pSub);
++	const char *pResult = strstr(&(GetBuffer()[start]), pSub);
+ 
+ 	return (pResult) ? pResult - GetBuffer() : -1;
+ }
+diff --git a/LT2/lithshared_src/PROVENANCE.txt b/LT2/lithshared_src/PROVENANCE.txt
+new file mode 100644
+index 0000000..5ce91c5
+--- /dev/null
++++ b/LT2/lithshared_src/PROVENANCE.txt
+@@ -0,0 +1,16 @@
++Sources of the lithshared static libraries that Object.lto links
++(ButeMgrNoMFC, MFCStub, StdLith, CryptMgr, GameSpyMgr).
++
++Monolith's AvP2 source release ships these libraries only as prebuilt VC6
++.lib files plus headers (LT2/lithshared/<lib>/). VC6 objects cannot be linked
++against the VS2022 static CRT/STL, so the libraries are rebuilt from source.
++
++Copied unmodified from https://github.com/nolffan/avp2src
++(src/lithshared, commit 2a08ad16ff725f7761fb7c8156b7e49cfc1c3c21). Per that
++project's docs/LICENSE_NOTES.md:
++  - ButeMgr: Monolith's public NOLF2 source release, brought to AvP2's headers
++  - stdlith, CryptMgr, MFCStub: adapted from the same NOLF2 release
++  - gamespymgr (GameSpyMgr.cpp, gsutils.cpp): written from the AvP2 release's
++    prebuilt GameSpyMgr.lib
++Monolith's code stays under Monolith's EULA; none of it is redistributable.
++This directory, like the rest of this repository, is local only.
+diff --git a/LT2/sdk/inc/iltclient.h b/LT2/sdk/inc/iltclient.h
+index 494f712..bd7a1f7 100644
+--- a/LT2/sdk/inc/iltclient.h
++++ b/LT2/sdk/inc/iltclient.h
+@@ -149,7 +149,7 @@
+ 		// Clear the backbuffer.  Pass in NULL to clear the whole screen.
+ 		// Flags is a combination of the CLEARSCREEN_ flags in de_codes.h.
+ 		// Returns LT_OK or LT_NOTINITIALIZED.
+-		LTRESULT	(*ClearScreen)(LTRect *pClearRect, uint32 flags, LTVector *vColor = LTNULL);
++		LTRESULT	(*ClearScreen)(LTRect *pClearRect, uint32 flags, LTVector *vColor /*= LTNULL*/); // VS2022: no default arguments on function pointers
+ 
+ 		// You must be in a Start3D()/End3D() block in order to render
+ 		// through any cameras.
+@@ -419,7 +419,7 @@
+ 		//		LT_OK if successful,  fTimer is set only if this is returned.
+ 		//		LT_FINISHED if sound is not playing (may be delayed due to collisions, or done).
+ 		//		LT_INVALIDPARAMS if hSound not available.
+-		LTRESULT	(*GetSoundOffset)( HLTSOUND hSound, uint32 * dwOffset, uint32 * dwSize = NULL );
++		LTRESULT	(*GetSoundOffset)( HLTSOUND hSound, uint32 * dwOffset, uint32 * dwSize /*= NULL*/ ); // VS2022: no default arguments on function pointers
+ 
+ 		// Check if sound finished playing or if object it was attached to was removed.
+ 		// Arguments:
+diff --git a/LT2/sdk/inc/iltserver.h b/LT2/sdk/inc/iltserver.h
+index 96606fc..f073e9a 100644
+--- a/LT2/sdk/inc/iltserver.h
++++ b/LT2/sdk/inc/iltserver.h
+@@ -339,7 +339,7 @@
+ 		// *pnNumPoliesFound will be set to the number of polies put into pPolyList.
+ 		// pPolyList and/or pnNumPoliesFound may be null.
+ 
+-		void (*FindPoliesTouchingBox)(const LTVector & vBoxMin, const LTVector & vBoxMax, HPOLY * pPolyList, uint32 nPolyListSize, uint32 * pnNumPoliesFound,  ObjectFilterFn FilterFn = LTNULL, void * pUserData = LTNULL);
++		void (*FindPoliesTouchingBox)(const LTVector & vBoxMin, const LTVector & vBoxMax, HPOLY * pPolyList, uint32 nPolyListSize, uint32 * pnNumPoliesFound,  ObjectFilterFn FilterFn /*= LTNULL*/, void * pUserData /*= LTNULL*/); // VS2022: no default arguments on function pointers
+ 
+ 
+ 		// Any time the engine gives you a list, you must 'give it back' with this,
+@@ -796,8 +796,17 @@
+ 		LTBOOL	(*GetModelFilenames2)(HOBJECT hObj, ObjectCreateStruct *pStruct);
+ 
+ 		// OBSOLETE: use ILTCommon::SetObjectFilenames.
++#ifdef PRIMAL_HUNT
++		// PH: a fourth argument, the extra texture name (see GetModelFilenames). The engine's methods
++		// clean 16 bytes (PHObject.lto pushes LTNULL for it: CWeapons::ChangeWeapon 0x1009d60a,
++		// 0x10081854); with 3 arguments the caller's stack moved by 4 at every call (avp2bots
++		// 2026-12-10: the first AI weapon change crashed in CAI::SetWeapon)
++		virtual LTRESULT SetModelFilenames(HOBJECT hObj, char *pFilename, char *pSkinName, char *pExtraName = LTNULL)=0;
++		virtual LTRESULT SetObjectFilenames(HOBJECT hObj, char *pFilename, char *pSkinName, char *pExtraName = LTNULL)=0;
++#else
+ 		virtual LTRESULT SetModelFilenames(HOBJECT hObj, char *pFilename, char *pSkinName)=0;
+ 		virtual LTRESULT SetObjectFilenames(HOBJECT hObj, char *pFilename, char *pSkinName)=0;
++#endif
+ 
+ 		// OBSOLETE: use ILTCommon.
+ 		virtual LTRESULT GetModelAnimUserDims(HOBJECT hObj, LTVector *pDims, HMODELANIM hAnim)=0;
+-- 
+2.52.0.windows.1
+

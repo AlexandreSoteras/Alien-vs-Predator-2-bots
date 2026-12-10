@@ -10,6 +10,7 @@ Layout (copy the contents next to AvP2Serv.exe):
   install.bat, uninstall.bat, avp2bots-setup.ps1   quick install into the game folder / removal
 
 Usage: py -I tools/package.py [--lto server/out/object.lto] [--name avp2bots-test]
+       py -I tools/package.py --ph        Primal Hunt (server/out_ph/object.lto, avp2bots-ph-<date>, primalhunt.txt)
 """
 import argparse
 import datetime
@@ -28,19 +29,37 @@ DEFAULT_CFG = """# avp2bots settings: one "key = value" per line, '#' starts a c
 marines = 2
 aliens = 2
 predators = 2
+# Corporates, the fourth species (humans like the Marines: Ivan, Dunya, Rykov, Dimitri)
+corporates = 0
 
 # Keep the server at this many players, bots making up the difference and balancing the teams (0 = off)
 fill = 0
+# fill also adds Corporates in Deathmatch and Team DM (where the server and the map allow Corporate players)
+fillcorporates = 0
+# bots also play in Hunt, Survivor, Evac and Overrun when one of the server's races is Corporate
+corporateraces = 0
+# bots play in Overrun (defenders against attackers with lives; needs the over_* maps' .nav files)
+overrun = 0
+# the grenade launcher reaches 1500 units and Ivan holds it first (0 = the single-player AI's 750,
+# 1 = always, -1 = only when Corporate bots may play)
+gllob = -1
 
 # Seconds before a dead bot comes back
 respawn = 4
 
 # Multiplayer classes and weapons, like players (0 = single-player characters and AI weapons)
 classes = 1
+# Each spawn takes the class the species' other bots hold least, so every class gets played (0 = by slot)
+classmix = 1
 mpweapons = 1
 
 # Multiplier on the class health and armour (1 = same as players)
 health = 1.0
+
+# Difficulty in one setting: skill 1 (easy) to 5 (beyond a person: twice the sight speed,
+# cloaked Predators noticed from much further and answered with a near-normal aim);
+# 3 = the default bots, 0 = off (the keys below decide). A key written here keeps its value.
+skill = 0
 
 # Difficulty: aim from 0 (wide spread and a large human aim error) to 1 (perfect aim),
 # and damage multiplier (1 = same as players)
@@ -78,8 +97,10 @@ pounce = 1
 pounceflight = 1
 # Alien bots pounce ahead along their route over open ground
 travelpounce = 1
+# A Predalien's travel pounces may cut the corners of its route
+longpounce = 1
 wallapproach = 1
-# Runner bots run along walls beside their way
+# Runner bots run along walls beside their way (2+: that many stretches of one route)
 wallrun = 1
 wallambush = 1
 # Marine bots use the motion tracker (front half circle, as players)
@@ -121,6 +142,12 @@ headroom = 1
 crawl = 1
 # A Predalien crouches and stands by turns as it closes in on a gun
 stance = 1
+# A badly hurt Predalien whose pounce missed a gunner facing it pounces away
+pounceaway = 0
+# An alien whose pounce missed strikes with an uncharged tail (a short stun) as it passes or lands
+airtail = 1
+# Marine and Predator bots fire from ladders
+ladderfire = 1
 # The Smart Gun's tracking needs this many seconds to lock a new target (before it, a person's aim)
 smartlock = 0.6
 # The end-of-level scoreboard and the pause between Evac rounds: bots stand still and nobody fights, as players
@@ -147,10 +174,32 @@ discdodge = 1
 crouchjump = 0.3
 # A bot running in place against something jumps
 stuckjump = 1
+# Chance per second that a running Predator bot with an enemy jumps, as Predator players hop (0 = never)
+predjump = 0.6
+# Predator bots open fire from the players' ranges instead of closing in to the single-player AI's
+predrange = 1
+# Predator bots count their nets (3), net on purpose from up to 600 units and run up to a netted target
+netplay = 1
+# Striker and Stalker bots carry their 3 remote bombs: thrown at a target, set off by hand
+hotbomb = 1
 # A burning enemy is noticed faster, and seen through a cloak
 seeburning = 1
 # Seconds a bot keeps watching where a live enemy left its sight (0 = off)
 alert = 5
+# A bot hit hard keeps aiming and firing (the single-player AI froze for up to 3 s)
+nofear = 1
+# A bot turns on the enemy that is hurting it
+hurtswitch = 1
+# A bot hit by a cloaked Predator from far away fires back at where the hit came from, with a wide aim
+hitback = 1
+# A bot's strafe and back-away steps keep away from other enemies it knows of
+backsafe = 1
+# Bots spawn protected like players (until they move 200 units, attack, or 15 s)
+spawnprotect = 1
+# Bots do not attack a player or bot that is still spawn-protected
+spawnwatch = 1
+# Aim error multiplier while a bot burns (1 = none)
+burnaim = 2.0
 # Bots ignore bodies, blood and death cries
 nocorpselook = 1
 # A bot whose target has just died moves on instead of waiting there
@@ -162,7 +211,16 @@ meleedance = 1
 # Chance per second that a bot in a fight jumps aside, as players do (0 = never)
 combatjump = 0.15
 # Marine bots only set a strong target alight with the flame thrower, then take a stronger weapon
-flamemark = 1
+# (2: only a cloaked Predator, whom the fire shows, until he burns; a strong target or a Predator in plain view gets the pulse rifle)
+flamemark = 2
+# Sniper bots lob their grenade launcher's timed grenades at aliens and groups at mid range
+launcher = 1
+# A burst's first shot is not lost to rounding (on a slow server the Smart Gun bot stood firing without bullets)
+burstfix = 1
+# A bot's burst ends when its target has been out of sight a moment (it emptied it into a wall)
+burstsight = 1
+# Class weapons off on the server: bots spawn with the standard set and take the weapons of the map, as players
+weaponpickups = 1
 # The rocket or grenade of a bot killed before it landed still explodes
 orphanblasts = 1
 # Engine leak fix: an object created during another's creation no longer loses that one's property list
@@ -208,9 +266,14 @@ Rez0="botmod"
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lto", default=os.path.join(ROOT, "server", "out", "object.lto"))
-    ap.add_argument("--name", default="avp2bots-" + datetime.date.today().strftime("%Y%m%d"))
+    ap.add_argument("--ph", action="store_true", help="a Primal Hunt package (AVP2XServ.exe)")
+    ap.add_argument("--lto")
+    ap.add_argument("--name")
     a = ap.parse_args()
+    if not a.lto:
+        a.lto = os.path.join(ROOT, "server", "out_ph" if a.ph else "out", "object.lto")
+    if not a.name:
+        a.name = ("avp2bots-ph-" if a.ph else "avp2bots-") + datetime.date.today().strftime("%Y%m%d")
 
     out = os.path.join(ROOT, "release", a.name)
     if os.path.exists(out):
@@ -230,6 +293,9 @@ def main():
     shutil.copyfile(os.path.join(ROOT, "LICENSE"), os.path.join(out, "LICENSE"))
     for f in ("install.bat", "uninstall.bat", "avp2bots-setup.ps1"):  # quick install / uninstall
         shutil.copyfile(os.path.join(ROOT, "setup", f), os.path.join(out, f))
+    if a.ph:  # tells the installer to look for AVP2XServ.exe (Primal Hunt) instead of AvP2Serv.exe
+        with open(os.path.join(out, "primalhunt.txt"), "w", newline="\r\n") as f:
+            f.write("This package is for the Primal Hunt dedicated server (AVP2XServ.exe).\n")
 
     zpath = out + ".zip"
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:

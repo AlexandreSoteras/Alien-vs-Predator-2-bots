@@ -6,7 +6,7 @@
 
 # Alien vs Predator 2 bots
 
-Server-side Alien, Predator and Marine bots for **Aliens vs. Predator 2** (Monolith, 2001) multiplayer.
+Server-side Alien, Predator and Marine bots for **Aliens vs. Predator 2** (Monolith, 2001) multiplayer, and for its expansion **Primal Hunt** (see [Primal Hunt](#primal-hunt)).
 
 Players join with an unmodified game: the community [AvP2 all-in-one pack](https://avpunknown.com/avp2aio/) with the [Master Server Patch 2.4](https://avpunknown.com/avp2master/) from avpunknown.com is enough. Everything runs on the dedicated server.
 
@@ -23,6 +23,16 @@ To remove the bots, run **`uninstall.bat`**: it puts the original `customrez.txt
 Then, if you want, edit `botnav\bots.cfg`: for example `fill = 8` keeps the server at 8 players, bots making up the difference and balancing the teams. Every setting is described in [docs/ADMIN.md](docs/ADMIN.md).
 
 Players need nothing: they join with their normal game.
+
+## Primal Hunt
+
+The bots also run on a **Primal Hunt** dedicated server (the expansion, `AVP2XServ.exe`), with its multiplayer content: the Ancient Predator class, the Energy Flechette and the Dual Pistols.
+
+1. Download `avp2bots-ph-<date>.zip` from the [Releases](../../releases) page, unzip it anywhere.
+2. Close the server, then run **`install.bat`**: in this package it looks for the Primal Hunt folder (the one with `AVP2XServ.exe`).
+3. Start `AVP2XServ.exe` as usual. The commands and `botnav\bots.cfg` are the same as for AvP2.
+
+Primal Hunt's multiplayer maps are AvP2's, so the same `.nav` files are used. **Limit:** players who use the community Master Server Patch 1.1 for Primal Hunt cannot join a server built from this repository, not even on a LAN. That patch changes the network protocol, and its server part was never released. Only Primal Hunt clients without that patch can join.
 
 ## Commands
 

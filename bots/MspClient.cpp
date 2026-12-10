@@ -19,6 +19,7 @@
 #include "stdafx.h"
 #include "MultiplayerMgrDefs.h"
 #include "MspClient.h"
+#include "PhNet.h"
 #include "BotMgr.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,11 +119,18 @@ bool DecodeOne(uint8* d)
 }
 } // namespace
 
+
 bool Msp_LoadKey()
 {
     if (g_mspKeyState)
         return g_mspKeyState > 0;
     g_mspKeyState = -1;
+#ifdef PRIMAL_HUNT
+    // Primal Hunt's clients run the community MSP 1.1, not the AvP2 MSP 2.4: no lithserver.rez (see PhNet.h)
+    BotMgr_Log("MSPKEY not used: Primal Hunt build (MSP 1.1 clients)");
+    PhNet_Install();
+    return false;
+#endif
     static const char* const kFiles[] = {"lithserver.rez", "LITHSERVER.REZ"};
     for (int f = 0; f < 2; ++f)
     {
@@ -176,6 +184,36 @@ void Msp_SanitizeName(char* name)
 
 void Msp_DecodeClientData(HCLIENT hClient, void* pClientData, uint32 clientDataLen)
 {
+#ifdef PRIMAL_HUNT
+    // Primal Hunt: MSP 1.1 client data (PhNet.h), in the data passed here and in the engine's copy
+    {
+        const uint8* done = 0;
+        if (pClientData && PhNet_DecodeClientData((uint8*)pClientData, clientDataLen))
+        {
+            Sanitize((MPClientData*)pClientData);
+            done = (const uint8*)pClientData;
+        }
+        void* pStored = 0;
+        uint32 nStored = 0;
+        if (hClient && g_pLTServer->GetClientData(hClient, pStored, nStored) == LT_OK && pStored &&
+            pStored != pClientData && PhNet_DecodeClientData((uint8*)pStored, nStored))
+        {
+            Sanitize((MPClientData*)pStored);
+            done = (const uint8*)pStored;
+        }
+        const MPClientData* p = (const MPClientData*)(done ? done : (const uint8*)pClientData);
+        char name[MAX_MP_CLIENT_NAME_LENGTH];
+        memset(name, 0, sizeof(name));
+        if (p && clientDataLen >= sizeof(MPClientData))
+            memcpy(name, p->m_szName, sizeof(name) - 1);
+        Msp_SanitizeName(name);
+        BotMgr_Log("CLIENT id=%d datalen=%lu name=%s class=%d%s", hClient ? (int)g_pLTServer->GetClientID(hClient) : -1,
+                   (unsigned long)clientDataLen, name,
+                   (p && clientDataLen >= sizeof(MPClientData)) ? (int)p->m_nCharacterClass : -1,
+                   done ? " (MSP 1.1)" : "");
+        return;
+    }
+#endif
     // the data passed to OnClientEnterWorld, and the engine's stored copy if it is a different block
     uint8* done = 0;
     if (pClientData && clientDataLen == kMspDataLen && DecodeOne((uint8*)pClientData))
