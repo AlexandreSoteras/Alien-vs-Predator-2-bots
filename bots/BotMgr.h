@@ -299,6 +299,17 @@ bool BotMgr_EndPause();
 uint32 BotMgr_SfxClientId(HOBJECT hObj);
 // a stunned bot only stops moving, as a stunned player (bots.cfg stunfire); false: the AI's stun action
 bool BotMgr_StunFire(HOBJECT hObj);
+// A bot held in place by a stun or an EMP (stunfire): AttackGoal fights from where it stands (hook botrooted)
+bool BotMgr_Rooted(CAI* pAI);
+// A bot keeps its weapon pose through a weapon switch instead of "None" (hook botkeeppose, bots.cfg keeppose)
+bool BotMgr_KeepPose(HOBJECT hObj);
+// A hit the bot would turn for ends its move or burst at once (hook bothurtbreak, bots.cfg hurtbreak)
+bool BotMgr_HurtBreak(CAI* pAI);
+// A bot walking its path with its target in view faces the target and strafes (hook botfacemove, bots.cfg facemove)
+bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse);
+// A bot's model lacks a single-player animation the AI asks for: the same weapon's nearest one (hook botanimsub,
+// bots.cfg animfix). Writes it to out and returns true when there is one to try (in and out may be the same buffer).
+bool BotMgr_AnimSubstitute(HOBJECT hObj, const char* in, char* out, int outSize);
 // a bot's current weapon pointer was not its weapon attachment's any more (hook 'botweaponsync'): logged
 void BotMgr_WeaponSync(HOBJECT hObj, bool hasWeapon);
 // bots.cfg stunlike: a stunned bot plays the players' Stunned action (hook 'botstunanim') and turns at a stunned

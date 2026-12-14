@@ -22,7 +22,7 @@ float DistXZ(const Vec3& a, const Vec3& b)
     return std::sqrt(dx * dx + dz * dz);
 }
 
-BotNav::BotNav() : m_useLadders(false), m_lastExpanded(0), m_agentHeight(0.0f), m_crawlWalk(false) {}
+BotNav::BotNav() : m_useLadders(false), m_lastExpanded(0), m_agentHeight(0.0f), m_crawlWalk(false), m_avoid(0) {}
 
 bool PathBias::InCone(const Vec3& p) const
 {
@@ -415,7 +415,7 @@ bool BotNav::FindPath(int a, int b, std::vector<Vec3>* points, std::vector<int>*
             int t = ls[i].to;
             if (closed[t] || ls[i].blocked || (t != b && IsBlocked(t)) || (ls[i].kind == NAV_LADDER && !ladders) ||
                 ((ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN) && !allowClimb) ||
-                TooLow(ls[i], t))
+                TooLow(ls[i], t) || Avoided(k, t))
                 continue;
             float c = ls[i].cost;
             if (bias)

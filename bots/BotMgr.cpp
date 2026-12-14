@@ -336,6 +336,7 @@ struct Bot
     bool lastSadarTracker;   // the last SADAR shot was a tracker (kill attribution)
     // the grenade launcher's timed grenades (bots.cfg launcher): the Pipe_Grenades pool, full at spawn as a player's
     bool usesPipes;
+    bool pipePrimary; // the launcher is the class's first weapon (Ivan with gllob): always in use, not PipeUpkeep's
     int pipes;
     bool pipeOn;             // the launcher is the weapon to hold now (PipeUpkeep; BotMgr_WeaponUsable)
     LTFLOAT pipeOffAt;       // holding it with nothing left to lob at: back to the other weapons at this time
@@ -423,9 +424,19 @@ struct Bot
     LTFLOAT circleFlipAt;        // circling a stunned victim: next change of side
     bool clawHold;               // closing in: the claws' fire keys strike nothing yet (BotMgr_OnFire)
     LTFLOAT dodgeAt;             // last jump aside from a disc (bots.cfg discdodge)
+    HOBJECT dodgeDisc;           // the disc the bot last decided about, and whether it tries (bots.cfg dodgechance)
+    bool dodgeTry;
     // the drops of the bot's last path (FakeDropUpkeep): portal and landing floor point; a forced re-route
     std::vector<std::pair<Vec3, Vec3> > drops;
     bool repathNow;
+    // stuck re-route (bots.cfg stuckrepath): the waypoints of the bot's last path, and the links it got stuck on
+    // with the time each is avoided until (BotMgr_FindPath skips them for this bot)
+    std::vector<int> pathNodes;
+    std::vector<std::pair<int, int> > avoidLinks;
+    // debug: the weapon pose last seen and since when (WeaponPoseWatch)
+    std::string poseWas;
+    LTFLOAT poseSince;
+    std::vector<LTFLOAT> avoidUntil;
     int dropWatch;   // the drop whose landing the bot is moving to (-1: none)
     bool stanceLow;  // debug (stance): crouched on the floor last frame (STANCE lines at each switch)
     LTFLOAT cjCrouchUntil, cjJumpUntil, cjNext;   // crouch jump (bots.cfg crouchjump): crouched, then jump held; next
@@ -546,6 +557,13 @@ struct Config
     bool splashSafe; // no splash shot whose straight line meets something inside its blast (BotMgr_SplashSafe)
     float switchTime; // seconds a newly taken weapon needs before it fires (a player's select animation; 0 = off)
     float smartLock;  // seconds the Smart Gun's tracking needs on a new target; before it, a person's aim (0 = instant)
+    bool pipePrimary; // Ivan's launcher (his first weapon with gllob) stays in use, not only when PipeUpkeep wants it
+    bool splashProps; // splashsafe also tests solid props (model crates, railings) in front of the muzzle
+    bool faceMove;    // a bot that walks its path with its target in view faces the target (BotMgr_FaceMove)
+    bool hurtBreak;   // a hit the bot would turn for ends its move or burst at once (BotMgr_HurtBreak)
+    bool animFix;     // a bot's model lacks an AI animation: the same weapon's nearest one (BotMgr_AnimSubstitute)
+    bool keepPose;    // a bot keeps its weapon pose through a weapon switch (no one-handed "None" pose, BotMgr_KeepPose)
+    bool stuckRepath; // a stuck bot re-routes at once, around the link it is stuck on (60 s, that bot only)
     bool endPause;    // the end-of-level scoreboard and Evac's round pause: bots stand still and nobody fights (BotMgr_EndPause)
     bool crawl;       // a tall alien (Predalien) crouches through passages lower than itself, as players do (BotMgr_FindPath)
     bool preferDrops; // no climb-down link where a drop links the same two waypoints (BotNav::PreferDrops)
@@ -609,6 +627,8 @@ struct Config
     bool killMove;   // a bot whose target has just died moves on instead of waiting where it fell
     bool clawClose;  // an alien bot claws from point-blank and circles a stunned victim, as players do
     float statusEvery; // seconds between the STATUS lines (debug: 2; smaller to trace a bot's moves)
+    float dodgeChance;  // the chance a bot tries to dodge a disc it sees coming (by skill)
+    float dodgeReact;   // the disc has flown this long before a bot can react (s)
     bool discDodge;  // Marine and Predator bots that see a disc coming jump aside at the last moment
     int flameMark;   // Marine bots only mark a strong target with the flame thrower, then take a stronger weapon
                      // (2: and only a cloaked one, whom the fire shows; a visible one gets the faster weapon)
@@ -636,6 +656,7 @@ struct Config
     bool netPlay;    // Predator bots count their nets, net on purpose from up to 600 units and run up to a netted target
     bool hotbomb;    // Striker and Stalker bots carry the class's remote bombs: thrown at a target, set off by hand
     float predJump;  // chance per second that a running Predator bot with an enemy jumps on safe floor (0 = never)
+    bool jumpContext;  // combat jumps mostly under fire and in the open (JumpChance)
     float combatJump;  // chance that a Marine or Predator bot jumps at the start of a strafe leg (0 = never)
     bool noCorpseLook; // bots ignore bodies, blood and death cries (the single-player AI investigated them)
     bool meleeReach;   // a Predator bot strikes by its weapon's reach and the target's speed, and finishes a swing
@@ -808,17 +829,22 @@ void Log(const char* fmt, ...)
 // close to cheating"). Level 3 is the default bot (every value below as without the key); 1-2 are easier, 4 is a
 // strong player, 5 is beyond a person: twice the sight speed, a cloaked Predator noticed from 500 units (1500 when it
 // moves or fires) and answered with a near-normal aim. A key the admin wrote in bots.cfg keeps its own value.
+// Level 6 (a player who plays level 5 with accuracy 0.7 asked for "far awareness" against cloaked Predators, for the
+// sniper): a cloaked Predator noticed from 700 units, 2500 when it moves or fires (the rail gun's reach), and more
+// jumps at the start of strafe legs (combatjump, from 0.05 at level 1 to 0.4; players: "left/right jumps while fighting").
 void ApplySkill(const std::set<std::string>& written)
 {
     if (g_cfg.skillLevel <= 0)
         return;
-    struct Level { float accuracy, see, cloakNear, cloakFar, cloakAim, cloakAimBlind, alert; };
-    static const Level kLevels[5] = {
-        {0.25f, 0.6f, 250.0f, 600.0f, 2.5f, 4.0f, 3.0f},    // 1
-        {0.40f, 0.8f, 300.0f, 700.0f, 2.2f, 3.5f, 4.0f},    // 2
-        {0.50f, 1.0f, 300.0f, 800.0f, 2.0f, 3.0f, 5.0f},    // 3 = the defaults
-        {0.70f, 1.4f, 400.0f, 1100.0f, 1.6f, 2.2f, 7.0f},   // 4
-        {0.90f, 2.0f, 500.0f, 1500.0f, 1.25f, 1.5f, 10.0f}, // 5
+    // dodge: the chance to try a disc dodge (5 = always, as before skill levels had it); react: bots.cfg dodgereact
+    struct Level { float accuracy, see, cloakNear, cloakFar, cloakAim, cloakAimBlind, alert, jump, dodge, react; };
+    static const Level kLevels[6] = {
+        {0.25f, 0.6f, 250.0f, 600.0f, 2.5f, 4.0f, 3.0f, 0.05f, 0.20f, 0.25f},     // 1
+        {0.40f, 0.8f, 300.0f, 700.0f, 2.2f, 3.5f, 4.0f, 0.10f, 0.35f, 0.25f},     // 2
+        {0.50f, 1.0f, 300.0f, 800.0f, 2.0f, 3.0f, 5.0f, 0.15f, 0.50f, 0.25f},     // 3 = the defaults
+        {0.70f, 1.4f, 400.0f, 1100.0f, 1.6f, 2.2f, 7.0f, 0.25f, 0.75f, 0.25f},    // 4
+        {0.90f, 2.0f, 500.0f, 1500.0f, 1.25f, 1.5f, 10.0f, 0.35f, 1.00f, 0.25f},  // 5
+        {0.95f, 2.5f, 700.0f, 2500.0f, 1.1f, 1.3f, 12.0f, 0.40f, 1.00f, 0.15f},   // 6
     };
     const Level& l = kLevels[g_cfg.skillLevel - 1];
     if (!written.count("accuracy"))
@@ -835,6 +861,12 @@ void ApplySkill(const std::set<std::string>& written)
         g_cfg.cloakAimBlind = l.cloakAimBlind;
     if (!written.count("alert"))
         g_cfg.alertTime = l.alert;
+    if (!written.count("combatjump"))
+        g_cfg.combatJump = l.jump;
+    if (!written.count("dodgechance"))
+        g_cfg.dodgeChance = l.dodge;
+    if (!written.count("dodgereact"))
+        g_cfg.dodgeReact = l.react;
 }
 
 void LoadConfig()
@@ -862,6 +894,13 @@ void LoadConfig()
     g_cfg.switchTime = 0.7f;
     g_cfg.smartLock = 0.6f;
     g_cfg.endPause = true;
+    g_cfg.stuckRepath = true;
+    g_cfg.keepPose = true;
+    g_cfg.animFix = true;
+    g_cfg.faceMove = true;
+    g_cfg.hurtBreak = true;
+    g_cfg.splashProps = true;
+    g_cfg.pipePrimary = true;
     g_cfg.crawl = true;
     g_cfg.preferDrops = true;
     g_cfg.headroom = true;
@@ -920,6 +959,8 @@ void LoadConfig()
     g_cfg.killMove = true;   // on: package e (A/B, all keys on: no species out of line)
     g_cfg.clawClose = true;  // on: package e (A/B, all keys on: no species out of line)
     g_cfg.statusEvery = 2.0f;
+    g_cfg.dodgeChance = 1.0f;
+    g_cfg.dodgeReact = 0.25f;
     g_cfg.discDodge = true;  // on: package e (A/B, all keys on: no species out of line)
     g_cfg.flameMark = 2;     // 1 on: package e (A/B, all keys on: no species out of line); 2: 2026-12-10
     g_cfg.launcher = true;
@@ -960,6 +1001,7 @@ void LoadConfig()
     g_cfg.netPlay = true;
     g_cfg.hotbomb = true;
     g_cfg.predJump = 0.6f;
+    g_cfg.jumpContext = true;
     g_cfg.combatJump = 0.15f;   // on: package e (A/B, all keys on: no species out of line)
     g_cfg.tail = true;
     g_cfg.pounceStun = true;
@@ -992,7 +1034,7 @@ void LoadConfig()
         for (size_t i = 0; i < lower.size(); ++i)
             lower[i] = (char)tolower((unsigned char)lower[i]);
         written.insert(lower);
-        if (!_stricmp(key, "skill")) g_cfg.skillLevel = value < 0.0f ? 0 : (value > 5.0f ? 5 : (int)(value + 0.5f));
+        if (!_stricmp(key, "skill")) g_cfg.skillLevel = value < 0.0f ? 0 : (value > 6.0f ? 6 : (int)(value + 0.5f));
         else if (!_stricmp(key, "seefactor")) g_cfg.seeFactor = Clamp(value, 0.25f, 4.0f);
         else if (!_stricmp(key, "cloakaim")) g_cfg.cloakAim = Clamp(value, 1.0f, 5.0f);
         else if (!_stricmp(key, "cloakaimblind")) g_cfg.cloakAimBlind = Clamp(value, 1.0f, 5.0f);
@@ -1019,6 +1061,13 @@ void LoadConfig()
         else if (!_stricmp(key, "switchtime")) g_cfg.switchTime = value < 0.0f ? 0.0f : value;
         else if (!_stricmp(key, "smartlock")) g_cfg.smartLock = value < 0.0f ? 0.0f : value;
         else if (!_stricmp(key, "endpause")) g_cfg.endPause = value != 0.0f;
+        else if (!_stricmp(key, "stuckrepath")) g_cfg.stuckRepath = value != 0.0f;
+        else if (!_stricmp(key, "keeppose")) g_cfg.keepPose = value != 0.0f;
+        else if (!_stricmp(key, "animfix")) g_cfg.animFix = value != 0.0f;
+        else if (!_stricmp(key, "hurtbreak")) g_cfg.hurtBreak = value != 0.0f;
+        else if (!_stricmp(key, "facemove")) g_cfg.faceMove = value != 0.0f;
+        else if (!_stricmp(key, "splashprops")) g_cfg.splashProps = value != 0.0f;
+        else if (!_stricmp(key, "pipeprimary")) g_cfg.pipePrimary = value != 0.0f;
         else if (!_stricmp(key, "crawl")) g_cfg.crawl = value != 0.0f;
         else if (!_stricmp(key, "preferdrops")) g_cfg.preferDrops = value != 0.0f;
         else if (!_stricmp(key, "headroom")) g_cfg.headroom = value != 0.0f;
@@ -1074,6 +1123,8 @@ void LoadConfig()
         else if (!_stricmp(key, "killmove")) g_cfg.killMove = value != 0.0f;
         else if (!_stricmp(key, "clawclose")) g_cfg.clawClose = value != 0.0f;
         else if (!_stricmp(key, "statusevery")) g_cfg.statusEvery = value < 0.05f ? 0.05f : value;
+        else if (!_stricmp(key, "dodgechance")) g_cfg.dodgeChance = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+        else if (!_stricmp(key, "dodgereact")) g_cfg.dodgeReact = value < 0.05f ? 0.05f : value;
         else if (!_stricmp(key, "discdodge")) g_cfg.discDodge = value != 0.0f;
         else if (!_stricmp(key, "flamemark")) g_cfg.flameMark = value <= 0.0f ? 0 : (value >= 2.0f ? 2 : 1);
         else if (!_stricmp(key, "launcher")) g_cfg.launcher = value != 0.0f;
@@ -1113,6 +1164,7 @@ void LoadConfig()
         else if (!_stricmp(key, "netplay")) g_cfg.netPlay = value != 0.0f;
         else if (!_stricmp(key, "hotbomb")) g_cfg.hotbomb = value != 0.0f;
         else if (!_stricmp(key, "predjump")) g_cfg.predJump = value < 0.0f ? 0.0f : (value > 2.0f ? 2.0f : value);
+        else if (!_stricmp(key, "jumpcontext")) g_cfg.jumpContext = value != 0.0f;
         else if (!_stricmp(key, "combatjump")) g_cfg.combatJump = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
         else if (!_stricmp(key, "tail")) g_cfg.tail = value != 0.0f;
         else if (!_stricmp(key, "pouncestun")) g_cfg.pounceStun = value != 0.0f;
@@ -2829,6 +2881,26 @@ void NetEscapeUpkeep(Bot& b, CAI* ai, LTFLOAT now)
             ht ? " (at the enemy)" : "");
 }
 
+// debug: each change of a bot's weapon pose (the weapon animation layer, "None" = no pose: the model holds its weapon
+// in one hand, "as if it was a pistol"), with how long the pose it leaves lasted and the weapon in hand
+void WeaponPoseWatch(Bot& b, CAI* ai)
+{
+    CharacterAnimation* an = ai->GetAnimation();
+    if (!an)
+        return;
+    const char* ref = an->GetLayerReference(ANIMSTYLELAYER_WEAPON);
+    const std::string pose = ref ? ref : "-";
+    if (pose == b.poseWas)
+        return;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const CWeapon* cw = ai->GetCurrentWeaponPtr();
+    const WEAPON* wd = cw ? g_pWeaponMgr->GetWeapon(cw->GetId()) : 0;
+    Log("WEAPPOSE %s %s -> %s after %.2f s held=%s", b.name.c_str(), b.poseWas.empty() ? "(spawn)" : b.poseWas.c_str(),
+        pose.c_str(), b.poseWas.empty() ? 0.0f : (float)(now - b.poseSince), wd ? wd->szName : "-");
+    b.poseWas = pose;
+    b.poseSince = now;
+}
+
 // Per update, for a live Predator bot: the cloak's costs, the sift's and the medicomp's keys, and what a player
 // does between fights: sift when low, medicomp when hurt, cloak again after a decloak.
 void EnergyUpkeep(Bot& b, CAI* ai)
@@ -2898,6 +2970,11 @@ void EnergyUpkeep(Bot& b, CAI* ai)
             WalkOnly(b, ai, false);
         }
     }
+
+    // an EMP empties a Predator's energy and keeps it at 0 while it lasts, as a player's (CCharacter::HandleEMPEffect,
+    // each frame of the effect, which also forces the cloak off); the bot's pool is ours, so it was left full
+    if (g_pLTServer->GetObjectUserFlags(ai->m_hObject) & USRFLG_CHAR_EMPEFFECT)
+        b.energy = 0.0f;
 
     // between fights: the medicomp when hurt (a sift first when the energy is short), a sift when low
     if (b.siftUntil == 0.0f && b.mediUntil == 0.0f && !ai->HasTarget())
@@ -3172,6 +3249,7 @@ bool Spawn(Bot& b)
     b.sadarLocked = false;
     // the launcher is a weapon of its own: its primary pool is full at spawn (Pipe_Grenades DefaultAmount 12)
     b.usesPipes = std::find(loadout.begin(), loadout.end(), std::string(kLauncher)) != loadout.end();
+    b.pipePrimary = g_cfg.pipePrimary && b.usesPipes && !_stricmp(loadout[0].c_str(), kLauncher);
     b.pipes = b.usesPipes ? PoolDefault("Pipe_Grenades", 12) : 0;
     b.pipeOn = false;
     b.pipeOffAt = b.pipeNext = 0.0f;
@@ -3210,6 +3288,8 @@ bool Spawn(Bot& b)
     b.circleFlipAt = 0.0f;
     b.clawHold = false;
     b.dodgeAt = -100.0f;
+    b.dodgeDisc = LTNULL;
+    b.dodgeTry = false;
     b.netRollAt = b.netNext = 0.0f;
     b.bombRollAt = b.bombNext = b.bombModeUntil = b.bombHeldAt = b.bombSeenAt = b.bombCheckAt = 0.0f;
     b.bombLastShot = -100.0f;
@@ -3218,6 +3298,11 @@ bool Spawn(Bot& b)
     b.tjNext = b.tjJumpUntil = b.tjAirUntil = 0.0f;
     b.drops.clear();
     b.repathNow = false;
+    b.pathNodes.clear();
+    b.poseWas.clear();
+    b.poseSince = 0.0f;
+    b.avoidLinks.clear();
+    b.avoidUntil.clear();
     b.dropWatch = -1;
     b.stanceLow = false;
     b.cjCrouchUntil = 0.0f;
@@ -3596,6 +3681,21 @@ void LogStatus(Bot& b, LTFLOAT now)
             Log("  ANIM %s set=%s trans=%d moveOK=%d moveOKnext=%d action=%s recoil=%d",
                 b.name.c_str(), ts ? ts->szName : "?", (int)an->UsingTransAnim(), (int)an->MovementAllowed(LTTRUE),
                 (int)an->MovementAllowed(LTFALSE), actionRef ? actionRef : "-", (int)ai->IsRecoiling());
+            // the weapon pose (CAI::UpdateAnimation: the AI weapon's WeaponAnimation, else the held weapon's name;
+            // "None" when the model has no such set). Players: "he held the minigun as if it was a pistol", "seen it
+            // with the smartgun too sometimes". Logged when the pose is not the held weapon's or the AI's weapon
+            // entry is not the weapon attached.
+            const AIWBM_AIWeapon* wb = ai->GetCurrentWeaponButesPtr();
+            const CWeapon* cw = ai->GetCurrentWeaponPtr();
+            const WEAPON* wd = cw ? g_pWeaponMgr->GetWeapon(cw->GetId()) : 0;
+            if (wb && wb->eRace != AIWBM_AIWeapon::Alien)
+            {
+                const char* weaponRef = an->GetLayerReference(ANIMSTYLELAYER_WEAPON);
+                const char* want = !wb->AnimReference.empty() ? wb->AnimReference.c_str() : wd ? wd->szName : "-";
+                if (!weaponRef || _stricmp(weaponRef, want) || !wd || _stricmp(wb->WeaponName.c_str(), wd->szName))
+                    Log("  WEAPANIM %s pose=%s want=%s aiweapon=%s held=%s", b.name.c_str(), weaponRef ? weaponRef : "-",
+                        want, wb->Name.c_str(), wd ? wd->szName : "-");
+            }
         }
 
         // combat movement since the last report (seconds with a target: moving faster than 50 u/s, in a fire
@@ -3628,7 +3728,9 @@ void LogStatus(Bot& b, LTFLOAT now)
 
     // stuck: roaming but moved less than 48 units over the last 6 seconds (not counted in a Survivor pause, where
     // the round is over or about to start and a bot may stand still)
-    if (now - b.checkTime >= 6.0f && SurvivorPause())
+    // (nor in the end-of-level scoreboard or Evac's round pause, where bots stand still on purpose: BotMgr_EndPause;
+    // 2/3 of the Evac STUCK reports in a farm run were bots waiting for the next round)
+    if (now - b.checkTime >= 6.0f && (SurvivorPause() || BotMgr_EndPause()))
     {
         b.checkTime = now;
         b.checkPos = pos;
@@ -3664,6 +3766,34 @@ void LogStatus(Bot& b, LTFLOAT now)
             b.stuckCount++;
             Log("STUCK %s pos=%.0f %.0f %.0f goal=%s%s count=%d", b.name.c_str(), pos.x, pos.y, pos.z, goal.c_str(),
                 onLadder ? " ladder" : "", b.stuckCount);
+            // re-route now rather than push on for 18 s until UNSTICK: a bot that fell off its path (an alien through
+            // evac_verloc's glass ran at a waypoint 480 units above it) gets a path from where it is, and one pushing
+            // against a link its box does not fit (aliens are 24 wide, the graph's agent 16) avoids that link
+            if (g_cfg.stuckRepath && !onLadder)
+            {
+                const Vec3 feet(pos.x, pos.y - ai->GetDims().y, pos.z);
+                int j = -1;
+                float best = 96.0f;
+                for (size_t k = 0; k < b.pathNodes.size(); ++k)
+                {
+                    const float d = avp2bots::Dist(feet, g_nav.Node(b.pathNodes[k]).pos);
+                    if (d < best)
+                    {
+                        best = d;
+                        j = (int)k;
+                    }
+                }
+                if (j >= 0 && j + 1 < (int)b.pathNodes.size())
+                {
+                    b.avoidLinks.push_back(std::make_pair(b.pathNodes[j], b.pathNodes[j + 1]));
+                    b.avoidUntil.push_back(now + 60.0f);
+                    Log("STUCKAVOID %s link %d -> %d for 60 s", b.name.c_str(), b.pathNodes[j], b.pathNodes[j + 1]);
+                }
+                else
+                    Log("STUCKREPATH %s (off its path)", b.name.c_str());
+                b.pathNodes.clear();
+                b.repathNow = true;
+            }
             // stuck on the way to an ammo box: no box runs to that box for two minutes
             if (HOBJECT hb = b.goalBox.GetHOBJECT())
             {
@@ -3893,6 +4023,7 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.sadarSince = 0.0f;
     b.sadarLocked = false;
     b.usesPipes = b.pipeOn = false;
+    b.pipePrimary = false;
     b.pickedUp = false;
     b.ownedCheck = 0.0f;
     b.pipes = 0;
@@ -3937,6 +4068,8 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.circleFlipAt = 0.0f;
     b.clawHold = false;
     b.dodgeAt = -100.0f;
+    b.dodgeDisc = LTNULL;
+    b.dodgeTry = false;
     b.netRollAt = b.netNext = 0.0f;
     b.bombRollAt = b.bombNext = b.bombModeUntil = b.bombHeldAt = b.bombSeenAt = b.bombCheckAt = 0.0f;
     b.bombLastShot = -100.0f;
@@ -3945,6 +4078,11 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.tjNext = b.tjJumpUntil = b.tjAirUntil = 0.0f;
     b.drops.clear();
     b.repathNow = false;
+    b.pathNodes.clear();
+    b.poseWas.clear();
+    b.poseSince = 0.0f;
+    b.avoidLinks.clear();
+    b.avoidUntil.clear();
     b.dropWatch = -1;
     b.stanceLow = false;
     b.cjCrouchUntil = 0.0f;
@@ -4173,6 +4311,55 @@ bool BotMgr_OrphanBlasts()
 bool BotMgr_StunFire(HOBJECT hObj)
 {
     return g_cfg.stunFire && FindBot(hObj) != 0;
+}
+
+bool BotMgr_AnimSubstitute(HOBJECT hObj, const char* in, char* out, int outSize)
+{
+    if (!g_cfg.animFix || !in || g_bots.empty() || !FindBot(hObj))
+        return false;
+    // the multiplayer models have, for each weapon suffix (_Smg, _Rf1, _Ps1, _SDR, _Kn1): Idl1, WF, WB, RF, RB,
+    // SM, S_Reload, C_Idl, CF, CB, Jump, Stunned; the AI also asks for these single-player ones
+    static const char* const kRules[][2] = {
+        {"Idl_Inv_", "Idl1_"}, {"Idl2_", "Idl1_"}, {"Idl3_", "Idl1_"}, {"Idl_", "Idl1_"},
+        {"WFIn_", "WF_"}, {"Step_L_", "WF_"}, {"Step_R_", "WF_"}, {"C_Reload_", "C_Idl_"},
+    };
+    // never a transition "A>B": a missing one must fail (the stand-in loops and the transition never ends, and a
+    // bot's fire action only aims during a transition: 12 % of the bots' time without a shot in the first try)
+    std::string from(in), to;
+    if (from.find('>') != std::string::npos)
+        return false;
+    for (size_t i = 0; i < sizeof(kRules) / sizeof(kRules[0]) && to.empty(); ++i)
+    {
+        const size_t n = strlen(kRules[i][0]);
+        if (from.size() > n && !_strnicmp(from.c_str(), kRules[i][0], n))
+            to = std::string(kRules[i][1]) + from.substr(n);
+    }
+    if (to.empty() || (int)to.size() >= outSize)
+        return false;
+    if (g_cfg.debug)
+    {
+        static std::set<std::string> logged;   // each substitution once per run
+        if (logged.insert(from + ">" + to).second)
+            Log("ANIMSUB %s: %s -> %s", ObjectLabel(hObj).c_str(), from.c_str(), to.c_str());
+    }
+    strcpy(out, to.c_str());
+    return true;
+}
+
+bool BotMgr_KeepPose(HOBJECT hObj)
+{
+    if (!g_cfg.keepPose || g_bots.empty() || !FindBot(hObj))
+        return false;
+    // only when a pose is already set (the first update after a spawn still gets "None")
+    CAI* ai = dynamic_cast<CAI*>(g_pLTServer->HandleToObject(hObj));
+    CharacterAnimation* an = ai ? ai->GetAnimation() : 0;
+    const char* ref = an ? an->GetLayerReference(ANIMSTYLELAYER_WEAPON) : 0;
+    return ref && *ref && _stricmp(ref, "None") != 0;
+}
+
+bool BotMgr_Rooted(CAI* pAI)
+{
+    return pAI && g_cfg.stunFire && pAI->IsStunned() && !pAI->IsNetted() && FindBot(pAI->m_hObject) != 0;
 }
 
 // A bot's CAI::m_pCurrentWeapon pointed at a freed weapon once (TargetAimPoint read garbage: evac_colony as Deathmatch,
@@ -6665,6 +6852,11 @@ bool BotMgr_WeaponUsable(HOBJECT hAI, const char* szWeapon)
         // the grenade launcher: only while PipeUpkeep wants it in hand, with grenades left (bots.cfg launcher; off:
         // never, as before, which the longer launcher ranges of kMPWeapons would otherwise change)
         Bot* b = FindBot(hAI);
+        // Ivan's own first weapon (gllob): in use while it has grenades, as for a player; the launcher rule had made it
+        // the Sniper's occasional weapon for him too, which left him the flame thrower and the shotgun: he ran at
+        // targets 2000 units away with them (K/D 0.12 in the farm, the weakest class on prod)
+        if (b && b->pipePrimary)
+            return b->pipes > 0;
         if (b && HumanBot(b->species))
             return g_cfg.launcher && b->usesPipes && b->pipeOn && b->pipes > 0;
     }
@@ -6683,6 +6875,12 @@ bool BotMgr_WeaponUsable(HOBJECT hAI, const char* szWeapon)
     // a net: one left, the last one's time over, and a target that a net would hold (bots.cfg netplay)
     if (g_cfg.netPlay && !_stricmp(szWeapon, "Net_Gun_MP"))
         return bot->nets > 0 && g_pLTServer->GetTime() >= bot->netNext && NetWorth(BotAI(*bot));
+    // under an EMP the energy stays at 0 (EnergyUpkeep) and a sift cannot refill it while the effect lasts: a player
+    // takes a weapon that needs none (the bot held its plasma caster or pistol, firing nothing, for 10 s)
+    if ((g_pLTServer->GetObjectUserFlags(hAI) & USRFLG_CHAR_EMPEFFECT) &&
+        (!_stricmp(szWeapon, "Predator_Pistol_MP") || !_stricmp(szWeapon, "Shoulder_Cannon_MP")
+        ))
+        return false;
     if (!g_cfg.predAmmo)
         return true;
     if (!_stricmp(szWeapon, "Spear_Gun_MP"))
@@ -7213,7 +7411,7 @@ bool PipeWanted(CAI* ai)
 
 void PipeUpkeep(Bot& b, CAI* ai)
 {
-    if (!g_cfg.launcher || !HumanBot(b.species) || !b.usesPipes)
+    if (!g_cfg.launcher || !HumanBot(b.species) || !b.usesPipes || b.pipePrimary)
         return;
     const LTFLOAT now = g_pLTServer->GetTime();
     const AIWBM_AIWeapon* w = ai->GetCurrentWeaponButesPtr();
@@ -8144,8 +8342,8 @@ void BotMgr_PostStartWorld()
     NestedCreateFixUpkeep();       // engine property-list fix (bots.cfg nestedcreate)
     if (g_cfg.skillLevel > 0)
         Log("SKILL level %d: accuracy %.2f, sight x%.2f, cloak seen within %.0f (%.0f moving or firing), cloak aim x%.2f "
-            "(x%.2f beyond), alert %.0f s", g_cfg.skillLevel, g_cfg.accuracy, g_cfg.seeFactor, g_cfg.cloakNear,
-            g_cfg.cloakFar, g_cfg.cloakAim, g_cfg.cloakAimBlind, g_cfg.alertTime);
+            "(x%.2f beyond), alert %.0f s, combat jumps %.2f, disc dodge %.2f after %.2f s", g_cfg.skillLevel, g_cfg.accuracy, g_cfg.seeFactor, g_cfg.cloakNear,
+            g_cfg.cloakFar, g_cfg.cloakAim, g_cfg.cloakAimBlind, g_cfg.alertTime, g_cfg.combatJump, g_cfg.dodgeChance, g_cfg.dodgeReact);
     EmptySoundsFixUpkeep();        // engine sound-record fix (bots.cfg emptysounds)
 
     g_map = CurrentMapName();
@@ -8360,6 +8558,8 @@ void BotMgr_Update()
                 continue;
             }
             EnergyUpkeep(b, ai);
+            if (g_cfg.debug)
+                WeaponPoseWatch(b, ai);
             VisionUpkeep(b, ai);
             AmmoUpkeep(b, ai);
             AltFireUpkeep(b, ai);
@@ -9042,7 +9242,8 @@ bool BotMgr_OnFire(HOBJECT hShooter)
         if ((pistol && bot->energy < EnergyAmmo("Predator_Pistol_Ammo_MP", 6.0f)) ||
             (cannon && bot->energy < 3.0f * EnergyUnit()))
         {
-            StartSift(*bot, ai, w->Name.c_str());
+            if (!(g_pLTServer->GetObjectUserFlags(hShooter) & USRFLG_CHAR_EMPEFFECT))   // useless under an EMP
+                StartSift(*bot, ai, w->Name.c_str());
             return false;
         }
         // the energy is spent in BotMgr_FireCommit, once the shot really leaves (not held by the aim check)
@@ -9170,13 +9371,10 @@ bool BotMgr_HurtSwitch(HOBJECT hAI)
     return g_cfg.hurtSwitch && BotMgr_IsBot(hAI);
 }
 
-HOBJECT BotMgr_HurtTarget(CAI* pAI, LTVector* pPos)
+// Would the bot turn on hNew, which has just hurt it (bots.cfg hurtswitch)? The reason, or 0 when it keeps its target;
+// the HURTKEEP debug line only when 'log' (each hit is decided once, by BotMgr_HurtTarget).
+const char* HurtWhy(Bot* b, CAI* pAI, HOBJECT hNew, bool log)
 {
-    Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
-    const HOBJECT hNew = b ? b->hurtNew.GetHOBJECT() : LTNULL;
-    if (!hNew)
-        return LTNULL;
-    b->hurtNew = (HOBJECT)LTNULL;   // each hit is looked at once
     const HOBJECT hTarget = pAI->HasTarget() ? pAI->GetTarget().GetObject().GetHOBJECT() : LTNULL;
     CCharacter* foe = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hNew));
     const LTFLOAT now = g_pLTServer->GetTime();
@@ -9184,34 +9382,73 @@ HOBJECT BotMgr_HurtTarget(CAI* pAI, LTVector* pPos)
     const LTFLOAT ago = HurtAgo(*b, hNew, now);
     if (hNew == hTarget || !foe || foe->IsDead() || !g_pCharacterMgr->AreEnemies(*pAI, *foe) || ago < 0.0f ||
         ago > kHurtMemory)
-        return LTNULL;
-    const LTVector foePos = CharPos(foe);
-    const char* why = "no target";
-    if (hTarget)
     {
-        if (now - b->hurtSwitchAt < kHurtSwitchGap)
-            return LTNULL;
-        const CAITarget& t = pAI->GetTarget();
-        const LTFLOAT targetHurt = HurtAgo(*b, hTarget, now);
-        const float foeDist = (foePos - pAI->GetPosition()).Mag();
-        const float targetDist = (t.GetPosition() - pAI->GetPosition()).Mag();
-        const AIWBM_AIWeapon* w = pAI->GetCurrentWeaponButesPtr();
-        const bool melee = b->species == BOT_ALIEN || (w && w->bMeleeWeapon);
-        if (!t.IsPartiallyVisible())
-            why = "target out of sight";
-        else if ((targetHurt < 0.0f || targetHurt > kHurtMemory) && !(melee && foeDist > kHurtFarther * targetDist))
-            why = "target not hurting it";
-        else if (foeDist < kHurtCloser * targetDist)
-            why = "closer";
-        else
-            return LTNULL;
+        if (log && g_cfg.debug && hNew != hTarget)
+            Log("HURTKEEP %s <- %s (%s) ago=%.1f", b->name.c_str(), ObjectLabel(hNew).c_str(),
+                !foe ? "no character" : foe->IsDead() ? "dead" : !g_pCharacterMgr->AreEnemies(*pAI, *foe) ? "not an enemy" : "stale", ago);
+        return 0;
     }
-    b->hurtSwitchAt = now;
+    if (!hTarget)
+        return "no target";
+    if (now - b->hurtSwitchAt < kHurtSwitchGap)
+    {
+        if (log && g_cfg.debug)
+            Log("HURTKEEP %s <- %s (gap) target=%s", b->name.c_str(), ObjectLabel(hNew).c_str(), ObjectLabel(hTarget).c_str());
+        return 0;
+    }
+    const CAITarget& t = pAI->GetTarget();
+    const LTFLOAT targetHurt = HurtAgo(*b, hTarget, now);
+    const float foeDist = (CharPos(foe) - pAI->GetPosition()).Mag();
+    const float targetDist = (t.GetPosition() - pAI->GetPosition()).Mag();
+    const AIWBM_AIWeapon* w = pAI->GetCurrentWeaponButesPtr();
+    const bool melee = b->species == BOT_ALIEN || (w && w->bMeleeWeapon);
+    if (!t.IsPartiallyVisible())
+        return "target out of sight";
+    if ((targetHurt < 0.0f || targetHurt > kHurtMemory) && !(melee && foeDist > kHurtFarther * targetDist))
+        return "target not hurting it";
+    if (foeDist < kHurtCloser * targetDist)
+        return "closer";
+    if (log && g_cfg.debug)
+        Log("HURTKEEP %s <- %s (target hurts it, not closer) target=%s targetHurt=%.1f foeDist=%.0f targetDist=%.0f",
+            b->name.c_str(), ObjectLabel(hNew).c_str(), ObjectLabel(hTarget).c_str(), targetHurt, foeDist, targetDist);
+    return 0;
+}
+
+HOBJECT BotMgr_HurtTarget(CAI* pAI, LTVector* pPos)
+{
+    Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
+    const HOBJECT hNew = b ? b->hurtNew.GetHOBJECT() : LTNULL;
+    if (!hNew)
+        return LTNULL;
+    b->hurtNew = (HOBJECT)LTNULL;   // each hit is looked at once
+    const char* why = HurtWhy(b, pAI, hNew, true);
+    if (!why)
+        return LTNULL;
+    const HOBJECT hTarget = pAI->HasTarget() ? pAI->GetTarget().GetObject().GetHOBJECT() : LTNULL;
+    const LTVector foePos = CharPos(dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hNew)));
+    b->hurtSwitchAt = g_pLTServer->GetTime();
     *pPos = foePos;
     if (g_cfg.debug)
         Log("HURTSWITCH %s -> %s (%s) was=%s dist=%.0f", b->name.c_str(), ObjectLabel(hNew).c_str(), why,
             hTarget ? ObjectLabel(hTarget).c_str() : "none", (foePos - pAI->GetPosition()).Mag());
     return hNew;
+}
+
+// bots.cfg hurtbreak (hook 'bothurtbreak', CAI::Update): the AI updates its goals, and so looks at who hurt it, only
+// between actions, and a move or a burst cannot be interrupted: a bot ran on, or fired its burst at a far target, while
+// an enemy clawed it from behind (players: "here he ignored my attack"; a Corporate pounced on and clawed to death
+// while it fired at a target 2500 units away it could not even see). A hit it would turn for ends that action at once.
+bool BotMgr_HurtBreak(CAI* pAI)
+{
+    if (!g_cfg.hurtSwitch || !g_cfg.hurtBreak || g_bots.empty())
+        return false;
+    Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
+    const HOBJECT hNew = b ? b->hurtNew.GetHOBJECT() : LTNULL;
+    if (!hNew || !HurtWhy(b, pAI, hNew, false))
+        return false;
+    if (g_cfg.debug)
+        Log("HURTBREAK %s <- %s", b->name.c_str(), ObjectLabel(hNew).c_str());
+    return true;
 }
 
 // bots.cfg spawnwatch (hook 'botspawnwatch', CAISenseSeeEnemy::IgnoreCharacter): a bot's eyes pass over a
@@ -9223,16 +9460,21 @@ bool BotMgr_SpawnWatch(HOBJECT hAI, HOBJECT hChar)
     return g_cfg.spawnWatch && hChar && SpawnProtected(hChar) && BotMgr_IsBot(hAI);
 }
 
-// What a splash shot's straight line meets first: world geometry, world models (doors, crates) and live characters
-// other than the shooter (a rocket hits the ally or the enemy standing in front of the muzzle).
+// What a splash shot's straight line meets first: world geometry, world models (doors, crates), solid props (model
+// crates, railings, walkways: Survivor logs 2026-12-14, a SADAR rocket fired at a target 1400-1600 units away burst
+// 0.02 s later on "Prop7", "walkway10"... beside the bot, 400 damage to it; the props were not tested) and live
+// characters other than the shooter (a rocket hits the ally or the enemy standing in front of the muzzle).
 LTBOOL SplashFilter(HOBJECT hObj, void* pUser)
 {
     if (hObj == (HOBJECT)pUser)
         return LTFALSE;
-    if (g_pLTServer->GetObjectType(hObj) == OT_WORLDMODEL)
+    const uint32 type = g_pLTServer->GetObjectType(hObj);
+    if (type == OT_WORLDMODEL)
         return LTTRUE;
     CCharacter* c = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hObj));
-    return c && !c->IsDead();
+    if (c)
+        return !c->IsDead() || g_cfg.splashProps;   // a rocket burst on a body lying in front of the bot too
+    return g_cfg.splashProps && type == OT_MODEL && (g_pLTServer->GetObjectFlags(hObj) & FLAG_SOLID) ? LTTRUE : LTFALSE;
 }
 
 bool BotMgr_SplashSafe(HOBJECT hShooter, const LTVector& vFirePos, const LTVector& vPath)
@@ -9255,6 +9497,32 @@ bool BotMgr_SplashSafe(HOBJECT hShooter, const LTVector& vFirePos, const LTVecto
     dir.Norm();
     IntersectQuery q;
     IntersectInfo info;
+    // the muzzle itself inside a wall (the bot against it): a ray that starts inside solid meets nothing, so the
+    // way from the bot's middle, at the muzzle's height, to just past the muzzle first (Survivor: SADAR rockets that
+    // burst 0.02 s after the shot on the bot, at targets 1400 units away)
+    if (g_cfg.splashProps)
+    {
+        LTVector mid = ai->GetPosition();
+        mid.y = vFirePos.y;
+        q.m_From = mid;
+        q.m_To = vFirePos + dir * 16.0f;
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        q.m_FilterFn = SplashFilter;
+        q.m_pUserData = hShooter;
+        if (g_pLTServer->IntersectSegment(&q, &info))
+        {
+            Bot* mb = FindBot(hShooter);
+            const LTFLOAT mnow = g_pLTServer->GetTime();
+            ++g_splashHeld;
+            if (mb && mnow >= mb->splashLogAt)
+            {
+                Log("SPLASHHOLD %s %s muzzle blocked (%.0f from the bot) on %s", mb->name.c_str(), ammo->szName,
+                    (info.m_Point - mid).Mag(), info.m_hObject ? ObjectLabel(info.m_hObject).c_str() : "world");
+                mb->splashLogAt = mnow + 2.0f;
+            }
+            return false;
+        }
+    }
     q.m_From = vFirePos;
     q.m_To = vFirePos + dir * (r + 64.0f);
     q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
@@ -10114,6 +10382,47 @@ bool JumpFloorSafe(CAI* ai, const LTVector& pos, const LTVector& legDest)
     return true;
 }
 
+// Players jump when they are shot at and where there is room to land (a player: "jumping left and right increases in
+// open areas and if enemy is spotted ... when player is firing at the bot then the main jump left and right happens").
+// The leg's chance (bots.cfg combatjump, by skill) is doubled under fire (a hit in the last 1.5 s, or the target
+// fired toward the bot in the last 0.6 s) and halved otherwise, then halved again with a wall within kJumpRoom on
+// either side. Under fire in the open: 2x; calm in the open: 0.5x.
+const float kJumpRoom = 200.0f;   // my choice: a running jump's sideways reach and a body
+
+bool UnderFire(const Bot& b, CAI* ai, LTFLOAT now)
+{
+    for (int i = 0; i < 4; ++i)
+        if (b.hurt[i].h.GetHOBJECT() && now - b.hurt[i].t < 1.5f)
+            return true;
+    const CCharacter* tc = ai->GetTarget().GetCharacterPtr();
+    if (!tc)
+        return false;
+    const CharFireInfo& fi = tc->GetLastFireInfo();
+    if (now - fi.fTime > 0.6f || fi.vFiredDir.MagSqr() < 0.5f)
+        return false;
+    LTVector to = ai->GetPosition() - fi.vFiredPos;
+    const float d = to.Mag();
+    return d > 1.0f && fi.vFiredDir.Dot(to) > 0.96f * d * fi.vFiredDir.Mag();   // within ~16 degrees of the bot
+}
+
+float JumpChance(const Bot& b, CAI* ai, LTFLOAT now, const LTVector& pos, const LTVector& face, const char** why)
+{
+    *why = "flat";
+    if (!g_cfg.jumpContext)
+        return g_cfg.combatJump;
+    const bool fire = UnderFire(b, ai, now);
+    float p = g_cfg.combatJump * (fire ? 2.0f : 0.5f);
+    LTVector side(-face.z, 0.0f, face.x);
+    side.Norm();
+    const LTVector waist(pos.x, pos.y, pos.z);
+    const bool open = !RayHit(waist, waist + side * kJumpRoom, ai->m_hObject) &&
+                      !RayHit(waist, waist - side * kJumpRoom, ai->m_hObject);
+    if (!open)
+        p *= 0.5f;
+    *why = fire ? (open ? "fire,open" : "fire,tight") : (open ? "calm,open" : "calm,tight");
+    return p > 1.0f ? 1.0f : p;
+}
+
 bool DriveCombatMove(Bot& b, CAI* ai, LTFLOAT now, float dt, const AIAction* act)
 {
     CombatMove& c = b.cm;
@@ -10228,14 +10537,15 @@ bool DriveCombatMove(Bot& b, CAI* ai, LTFLOAT now, float dt, const AIAction* act
     // now and then a jump at the start of a leg, as players add jumps to their strafing (players: "sometimes they
     // also add jumps to their movement"): on a leg long enough for the landing (CheckLeg checked its floor), not at
     // close quarters; the strafe flags below give it its direction
+    const char* jumpWhy = "";
     if (newLeg && g_cfg.combatJump > 0.0f && rel.Mag() >= 160.0f && face.Mag() >= 300.0f &&
-        GetRandom(0.0f, 1.0f) < g_cfg.combatJump && JumpFloorSafe(ai, pos, c.legDest))
+        GetRandom(0.0f, 1.0f) < JumpChance(b, ai, now, pos, face, &jumpWhy) && JumpFloorSafe(ai, pos, c.legDest))
     {
         ai->Jump();
         c.jumped = true;
         ++c.jumps;
         if (g_cfg.debug)
-            Log("CJUMP %s leg=%.0f dist=%.0f", b.name.c_str(), rel.Mag(), face.Mag());
+            Log("CJUMP %s leg=%.0f dist=%.0f why=%s", b.name.c_str(), rel.Mag(), face.Mag(), jumpWhy);
     }
     if (rr > 2.0f)
         ai->StrafeRight(c.legDest);
@@ -10282,7 +10592,7 @@ bool DriveCombatMove(Bot& b, CAI* ai, LTFLOAT now, float dt, const AIAction* act
 namespace {
 const float kDodgeMiss = 48.0f;     // a body's half-width and the disc's
 const float kDodgeEarly = 0.35f, kDodgeLate = 0.1f;   // the last moment (my choice)
-const float kDodgeSeen = 0.25f;     // the disc has flown this long (a person's reaction)
+// the disc must have flown bots.cfg dodgereact (0.25 s, a person's reaction; 0.15 at skill 6) before a bot reacts
 const float kDodgeLeg = 160.0f;     // a strafe leg's length (CheckLeg's minimum use)
 const LTFLOAT kDodgeGap = 1.5f;
 std::map<HOBJECT, LTFLOAT> g_discSince;   // when each disc in flight was first seen moving
@@ -10301,7 +10611,7 @@ void BotMgr_DiscFlying(HOBJECT hDisc, HOBJECT hThrower, const LTVector& vPos, co
         g_discSince[hDisc] = now;
         return;
     }
-    if (now - it->second < kDodgeSeen)
+    if (now - it->second < g_cfg.dodgeReact)
         return;
     const float v2 = vVel.MagSqr();
     if (!(v2 >= 100.0f * 100.0f) || !(vPos.MagSqr() >= 0.0f))   // also a NaN velocity or position
@@ -10321,6 +10631,16 @@ void BotMgr_DiscFlying(HOBJECT hDisc, HOBJECT hThrower, const LTVector& vPos, co
             continue;
         const LTVector miss = r - vVel * t;
         if (miss.Mag() > kDodgeMiss)
+            continue;
+        // one roll per disc (bots.cfg dodgechance, by skill): a bot that lets this one come does so to the end
+        if (b.dodgeDisc != hDisc)
+        {
+            b.dodgeDisc = hDisc;
+            b.dodgeTry = GetRandom(0.0f, 1.0f) < g_cfg.dodgeChance;
+            if (!b.dodgeTry && g_cfg.debug)
+                Log("DISCNODODGE %s from %s's disc (chance %.2f)", b.name.c_str(), ObjectLabel(hThrower).c_str(), g_cfg.dodgeChance);
+        }
+        if (!b.dodgeTry)
             continue;
         // it faces the disc and sees it
         LTVector toDisc = vPos - pos;
@@ -10599,6 +10919,81 @@ void BotMgr_CombatMove(CAI* pAI)
         c.hasLeg = false;
     }
     TravelJumpUpkeep(b, pAI, now, act);
+}
+
+// A player walks to his enemy, or around it, looking at it; the AI's path move turns the whole body along its path
+// and back to the target to shoot (players: "the bots now look like turning too much around the pivot"; in the
+// Attack goal with the target in view, 30-40 % of the samples beyond 1000 units were path moves). While a Marine,
+// Corporate or Predator bot walks a path leg with its target in view, it faces the target and strafes toward the
+// leg's end (RunF and the client's leg twist, as a strafing player; back legs as in the combat move). A leg more
+// than kFaceBack behind the bot's back when it cannot run backward keeps the stock turn.
+const float kFaceMin = 150.0f;   // my choice: closer, the path leads at the target anyway
+
+bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
+{
+    if (!g_cfg.faceMove || bReverse || !pAI || g_bots.empty())
+        return false;
+    Bot* pb = FindBot(pAI->m_hObject);
+    if (!pb || pb->species == BOT_ALIEN || pb->stage != 0 || !pAI->HasTarget())
+        return false;
+    const CAITarget& t = pAI->GetTarget();
+    if (!t.IsValid() || !t.IsPartiallyVisible() || !t.GetCharacterPtr())
+        return false;
+    if (pAI->GetMustCrawl() || pAI->GetInjuredMovement() || pAI->IsNetted() || pAI->IsStunned())
+        return false;
+    CharacterMovement* cmv = pAI->GetMovement();
+    const CharacterMovementState cms = cmv->GetMovementState();
+    if ((cms != CMS_IDLE && cms != CMS_WALKING && cms != CMS_RUNNING) || (cmv->GetControlFlags() & (CM_FLAG_WALLWALK | CM_FLAG_DUCK)))
+        return false;
+    LTVector tpos;
+    g_pLTServer->GetObjectPos(t.GetObject(), &tpos);
+    const LTVector pos = pAI->GetPosition();
+    LTVector face = tpos - pos;
+    face.y = 0.0f;
+    if (face.Mag() < kFaceMin)
+        return false;
+    LTVector rel = vDest - pos;
+    rel.y = 0.0f;
+    const float relLen = rel.Mag();
+    if (relLen < 1.0f)
+        return false;
+    const bool canBack = pb->species == BOT_PREDATOR || (HumanBot(pb->species) && g_cfg.backpedal);
+    face.Norm();
+    // without a run-backward the leg must not point behind the bot (more than 100 degrees from the target)
+    if (!canBack && face.Dot(rel) < -0.17f * relLen)
+        return false;
+    pAI->SnapTurn(face);
+    const float fr = pAI->GetForward().Dot(rel);
+    const float rr = pAI->GetRight().Dot(rel);
+    const bool back = canBack && fr < -2.0f;
+    const bool run = (pAI->GetMovementFlags() & CM_FLAG_RUN) != 0;
+    CharacterAnimation* an = pAI->GetAnimation();
+    if (back && HumanBot(pb->species))
+        an->SetLayerReference(ANIMSTYLELAYER_ACTION, "Backoff");
+    else
+        an->SetLayerReference(ANIMSTYLELAYER_ACTION, back ? (run ? "RunB" : "WalkB") : (run ? "RunF" : "WalkF"));
+    if (g_cfg.debug)
+    {
+        static std::map<HOBJECT, LTFLOAT> nextLog;   // one line per bot every 5 s
+        const LTFLOAT now = g_pLTServer->GetTime();
+        LTFLOAT& at = nextLog[pAI->m_hObject];
+        if (now >= at)
+        {
+            Log("FACEMOVE %s dist=%.0f leg forward=%.0f right=%.0f", pb->name.c_str(), (tpos - pos).Mag(), fr, rr);
+            at = now + 5.0f;
+        }
+    }
+    if (!an->MovementAllowed())
+        return true;   // as the stock move: no sliding before the run animation plays
+    if (rr > 2.0f)
+        pAI->StrafeRight(vDest);
+    else if (rr < -2.0f)
+        pAI->StrafeLeft(vDest);
+    if (fr > 2.0f)
+        pAI->Forward(vDest);
+    else if (back)
+        pAI->Reverse(vDest);
+    return true;
 }
 
 bool BotMgr_ZigZag(CAI* pAI, LTVector& vDest)
@@ -12579,6 +12974,25 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         AgentHeightScope(float h, bool crawlWalk) { g_nav.SetAgentHeight(h); g_nav.SetCrawlWalk(crawlWalk); }
         ~AgentHeightScope() { g_nav.SetAgentHeight(0.0f); g_nav.SetCrawlWalk(false); }
     } agentHeight(tallH, crawl);
+    // the links this bot got stuck on lately (bots.cfg stuckrepath)
+    std::vector<std::pair<int, int> > avoid;
+    if (Bot* vb = FindBot(pAI->m_hObject))
+    {
+        const LTFLOAT t = g_pLTServer->GetTime();
+        for (size_t i = 0; i < vb->avoidLinks.size();)
+            if (t >= vb->avoidUntil[i])
+            {
+                vb->avoidLinks.erase(vb->avoidLinks.begin() + i);
+                vb->avoidUntil.erase(vb->avoidUntil.begin() + i);
+            }
+            else
+                avoid.push_back(vb->avoidLinks[i++]);
+    }
+    struct AvoidScope
+    {
+        explicit AvoidScope(const std::vector<std::pair<int, int> >* v) { g_nav.SetAvoid(v); }
+        ~AvoidScope() { g_nav.SetAvoid(0); }
+    } avoidScope(avoid.empty() ? 0 : &avoid);
     int a = g_nav.Nearest(Vec3(p.x, p.y - dims.y, p.z));
     int b = g_nav.Nearest(Vec3(vDest.x, vDest.y - dims.y, vDest.z));
     // a wall ambush (BotMgr_AmbushPick): the path goes to the floor in front of the wall, then onto the wall point
@@ -13083,6 +13497,7 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     {
         db->drops = pathDrops;
         db->dropWatch = -1;
+        db->pathNodes = pathNodes;
     }
     pPath->ClearWaypoints();
     // AddWaypoint pushes to the front: add the destination first, then the steps backwards

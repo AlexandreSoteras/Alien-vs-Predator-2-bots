@@ -43,6 +43,14 @@ def patch(rel, edits):
         open(path, "wb").write(out.encode("cp1252"))
 
 
+# botrootmove / botrootmoveemp: a bot held in place drops the move it was making
+ROOTMOVE = ("\t\t// @TAG: a bot held in place drops the move it was making (it waited for its end for the whole effect)\n"
+            "\t\tif( !IsNetted() && m_pCurrentAction && !m_pCurrentAction->IsDone()\n"
+            "\t\t\t&& ( dynamic_cast<AIActionMoveTo*>(m_pCurrentAction) || dynamic_cast<AIActionBezierTo*>(m_pCurrentAction)\n"
+            "\t\t\t\t|| dynamic_cast<AIActionMoveForward*>(m_pCurrentAction) || dynamic_cast<AIActionWWForward*>(m_pCurrentAction) ) )\n"
+            "\t\t{\n\t\t\tm_pCurrentAction->End();\n\t\t\tm_pCurrentAction = LTNULL;\n\t\t}\n")
+
+
 def main():
     print("GameServerShell.cpp")
     patch("ObjectDLL/GameServerShell.cpp", [
@@ -185,6 +193,18 @@ def main():
                    "\t\tBotMgr_MeleePath(m_hObject, fireInfo.vPath);\n"),
     ])
 
+    print("AIActionMoveTo.cpp (a bot faces its target on its path)")
+    patch("ObjectDLL/AIActionMoveTo.cpp", [
+        # the path move turns the whole body along the path; a player looks at his enemy as he walks to it
+        ("botfacemove",
+         r"^(\t// Keep facing the correct direction \(even if we are not \"allowed\" to, this is needed for this action!\)\n)",
+         lambda m: "\t// @TAG: a bot with its target in view faces it and strafes along the path (bots.cfg facemove)\n"
+                   "\tif( BotMgr_FaceMove(GetAIPtr(), m_vDest, m_bReverseMovement ? true : false) )\n\t\treturn;\n\n" + m.group(1)),
+        ("botfacemoveinc",
+         r'^(#include "AIActionMoveTo\.h"\n)',
+         lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+    ])
+
     print("AI.cpp (combat movement)")
     patch("ObjectDLL/AI.cpp", [
         # AIActionFireWeapon never moves the AI (and cannot be interrupted): a bot stood still for every burst.
@@ -284,6 +304,29 @@ def main():
         # per spawn, found with a heap probe)
         ("animlayerleak", r"^(CharacterAnimation::~CharacterAnimation\(\)\n\{\n\tTerm\(\);\n)",
          lambda m: m.group(1) + "\tClearLayers(); // @TAG: the layer list was never freed\n"),
+        # The AI's tracker sets name single-player animations; the players' multiplayer models (the bots' models)
+        # lack some: "Idl2_Smg" (one of the two random idles of the minigun and smart gun), "Idl_Inv_*" (the
+        # investigate idle), "Step_L/R_*" (dodges), the "A>B" transitions, "C_Reload_Smg". A missing animation
+        # leaves the tracker on the one it played before, which after a weapon switch is the old weapon's: a bot
+        # held its minigun or smart gun in its pistol pose (players: "he held minigun as if it was a pistol").
+        # A bot takes the same weapon's nearest animation instead (BotMgr_AnimSubstitute, bots.cfg animfix).
+        ("botanimsub",
+         r"^(\t// Return the index or the default\n\treturn \(\(hAnim == INVALID_MODEL_ANIM\) \? hDefault : hAnim\);\n)",
+         lambda m: "#ifndef _CLIENTBUILD\n"
+                   "\t// @TAG: a bot's model lacks some single-player animations: the same weapon's nearest one\n"
+                   "\t// (never in a transition: a missing one must fail, or its stand-in loops and the transition never ends)\n"
+                   "\tif( hAnim == INVALID_MODEL_ANIM && hDefault == INVALID_MODEL_ANIM && !m_bUsingTransAnim )\n\t{\n"
+                   "\t\tchar szSub[64];\n"
+                   "\t\tconst char * szFrom = szName;\n"
+                   "\t\tfor( int nTry = 0; nTry < 3 && hAnim == INVALID_MODEL_ANIM && BotMgr_AnimSubstitute(m_hObject, szFrom, szSub, sizeof(szSub)); ++nTry )\n"
+                   "\t\t{\n"
+                   "\t\t\thAnim = m_pInterface->GetAnimIndex(m_hObject, szSub);\n"
+                   "\t\t\tszFrom = szSub;\n"
+                   "\t\t}\n\t}\n"
+                   "#endif\n\n" + m.group(1)),
+        ("botanimsubinc",
+         r'^(#include "CharacterFuncs\.h"\n)',
+         lambda m: m.group(1) + "#ifndef _CLIENTBUILD\n#include \"BotMgr.h\" // @TAG\n#endif\n"),
     ])
 
     print("AI.h")
@@ -1305,15 +1348,91 @@ def main():
          r"^(void CAI::UpdateStunEffect\(\) *\n\{\n)",
          lambda m: m.group(1) + "\t// @TAG: the end of a bot's stun (CCharacter's: when USRFLG_CHAR_STUNNED goes); the net\n"
                    "\t// keeps its own hold until it is gone\n"
+                   "\tif( BotMgr_StunFire(m_hObject) )\n\t{\n"
+                   "\t\tif( !IsNetted() )\n\t\t\tCCharacter::UpdateStunEffect();\n"
+                   "\t\treturn;\n\t}\n\n"),
+         # CAI::HandleEMPEffect started the same AIActionStun for 10 s (EMP_Grenades_Ammo_MP ProgDamageDuration) on a
+        # Predator (EMPFlags 3); a Predator player gets CCharacter's (no movement, energy 0, cloak off) and still turns
+        # and fires. Players: "EMP stunned preds can't attack", "pred can't melee me if I'm too close".
+        ("botemp",
+         r"^(void CAI::HandleEMPEffect\(\)\n\{\n)",
+         lambda m: m.group(1) + "\t// @TAG: a bot under EMP is stunned as a player is (CCharacter's), and turns and fires\n"
                    "\tif( BotMgr_StunFire(m_hObject) )\n\t{\n"
-                   "\t\tif( !IsNetted() )\n\t\t\tCCharacter::UpdateStunEffect();\n"
+                   "\t\tCCharacter::HandleEMPEffect();\n"
+                   "\t\tif( !IsNetted() )\n\t\t\tm_cmMovement.AllowRotation(LTTRUE);\n"
                    "\t\treturn;\n\t}\n\n"),
+        ("botempupd",
+         r"^(void CAI::UpdateEMPEffect\(\) *\n\{\n)",
+         lambda m: m.group(1) + "\t// @TAG: the end of a bot's EMP stun (CCharacter's: when USRFLG_CHAR_EMPEFFECT goes)\n"
+                   "\tif( BotMgr_StunFire(m_hObject) )\n\t{\n"
+                   "\t\tif( !IsNetted() )\n\t\t\tCCharacter::UpdateEMPEffect();\n"
+                   "\t\treturn;\n\t}\n\n"),
+        # The original stun ended the action under way; ours kept it, and a move (AIActionMoveTo cannot be
+        # interrupted, it ends at its destination) then never ended: the bot sat in it for the whole effect (an EMP:
+        # 10 s) and fired nothing, even with its target in range. Each update of the effect drops a move under way
+        # (not a ladder or a jump), so the goal can aim and fire from where the bot stands.
+        ("botrootmove",
+         r"^(void CAI::UpdateStunEffect\(\) *\n\{\n(?:\t//[^\n]*\n)*\tif\( BotMgr_StunFire\(m_hObject\) \)\n\t\{\n)",
+         lambda m: m.group(1) + ROOTMOVE),
+        # The AI updates its goals (and so looks at who hurt it) only when it can take a new action, and a move or a
+        # burst cannot be interrupted: a bot ran on, or fired at a far target, while an enemy clawed it to death
+        # (players: "here he ignored my attack"). A hit it would turn for (BotMgr_HurtBreak) ends that action.
+        ("bothurtbreak",
+         r"^(\t\t\t// If we can do new actions, update the goals\.\n)",
+         lambda m: "\t\t\t// @TAG: a hit the bot would turn for ends its move or burst (bots.cfg hurtbreak)\n"
+                   "\t\t\tif( m_pCurrentAction && !m_pCurrentAction->IsDone() && !m_pCurrentAction->IsInterruptible()\n"
+                   "\t\t\t\t&& ( dynamic_cast<AIActionMoveTo*>(m_pCurrentAction) || dynamic_cast<AIActionBezierTo*>(m_pCurrentAction)\n"
+                   "\t\t\t\t\t|| dynamic_cast<AIActionMoveForward*>(m_pCurrentAction) || dynamic_cast<AIActionFireWeapon*>(m_pCurrentAction) )\n"
+                   "\t\t\t\t&& BotMgr_HurtBreak(this) )\n"
+                   "\t\t\t{\n\t\t\t\tm_pCurrentAction->End();\n\t\t\t\tm_pCurrentAction = LTNULL;\n\t\t\t}\n\n"
+                   + m.group(1)),
+        ("botrootmoveemp",
+         r"^(void CAI::UpdateEMPEffect\(\) *\n\{\n(?:\t//[^\n]*\n)*\tif\( BotMgr_StunFire\(m_hObject\) \)\n\t\{\n)",
+         lambda m: m.group(1) + ROOTMOVE),
     ])
     patch("ObjectDLL/AI.h", [
         ("botstunned",
          r"^\t\tvirtual LTBOOL\tIsStunned\(\) const \{ return \(GetCurrentAction\(\) && GetCurrentAction\(\) == m_aActions\[ACTION_STUN\]\); \}\n",
          lambda m: "\t\t// @TAG: a bot's stun is CCharacter's (its stun effect, set only for bots: BotMgr 'stunfire')\n"
                    "\t\tvirtual LTBOOL\tIsStunned() const { return (GetCurrentAction() && GetCurrentAction() == m_aActions[ACTION_STUN]) || CCharacter::IsStunned(); }\n"),
+    ])
+
+    # A stunned bot (a stun or an EMP, bots.cfg stunfire) kept the attack's "approach to the ideal range" when its
+    # target stood beyond its ideal weapon's ideal range: it ran on the spot for the whole effect (an EMP: 10 s),
+    # firing nothing. A player held in place fires from there: while rooted, the ideal range is the fire range.
+    # CAI::UpdateAnimation sets the weapon pose to "None" while the AI has no valid weapon, which is every weapon
+    # switch (0.15-0.3 s for a human bot, up to 1.1 s for a Predator): the model then holds its gun in one hand.
+    # Players: "he held the minigun as if it was a pistol", "seen it with the smartgun too sometimes". A player's
+    # pose stays his weapon's through a switch: a bot keeps the pose it had until the new weapon's is set.
+    print("AI.cpp (a bot keeps its weapon pose through a switch)")
+    patch("ObjectDLL/AI.cpp", [
+        ("botkeeppose",
+         r"^(\tif\(!bWeaponValid\)\n)(\t\tm_caAnimation\.SetLayerReference\(ANIMSTYLELAYER_WEAPON, \"None\"\);)",
+         lambda m: "\t// @TAG: a bot keeps its weapon pose through a weapon switch, as a player (no one-handed \"None\")\n"
+                   "\tif(!bWeaponValid && !BotMgr_KeepPose(m_hObject))\n" + m.group(2)),
+    ])
+
+    print("AIAttack.cpp (a rooted bot fights from where it stands)")
+    patch("ObjectDLL/AIAttack.cpp", [
+        ("botrooted",
+         r"^(static bool WithinWeaponIdealRange\(const AIWBM_AIWeapon \* pWeaponButes, const LTVector & vRelativePos\)\n\{\n"
+         r"\tif\( !pWeaponButes \)\n\t\treturn true;\n)",
+         lambda m: "// @TAG: the AI whose attack is being updated, for WithinWeaponIdealRange (BotMgr_Rooted)\n"
+                   "static CAI * s_pBotAttackAI = LTNULL;\n"
+                   "struct BotAttackScope\n{\n"
+                   "\tBotAttackScope(CAI * pAI) { s_pBotAttackAI = pAI; }\n"
+                   "\t~BotAttackScope() { s_pBotAttackAI = LTNULL; }\n};\n\n"
+                   + m.group(1) +
+                   "\n\t// @TAG: a bot held in place (stunned, EMP) fights from where it stands: its fire range is its ideal range\n"
+                   "\t// with the weapon in hand (the ideal one may be out of use: an EMP takes the plasma weapons)\n"
+                   "\tif( s_pBotAttackAI && BotMgr_Rooted(s_pBotAttackAI) )\n\t{\n"
+                   "\t\tconst AIWBM_AIWeapon * pHeld = s_pBotAttackAI->GetCurrentWeaponButesPtr();\n"
+                   "\t\tif( pHeld )\n\t\t\tpWeaponButes = pHeld;\n"
+                   "\t\treturn vRelativePos.MagSqr() < pWeaponButes->fMaxFireRange*pWeaponButes->fMaxFireRange;\n\t}\n"),
+        ("botrootedscope",
+         r"^(void AttackGoal::Update\(\)\n\{\n)",
+         lambda m: m.group(1) + "\t// @TAG: WithinWeaponIdealRange knows whose attack this is (BotMgr_Rooted)\n"
+                   "\tBotAttackScope botAttackScope(GetAIPtr());\n\n"),
     ])
 
     print("Character.cpp/.h (a bot's character FX carries its scoreboard row id)")

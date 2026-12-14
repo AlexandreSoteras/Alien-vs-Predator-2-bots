@@ -21,6 +21,7 @@
 
 #include <vector>
 #include <string>
+#include <utility>
 
 namespace avp2bots {
 
@@ -141,6 +142,8 @@ public:
     // and jumps keep the full height (a crawling Predalien stuck in evac_colony's ladder shaft, a wall climb under a
     // 128 ceiling)
     void SetCrawlWalk(bool c) { m_crawlWalk = c; }
+    // Links one bot keeps failing (from, to): FindPath skips them. Set around a search, as SetAgentHeight; 0 = none.
+    void SetAvoid(const std::vector<std::pair<int, int> >* avoid) { m_avoid = avoid; }
     float NodeHead(int node) const { return node >= 0 && node < (int)m_nodeHead.size() ? m_nodeHead[node] : 1e9f; }
     int LowNodes() const { int n = 0; for (size_t i = 0; i < m_nodeHead.size(); ++i) n += m_nodeHead[i] < 1e8f; return n; }
 
@@ -151,6 +154,16 @@ private:
     std::vector<float> m_nodeHead;   // clear height per waypoint ('hn' lines; 1e9 elsewhere)
     float m_agentHeight;             // SetAgentHeight
     bool m_crawlWalk;                // SetCrawlWalk
+    const std::vector<std::pair<int, int> >* m_avoid;   // SetAvoid
+    bool Avoided(int from, int to) const
+    {
+        if (!m_avoid)
+            return false;
+        for (size_t i = 0; i < m_avoid->size(); ++i)
+            if ((*m_avoid)[i].first == from && (*m_avoid)[i].second == to)
+                return true;
+        return false;
+    }
     bool TooLow(const NavLink& l, int to) const
     {
         return m_agentHeight > 0.0f && !(m_crawlWalk && (l.kind == NAV_WALK || l.kind == NAV_DROP)) &&
