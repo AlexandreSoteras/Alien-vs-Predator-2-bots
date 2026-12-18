@@ -22,7 +22,7 @@ float DistXZ(const Vec3& a, const Vec3& b)
     return std::sqrt(dx * dx + dz * dz);
 }
 
-BotNav::BotNav() : m_useLadders(false), m_lastExpanded(0), m_agentHeight(0.0f), m_crawlWalk(false), m_avoid(0) {}
+BotNav::BotNav() : m_useLadders(false), m_lastExpanded(0), m_agentHeight(0.0f), m_crawlWalk(false), m_avoid(0), m_springs(false), m_climbScale(1.0f) {}
 
 bool PathBias::InCone(const Vec3& p) const
 {
@@ -72,6 +72,8 @@ static void AddLink(NavNode& from, int to, const Vec3& portal, NavLinkKind kind,
         l.cost *= 1.5f;  // jumps can fail: prefer walking routes of similar length
     else if (kind == NAV_CLIMB || kind == NAV_CLIMBDOWN)
         l.cost *= 2.0f;  // climbing is slower than running (and than dropping)
+    else if (kind == NAV_SPRING)
+        l.cost = l.cost * 1.5f + 150.0f;  // a crouch and half a second in the air, and it can fail (my choice)
     from.links.push_back(l);
 }
 
@@ -171,6 +173,22 @@ bool BotNav::Load(const char* path, std::string* error)
             {
                 AddLink(m_nodes[a], b, portal, NAV_WALK, m_nodes[b].pos);
                 AddLink(m_nodes[b], a, portal, NAV_WALK, m_nodes[a].pos);
+            }
+        }
+        else if (line[0] == 's' && line[1] == 'j' && line[2] == ' ')
+        {
+            // a spring jump (Predators): floor point at the wall, point on the ledge, wall normal
+            int a, b;
+            float fx, fy, fz, tx, ty, tz, nx, nz;
+            if (std::sscanf(line + 3, "%d %d %f %f %f %f %f %f %f %f", &a, &b, &fx, &fy, &fz, &tx, &ty, &tz, &nx, &nz) == 10 &&
+                a >= 0 && b >= 0 && a < (int)m_nodes.size() && b < (int)m_nodes.size())
+            {
+                AddLink(m_nodes[a], b, Vec3(fx, fy, fz), NAV_SPRING, m_nodes[b].pos);
+                NavLink& l = m_nodes[a].links.back();
+                l.hasEnds = true;
+                l.enter = Vec3(fx, fy, fz);
+                l.exit = Vec3(tx, ty, tz);
+                l.normal = Vec3(nx, 0.0f, nz);
             }
         }
         else if (std::strncmp(line, "usedoor ", 8) == 0)
@@ -415,9 +433,12 @@ bool BotNav::FindPath(int a, int b, std::vector<Vec3>* points, std::vector<int>*
             int t = ls[i].to;
             if (closed[t] || ls[i].blocked || (t != b && IsBlocked(t)) || (ls[i].kind == NAV_LADDER && !ladders) ||
                 ((ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN) && !allowClimb) ||
+                (ls[i].kind == NAV_SPRING && !m_springs) ||
                 TooLow(ls[i], t) || Avoided(k, t))
                 continue;
             float c = ls[i].cost;
+            if (ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN)
+                c *= m_climbScale;
             if (bias)
             {
                 if (ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN)
@@ -477,6 +498,7 @@ int BotNav::ReachableCount(int from, int limit, int allowLadders, bool allowClim
             const int t = ls[i].to;
             if (seen[t] || ls[i].blocked || IsBlocked(t) || (ls[i].kind == NAV_LADDER && !ladders) ||
                 ((ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN) && !allowClimb) ||
+                (ls[i].kind == NAV_SPRING && !m_springs) ||
                 TooLow(ls[i], t))
                 continue;
             seen[t] = 1;

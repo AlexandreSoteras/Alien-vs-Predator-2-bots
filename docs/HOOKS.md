@@ -29,6 +29,8 @@
 | botburstsight | AIActionMisc.cpp | `AIActionFireWeapon::Update` (inside botrate): the burst ends when `BotMgr_BurstSighted` says its target has been out of sight 0.3 s (the AI only checks visibility before a burst). `burstsight`. |
 | botfirestale | AIActionMisc.cpp | `AIActionFireWeapon::Update`: a bot's fire action ends once the bot has had no target for 1.5 s (`BotMgr_FireStale`). An animated fire action (melee, the combistick) ends with its animation only and its transition returns early every frame: a Predator bot stood 16 s in one after its target died. |
 | discnan | PredDisk.cpp | `CPredDisk::Pursue` (stock bug): a homing disc at its target's node or standing still normalized a zero vector, flew on with a NaN velocity out of its owner's reach, and its Predator had no disc for the rest of its life (players too). It now stops homing. |
+| discaimspeed, discaimarc | AIUtils.cpp | `TargetAimPoint` (stock bug): the AI aimed the Predator disc as a gravity projectile (its FX says Gravity 1, Velocity 1500, while `CPredDisk` flies straight at `DiskSpeed`, 900): the aim was NaN past about 1100 units (the disc came back at once) and about 330 units too high at 800. The disc is now aimed straight at `DiskSpeed`. |
+| discaimfrom | AI.cpp | `CAI::FireWeapon`: the same gravity branch chose the disc's aim point from the projectile's arc; left out for the disc. |
 | include, botpounce | Character.cpp | `Touch_Notify_Pouncing`: a bot's pounce does its MP class's PounceWeaponDamage (Runner 195, Drone 150, Predalien 175) instead of the AI's 30 x difficulty. |
 | botcloak | AIAttack.cpp | `FireOnTarget`: the AI fires at a cloaked target only when it fully sees it; bots also fire at one within 1200 units (`BotMgr_CanShootCloaked`), as players shoot at the shimmer. |
 | botmelee | AIAttack.cpp | `AttackGoal::Melee`: `BotMgr_MeleeWeapon` swaps the Predator template's AI spear (50) for `Spear_MP` (60). |
@@ -91,4 +93,5 @@
 | pouncelaunchtouch | Character.cpp | A bot's pounce no longer ends on the ground it leaves (the AI's pounce started with no velocity, so its touch rule ended it at once). `pounceflight`. |
 | travelpounce, travelpouncelaunch | AIStrategyFollowPath.cpp, AIActionMisc.cpp | An alien bot running along its path may pounce ahead over open ground, toward a point of its path. `travelpounce`. |
 | hearshots | Character.cpp | `CCharacter::SetLastFireInfo` told the AI about shots in single player only: in multiplayer bots now hear gunfire within each weapon's sound radius. `hearshots`. |
+| nearmiss | Character.cpp | `CCharacter::SetLastImpactInfo` told the AI about impacts in single player only: in multiplayer an enemy's shot striking or flying close alerts a bot (it turns on the shooter, a cloaked one is answered as after a hit). `nearmiss`. |
 | (manual commit) | Destructible.cpp | Fix a `GetCanBeOnFire(-1)` out-of-bounds read (random crash at level load). |

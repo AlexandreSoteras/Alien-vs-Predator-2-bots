@@ -157,7 +157,11 @@ def main():
     ap.add_argument("--ff", type=int, choices=(0, 1), default=None, help="friendly fire (default: the user's config)")
     ap.add_argument("--tag", default=None, help="keep this run in farm/runs/<tag>/r<k>/")
     ap.add_argument("--reps", type=int, default=1, help="repetitions of the whole map list")
+    ap.add_argument("--nav", default=None, help="folder of the .nav files (default: nav/)")
     a = ap.parse_args()
+    if a.nav:
+        global NAV
+        NAV = os.path.abspath(a.nav)
     a.maps = MAP_SETS.get(a.maps, a.maps)
     if a.maps == "all":
         maps = sorted(f[:-4] for f in os.listdir(NAV) if f.endswith(".nav") and not f.startswith("test"))

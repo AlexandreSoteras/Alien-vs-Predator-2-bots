@@ -31,6 +31,12 @@ aliens = 2
 predators = 2
 # Corporates, the fourth species (humans like the Marines: Ivan, Dunya, Rykov, Dimitri)
 corporates = 0
+# Bots per class (optional): 'class = count' sets those bots' class for good, e.g.
+#   smartgunner = 2
+#   sniper = 1
+# Classes: smartgunner, demolitions, sniper, gunner / drone, runner, predalien /
+# maurauder, striker, stalker, bezerker / ivan, dunya, rykov, dimitri. The species' count becomes
+# their sum (or stays higher if you also write marines = ... etc.; the extra bots mix the classes).
 
 # Keep the server at this many players, bots making up the difference and balancing the teams (0 = off)
 fill = 0
@@ -56,9 +62,11 @@ mpweapons = 1
 # Multiplier on the class health and armour (1 = same as players)
 health = 1.0
 
-# Difficulty in one setting: skill 1 (easy) to 5 (beyond a person: twice the sight speed,
-# cloaked Predators noticed from much further and answered with a near-normal aim);
-# 3 = the default bots, 0 = off (the keys below decide). A key written here keeps its value.
+# Difficulty in one setting: skill 1 (easy) to 6. 3 = the default bots, 4 = a strong player,
+# 5 = beyond a person (twice the sight speed, cloaked Predators noticed from much further and
+# answered with a near-normal aim), 6 = more still (aim 0.95, cloaked Predators that move or fire
+# noticed up to 2500 units away). 0 = off (the keys below decide). A key written here keeps its
+# value: with skill 6 and accuracy 0.7 the bots keep level 6's awareness with a weaker aim.
 skill = 0
 
 # Difficulty: aim from 0 (wide spread and a large human aim error) to 1 (perfect aim),
@@ -116,6 +124,8 @@ hearsteps = 1
 hearbreak = 1
 # Bots hear gunfire and head for the fights they hear
 hearshots = 1
+# An enemy shot striking or flying close alerts a bot: it turns on the shooter (chance, set by skill)
+# nearmiss = 0.6
 # Alien lifecycle (server option Lifecycle): facehuggers hunt like players, chestbursters hide until they grow
 huglike = 1
 hugbody = 1
@@ -158,6 +168,17 @@ nametags = 1
 netescape = 1
 # Smart Gun, SADAR and Minigun: walk, as players must
 heavywalk = 1
+# ...and with nobody around, run with a light weapon, the heavy one back at contact
+travelswitch = 1
+# A Predator bot cloaks again 1.5 s after a decloaking shot with a weapon that never decloaks
+recloakquick = 1
+# Jumps: Predators spring onto ledges (the .nav's sj links); human bots hop in fights (set by skill);
+# a bot may jump again once it stands; alien wall climbs' path cost (lower = more climbs)
+springjump = 1
+rearmjump = 1
+climbcost = 2
+# The chance a cloaked Predator bot goes in with its blades on a human not facing it
+predmelee = 0.5
 # A stunned bot cannot move but still turns and fires
 stunfire = 1
 # A stunned bot plays the Stunned animation, aims worse, turns slower

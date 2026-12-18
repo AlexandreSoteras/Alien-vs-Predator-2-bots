@@ -53,6 +53,10 @@ Classes: `smartgunner`, `demolitions`, `sniper`, `gunner` (Marine); `drone`, `ru
 
 Come and talk about it on Discord: https://discord.gg/SgHPP4mZyB, or send a private message to **Inpu_**.
 
+## Thanks
+
+To the players who test the bots and report what they see, among them **-=R|I|P=-Blacktail** and **Alexei_Stukov** for their detailed feedback (skill levels, awareness, jumps, weapon switches, Predator discs and cloak, bots per class, videos of what went wrong).
+
 ## What the bots do
 
 The bots try to play like people do:

@@ -34,6 +34,9 @@ DEFAULTS = dict(
     max_slope=46.0,      # degrees; steeper surfaces are walls
     max_drop=260.0,      # max height of a one-way drop link
     max_climb=800.0,     # max height of a wall an Alien climbs ('climb'/'climbdown' links, Aliens only)
+    spring=220.0,        # max height of a ledge a Predator spring-jumps onto ('spring' links, Predators only):
+                         # SpringJumpSpeed 1100 against gravity 2000 = a 302 apex; pressed against the wall, AirAccel
+                         # 500 still carries the box ~40 units over a 250 lip before it falls back (my margin: 220)
     merge=2.0,           # spans whose tops are this close merge their walkable flags
     seed_every=4,        # waypoint lattice spacing, in cells
 )
@@ -192,10 +195,13 @@ def link(spans, P):
     return adj, drops, jumps
 
 
-def climb_pairs(spans, P):
+def climb_pairs(spans, P, lo=None, hi=None, head=40.0):
     """Wall climbs for Aliens: (floor span, ledge span) neighbour pairs where the ledge is higher than a jump
     and at most max_climb above the floor, with room on the ledge and open space in front of the wall up to
-    above the lip (the floor span's own ceiling)."""
+    above the lip (the floor span's own ceiling). With lo/hi/head: the same for other rises (spring jumps:
+    the whole body must get above the lip, head = agent height)."""
+    lo = P["jump"] if lo is None else lo
+    hi = P["max_climb"] if hi is None else hi
     by_col = collections.defaultdict(list)
     for key in spans:
         by_col[(key[0], key[1])].append(key)
@@ -206,7 +212,7 @@ def climb_pairs(spans, P):
             for nk in by_col.get((ix + dx, iz + dz), ()):
                 nfy, ncy = spans[nk]
                 rise = nfy - fy
-                if P["jump"] < rise <= P["max_climb"] and ncy - nfy >= P["agent_height"] and cy >= nfy + 40.0:
+                if lo < rise <= hi and ncy - nfy >= P["agent_height"] and cy >= nfy + head:
                     pairs.append((key, nk))
     return pairs
 
@@ -221,9 +227,10 @@ class ClimbPortal(tuple):
         return obj
 
 
-def climb_links(pairs, spans_all, adj_all, keys, spans, owner, nodes, bounds, P):
+def climb_links(pairs, spans_all, adj_all, keys, spans, owner, nodes, bounds, P, kind="climb"):
     """One-way 'climb' edges (Aliens only) between waypoint areas joined by climbable walls: per area pair,
-    the wall spot nearest the middle of the two waypoints."""
+    the wall spot nearest the middle of the two waypoints. kind="spring": the same spots as one-way spring-jump
+    edges (Predators), without the way down (drops do that)."""
     ox, oz, _, _ = bounds
     cs = P["cs"]
     reach = max(1, int(math.ceil(P["agent_radius"] / cs))) + 1
@@ -267,7 +274,9 @@ def climb_links(pairs, spans_all, adj_all, keys, spans, owner, nodes, bounds, P)
             best[(a, b)] = (d, ClimbPortal(wall, world(ka), world(kb), normal))
     out = []
     for (a, b), (_, p) in best.items():
-        out.append((a, b, p, "climb"))
+        out.append((a, b, p, kind))
+        if kind != "climb":
+            continue
         # the same wall downwards: from the ledge onto the wall below the lip, then down to the floor
         out.append((b, a, ClimbPortal(tuple(p), p.top, p.foot, p.normal), "climbdown"))
     return out
@@ -507,8 +516,10 @@ def write_nav(path, mapname, P, nodes, edges, badspawns=(), use_doors=(), heads=
         f.write(f"nodes {len(nodes)}\n")
         for i, (x, y, z) in enumerate(nodes):
             f.write(f"n {i} {x:.1f} {y:.1f} {z:.1f}\n")
-        f.write(f"edges {len(edges)}\n")
+        f.write(f"edges {sum(1 for e in edges if e[3] != 'spring')}\n")
         for a, b, p, kind in edges:
+            if kind == "spring":
+                continue
             px, py, pz = p
             extra = ""
             if isinstance(p, LadderPortal):
@@ -519,6 +530,12 @@ def write_nav(path, mapname, P, nodes, edges, badspawns=(), use_doors=(), heads=
                 extra = " " + " ".join(f"{c:.2f}" if i >= 6 else f"{c:.1f}"
                                        for i, c in enumerate((*p.foot, *p.top, *p.normal)))
             f.write(f"e {a} {b} {px:.1f} {py:.1f} {pz:.1f} {kind}{extra}\n")
+        # spring jumps (Predators): 'sj <a> <b> <floor point at the wall> <point on the ledge> <wall normal x z>',
+        # on their own lines: a loader that does not know them skips them (an unknown 'e' kind reads as a walk)
+        for a, b, p, kind in edges:
+            if kind == "spring":
+                f.write(f"sj {a} {b} " + " ".join(f"{c:.2f}" if i >= 6 else f"{c:.1f}"
+                                                   for i, c in enumerate((*p.foot, *p.top, *p.normal))) + "\n")
         # doors the graph goes through: bots press Use on these (and only these) as they reach them
         for name in use_doors:
             f.write(f"usedoor {name}\n")
@@ -567,8 +584,9 @@ def render(path, P, bounds, spans_all, spans, comp, main_comp, nodes, edges, sta
         bx, bz = px(nodes[b][0], nodes[b][2])
         mx, mz = px(pxw, pzw)
         col = {"walk": (240, 200, 60), "drop": (255, 120, 220), "ladder": (60, 230, 255), "jump": (255, 60, 60),
-               "climb": (120, 255, 120), "climbdown": (120, 255, 120), "teleport": (255, 0, 255)}.get(kind, (255, 255, 255))
-        d.line([ax, az, mx, mz, bx, bz], fill=col, width=3 if kind == "ladder" else 1)
+               "climb": (120, 255, 120), "climbdown": (120, 255, 120), "teleport": (255, 0, 255),
+               "spring": (255, 160, 0)}.get(kind, (255, 255, 255))
+        d.line([ax, az, mx, mz, bx, bz], fill=col, width=3 if kind in ("ladder", "spring") else 1)
     for x, _, z in nodes:
         cx, cz = px(x, z)
         d.ellipse([cx - 2, cz - 2, cx + 2, cz + 2], fill=(255, 255, 255))
@@ -898,6 +916,7 @@ def main():
         print(f"water volumes: {len(info.water)}, deep-water spans removed: {n0 - len(spans_all)}")
     adj, drops, jumps = link(spans_all, P)
     climbs = climb_pairs(spans_all, P)
+    springs = climb_pairs(spans_all, P, P["jump"], P["spring"], P["agent_height"] + 8.0) if P["spring"] > P["jump"] else []
     spans = erode(spans_all, adj, P)
     keys = set(spans)
     drops = remap_drops(drops, adj, keys, P)
@@ -917,6 +936,7 @@ def main():
     for line in lreport:
         print("ladder", line)
     edges += climb_links(climbs, spans_all, adj_all, keys, spans, owner, nodes, bounds, P)
+    edges += climb_links(springs, spans_all, adj_all, keys, spans, owner, nodes, bounds, P, kind="spring")
     # teleporters: one way, from the waypoint under the trigger to the one under its TeleportPoint; the portal is the
     # trigger's position on the floor (a bot walks there and the trigger sends it, as it does a player)
     for name, src, dst in (info.teleports if a.teleports else ()):
@@ -937,9 +957,9 @@ def main():
     graph_any = collections.defaultdict(set)
     for ea, eb, _, kind in edges:
         graph_any[ea].add(eb)
-        if kind not in ("drop", "jump", "climb", "climbdown", "teleport"):
+        if kind not in ("drop", "jump", "climb", "climbdown", "teleport", "spring"):
             graph_any[eb].add(ea)
-        if kind in ("climb", "climbdown"):
+        if kind in ("climb", "climbdown", "spring"):
             continue
         graph[ea].add(eb)
         if kind not in ("drop", "jump", "teleport"):

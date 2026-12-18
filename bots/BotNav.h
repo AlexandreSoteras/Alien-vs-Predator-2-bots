@@ -35,7 +35,8 @@ struct Vec3
 float Dist(const Vec3& a, const Vec3& b);
 float DistXZ(const Vec3& a, const Vec3& b);
 
-enum NavLinkKind { NAV_WALK = 0, NAV_DROP = 1, NAV_LADDER = 2, NAV_JUMP = 3, NAV_CLIMB = 4, NAV_CLIMBDOWN = 5 };
+enum NavLinkKind { NAV_WALK = 0, NAV_DROP = 1, NAV_LADDER = 2, NAV_JUMP = 3, NAV_CLIMB = 4, NAV_CLIMBDOWN = 5,
+                   NAV_SPRING = 6 };   // spring: a Predator's crouch jump onto a ledge ('sj' lines; enter/exit/normal set)
 
 struct NavLink
 {
@@ -144,6 +145,11 @@ public:
     void SetCrawlWalk(bool c) { m_crawlWalk = c; }
     // Links one bot keeps failing (from, to): FindPath skips them. Set around a search, as SetAgentHeight; 0 = none.
     void SetAvoid(const std::vector<std::pair<int, int> >* avoid) { m_avoid = avoid; }
+    // Spring-jump links (Predators): FindPath and ReachableCount take them only while set. Set around a search.
+    void SetSprings(bool s) { m_springs = s; }
+    // Wall climbs cost 2x their length (AddLink); FindPath multiplies that by this (bots.cfg climbcost / 2).
+    void SetClimbScale(float s) { m_climbScale = s > 0.1f ? s : 0.1f; }
+    int SpringLinks() const { int n = 0; for (size_t k = 0; k < m_nodes.size(); ++k) for (size_t i = 0; i < m_nodes[k].links.size(); ++i) n += m_nodes[k].links[i].kind == NAV_SPRING; return n; }
     float NodeHead(int node) const { return node >= 0 && node < (int)m_nodeHead.size() ? m_nodeHead[node] : 1e9f; }
     int LowNodes() const { int n = 0; for (size_t i = 0; i < m_nodeHead.size(); ++i) n += m_nodeHead[i] < 1e8f; return n; }
 
@@ -155,6 +161,8 @@ private:
     float m_agentHeight;             // SetAgentHeight
     bool m_crawlWalk;                // SetCrawlWalk
     const std::vector<std::pair<int, int> >* m_avoid;   // SetAvoid
+    bool m_springs;                  // SetSprings
+    float m_climbScale;              // SetClimbScale
     bool Avoided(int from, int to) const
     {
         if (!m_avoid)

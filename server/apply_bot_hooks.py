@@ -1091,6 +1091,32 @@ def main():
                    "\t\tif( !(vVel.MagSqr() >= 1.0f) || !(vToTarget.MagSqr() >= 1.0f) )\n"
                    "\t\t{\n\t\t\tm_hTarget = LTNULL;\n\t\t\treturn;\n\t\t}\n\n" + m.group(1)),
     ])
+    # stock bug: the disc's FX says gravity 1 and velocity 1500 (sdk_attributes ...FX.TXT PredProjFX_Disc), but
+    # CPredDisk::Setup clears FLAG_GRAVITY and throws it straight at DiskSpeed (900). The AI aimed it as a lobbed
+    # grenade: the arc lifted the aim point ~330 units at 800 units, and past ~1100 units (or a target higher up)
+    # the arc's square root went negative: a NaN aim, a disc with a NaN velocity that never left the hand (farm
+    # 2026-12-18: 42 of the discs of 3 maps in 3 min, recalled 0.1 s after the throw).
+    print("AIUtils.cpp / AI.cpp (disc aim)")
+    patch("ObjectDLL/AIUtils.cpp", [
+        ("discaimspeed",
+         r"^(\t\tconst LTFLOAT shot_speed = )LTFLOAT\(pAmmoData->pProjectileFX->nVelocity\);\n",
+         lambda m: "\t\t// @TAG: the Predator disc flies straight at DiskSpeed, not as its FX says\n"
+                   "\t\tconst bool bDisc = !_stricmp(pAmmoData->pProjectileFX->szClass, \"CPredDisk\");\n"
+                   "\t\tHCONVAR hDiskSpeed = bDisc ? g_pLTServer->GetGameConVar(\"DiskSpeed\") : LTNULL;\n"
+                   "\t\tconst LTFLOAT fDiskSpeed = hDiskSpeed ? g_pLTServer->GetVarValueFloat(hDiskSpeed) : 900.0f;\n"
+                   + m.group(1) + "bDisc ? (fDiskSpeed > 1.0f ? fDiskSpeed : 900.0f)\n"
+                   "\t\t\t: LTFLOAT(pAmmoData->pProjectileFX->nVelocity);\n"),
+        ("discaimarc",
+         r"^\t\tif\( pAmmoData->pProjectileFX->dwObjectFlags & FLAG_GRAVITY \)\n",
+         lambda m: "\t\t// @TAG: no arc for the disc (CPredDisk clears FLAG_GRAVITY)\n"
+                   "\t\tif( !bDisc && (pAmmoData->pProjectileFX->dwObjectFlags & FLAG_GRAVITY) )\n"),
+    ])
+    patch("ObjectDLL/AI.cpp", [
+        ("discaimfrom",
+         r"^\t\t\t\t&& \(pAmmoData->pProjectileFX->dwObjectFlags & FLAG_GRAVITY\) \)\n",
+         lambda m: "\t\t\t\t&& (pAmmoData->pProjectileFX->dwObjectFlags & FLAG_GRAVITY)\n"
+                   "\t\t\t\t&& _stricmp(pAmmoData->pProjectileFX->szClass, \"CPredDisk\") ) // @TAG: the disc flies straight\n"),
+    ])
 
     # Hearing: in multiplayer the AI never heard anything of other characters' movement; players hear every
     # footstep, jump and landing (BotMgr_HearStep, bots.cfg 'hearsteps').
@@ -1112,6 +1138,11 @@ def main():
          r"^(\t\t\t\(\*iter\)->GetSenseMgr\(\)\.WeaponFire\(info,this\);\n\t\t\}\n\t\}\n)",
          lambda m: m.group(1) + "\t// @TAG: in multiplayer the bots hear it, as the players' clients play it (bots.cfg hearshots)\n"
                    "\telse if( BotMgr_HearShots() )\n\t\tBotMgr_HeardShot(this, info);\n"),
+        # CCharacter::SetLastImpactInfo: each impact was told to the AI in single player only (bots.cfg nearmiss)
+        ("nearmiss",
+         r"^(\t\t\t\(\*iter\)->GetSenseMgr\(\)\.WeaponImpact\(info,this\);\n\t\t\}\n\t\}\n)",
+         lambda m: m.group(1) + "\t// @TAG: in multiplayer an enemy's shot passing close alerts a bot (bots.cfg nearmiss)\n"
+                   "\telse if( BotMgr_HearImpacts() )\n\t\tBotMgr_HeardImpact(this, info);\n"),
     ])
     print("PlayerObj.cpp (hearing)")
     relay = lambda cfx: (r"^(\t\t\t\tg_pLTServer->WriteToMessageByte\(hMessage, " + cfx +
@@ -1348,9 +1379,12 @@ def main():
          r"^(void CAI::UpdateStunEffect\(\) *\n\{\n)",
          lambda m: m.group(1) + "\t// @TAG: the end of a bot's stun (CCharacter's: when USRFLG_CHAR_STUNNED goes); the net\n"
                    "\t// keeps its own hold until it is gone\n"
-                   "\tif( BotMgr_StunFire(m_hObject) )\n\t{\n"
-                   "\t\tif( !IsNetted() )\n\t\t\tCCharacter::UpdateStunEffect();\n"
-                   "\t\treturn;\n\t}\n\n"),
+                   "\tif( BotMgr_StunFire(m_hObject) )\n\t{\n"
+
+                   "\t\tif( !IsNetted() )\n\t\t\tCCharacter::UpdateStunEffect();\n"
+
+                   "\t\treturn;\n\t}\n\n"),
+
          # CAI::HandleEMPEffect started the same AIActionStun for 10 s (EMP_Grenades_Ammo_MP ProgDamageDuration) on a
         # Predator (EMPFlags 3); a Predator player gets CCharacter's (no movement, energy 0, cloak off) and still turns
         # and fires. Players: "EMP stunned preds can't attack", "pred can't melee me if I'm too close".

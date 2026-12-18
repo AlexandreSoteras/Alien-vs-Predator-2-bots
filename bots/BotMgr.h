@@ -251,6 +251,9 @@ struct CharFireInfo;
 void BotMgr_HeardShot(CCharacter* pShooter, const CharFireInfo& info);
 // a heard fight to go to (BotRoam picks it as its next destination)
 bool BotMgr_ShotDest(CAI* pAI, LTVector* pDest);
+bool BotMgr_HearImpacts();   // bots.cfg 'nearmiss': an enemy's shot passing close alerts a bot (hook 'nearmiss')
+struct CharImpactInfo;
+void BotMgr_HeardImpact(CCharacter* pShooter, const CharImpactInfo& info);
 // a window or prop broke (hook 'hearbreak', CDestructibleModel's death): its breaker's enemies among the bots hear it
 // (bots.cfg hearbreak)
 void BotMgr_HearBreak(HOBJECT hBroken, HOBJECT hDamager);
