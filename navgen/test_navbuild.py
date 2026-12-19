@@ -40,6 +40,51 @@ def scene():
     return t
 
 
+def check_high_drops():
+    """high_drops on hand-made spans: a walkway 400 up (x 0..4) over a floor; past its +x edge a wide opening, or a
+    16, 32 or 48-unit gap before a wall (no way down for an adult Alien with the margin); the landing is the body's
+    centre hd_radius + hd_margin past the edge, moved a cell aside where the walkway also runs on past the edge."""
+    sys.path.insert(0, HERE)
+    import navbuild as nb
+    P = dict(nb.DEFAULTS)
+    inf = float("inf")
+
+    def spans(wall_x, arm=False):
+        s = {}
+        for ix in range(0, 12):
+            for iz in range(0, 12):
+                if ix == wall_x:
+                    continue                                  # a solid wall column: nothing to stand on
+                up = ix <= 4 or (arm and iz >= 6)            # arm: the walkway also goes on past x 4 from z 6
+                s[(ix, iz, 0)] = (0.0, 384.0 if up else inf)   # the floor, under the walkway
+                if up:
+                    s[(ix, iz, 1)] = (400.0, inf)            # the walkway
+        return s
+
+    def edge_drops(s):
+        out = nb.high_drops(s, P)
+        return {k: v for k, v in out.items() if k[0] == 4 and k[2] == 1 and 3 <= k[1] <= 8}
+
+    wide = edge_drops(spans(wall_x=99))
+    slit = edge_drops(spans(wall_x=6))
+    lands = [land for v in wide.values() for land in v.values()]
+    narrow = edge_drops(spans(wall_x=7))                     # 32 units: a Predator's width, not an adult Alien's
+    tight = edge_drops(spans(wall_x=8))                      # 48: the body, but no margin past the edge
+    along = 4 + 0.5 + 0.5 + (P["hd_radius"] + P["hd_margin"]) / P["cs"]
+    ok = bool(wide) and not slit and not narrow and not tight and all(
+        l[0] == (along, k[1] + 0.5) and l[2] == (1, 0) and l[1] == 0.0 for k, v in wide.items() for l in v.values())
+    # beside the arm (z 6 on) the body keeps hd_margin from it: centre at most at z 6 - 2 cells (32 units)
+    armed = {k[1]: l[0] for k, v in nb.high_drops(spans(wall_x=99, arm=True), P).items()
+             if k[0] == 4 and k[2] == 1 for l in v.values()}
+    edge = 6 - (P["hd_radius"] + P["hd_margin"]) / P["cs"]
+    ok_arm = armed.get(5) == (along, edge) and armed.get(4) == (along, edge) and armed.get(3) == (along, 3.5) and \
+        6 not in armed
+    print("high drops: wide opening %d, 16-unit slit %d, 32-unit gap %d, 48-unit gap %d, landings clear %s, "
+          "beside an upper floor %s" % (len(wide), len(slit), len(narrow), len(tight), ok, ok_arm))
+    ok = ok and ok_arm
+    return ok
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     tris = scene()
@@ -62,6 +107,15 @@ def main():
     print(r.stdout, r.stderr)
     ok = ("start points projected onto the nav: 3/3" in r.stdout
           and "spawn-to-spawn pairs without a route: 0 " in r.stdout)
+    # every hd line carries its landing, past the edge and below the drop height
+    for line in open(os.path.join(OUT, "test_scene.nav")):
+        f = line.split()
+        if f and f[0] == "hd":
+            px, py, pz, lx, ly, lz = map(float, f[3:9])
+            if ((lx - px) ** 2 + (lz - pz) ** 2) ** 0.5 < 32.0 or py - ly <= 260.0:
+                print("bad hd landing:", line.strip())
+                ok = False
+    ok = check_high_drops() and ok
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

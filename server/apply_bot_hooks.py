@@ -237,6 +237,17 @@ def main():
                    "\t\tLTVector vZig = m_vLastKnownPos;\n"
                    "\t\tconst bool bZig = BotMgr_ZigZag(GetAIPtr(), vZig);\n"
                    "\t\tif( !(bZig && m_StrategyFollowPath.Set( vZig )) && !m_StrategyFollowPath.Set( m_vLastKnownPos ) )\n"),
+        # a bot that pushed in place against a link it cannot pass leaves that link (BotMgr's stuckpush): the approach
+        # finds its path again now, as BotRoam does, instead of pushing on until its repath timer or the path's end
+        ("approachrepath",
+         r"^\tif\( m_tmrRepath\.Stopped\(\) \|\| m_StrategyFollowPath\.IsDone\(\) \|\| m_StrategyFollowPath\.IsUnset\(\) \)\n",
+         lambda m: "\t// @TAG: a bot leaving a link it could not pass (bots.cfg stuckpush) finds its path again now\n"
+                   "\tif( BotMgr_TakeFightRepath(GetAIPtr()) || m_tmrRepath.Stopped() || m_StrategyFollowPath.IsDone() || m_StrategyFollowPath.IsUnset() )\n"),
+        ("approachrepathlast",
+         r"^(\t\tm_RootFSM\.AddMessage\(Root::eCanSeeTarget\);\n\t\}\n\n)(\tm_StrategyFollowPath\.Update\(\);\n\n\tif\( m_StrategyFollowPath\.IsDone\(\) \)\n)",
+         lambda m: m.group(1) + "\t// @TAG: a bot leaving a link it could not pass (bots.cfg stuckpush) finds its path again now\n"
+                   "\tif( BotMgr_TakeFightRepath(GetAIPtr()) && !m_StrategyFollowPath.Set( m_vLastKnownPos ) )\n\t{\n"
+                   "\t\tm_RootFSM.AddMessage(Root::eCannotReachDesiredLocation);\n\t\treturn;\n\t}\n\n" + m.group(2)),
     ])
 
     print("Character.cpp")
@@ -295,6 +306,9 @@ def main():
          lambda m: m.group(1) + "\t\t// @TAG: BotMgr's watchdog: a tracker set switch waiting too long is forced\n"
                    "\t\tLTBOOL\tIsWaitingToSwitch() const\t{ return m_bWaiting && (m_nLastTrackerSet != m_nTrackerSet); }\n"
                    "\t\tvoid\tForceTrackerSwitch()\t\t{ m_bWaiting = LTFALSE; }\n"),
+        # the set the switch waits on to end (the watchdog's debug line: which animation holds bots)
+        ("animwaitlast", r"^(\t\tvoid\tForceTrackerSwitch\(\)\t\t\{ m_bWaiting = LTFALSE; \}\n)",
+         lambda m: m.group(1) + "\t\tint\t\tBotLastTrackerSet() const\t{ return m_nLastTrackerSet; } // @TAG\n"),
     ])
 
     print("CharacterAnimation.cpp")
@@ -347,6 +361,32 @@ def main():
         # the point the move strategy steers to, for the bots' debug log (MOVE lines)
         ("botmovedest", r"^(\t\tbool  IsDone\(\) +const;\n)",
          lambda m: m.group(1) + "\t\tconst LTVector & BotGetDest() const { return m_vDest; } // @TAG: debug log\n"),
+        # whether the path goes on with another move-to point after this one (BotMgr_PathFlow)
+        ("botnextdest", r"^(\t\tbool  IsDone\(\) +const;\n)",
+         lambda m: m.group(1) + "\t\tbool BotHasNextDest() const { return m_bCheckNextDest; } // @TAG: bots.cfg pathflow\n"),
+    ])
+
+    print("AIStrategyMove.cpp")
+    patch("ObjectDLL/AIStrategyMove.cpp", [
+        ("include", r'^(#include "AIStrategyMove.h"[^\n]*\n)',
+         lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        # the move strategy counts a point reached when the AI stands within its width of it, or passed it, projected
+        # onto the AI's own height: with the AI's volumes every point is on the AI's level. A bot's waypoint can be a
+        # ledge's top (a spring jump's) or a walkway it fell from: under it, the point was "reached", the bot went on
+        # to the next one and pushed against the wall (dm_alesserfate 271 -254 890: 5-20 s; BotMgr_DestAbove)
+        ("reachlevel",
+         r"^(\tLTVector projected_goal = goal \+ my_up\*\( my_up\.Dot\(my_pos - goal\) \);\n)((?:\n|\t//[^\n]*\n)*)\tif\( !m_bMovedLaterally && !m_bExactMovement \)\n",
+         lambda m: m.group(1) + "\t// @TAG: a bot's point well above it is not reached from under it (bots.cfg reachlevel)\n"
+                   "\tconst bool bBotBelow = BotMgr_DestAbove(GetAIPtr(), m_vDest);\n"
+                   + m.group(2) + "\tif( !m_bMovedLaterally && !m_bExactMovement && !bBotBelow )\n"),
+        # the path smoothing: a point on the line from the AI to the next point (seen from above) was reached at once,
+        # however far: a ledge's top on the AI's line was skipped with the points after it (the bot ran into the wall)
+        ("reachlevel3",
+         r"^\tif\( m_bCheckNextDest \)\n(\t\{\n\t\tif\(\s+GetAIPtr\(\)->GetCurrentVolumePtr\(\))",
+         lambda m: "\tif( m_bCheckNextDest && !bBotBelow ) // @TAG\n" + m.group(1)),
+        ("reachlevel2",
+         r"^\tif\( !m_pLastAction \|\| m_pLastAction != GetAIPtr\(\)->GetCurrentAction\(\) \|\| m_pLastAction->IsDone\(\) \|\| !m_bFitsInVolume \)\n",
+         lambda m: "\tif( !bBotBelow && ( !m_pLastAction || m_pLastAction != GetAIPtr()->GetCurrentAction() || m_pLastAction->IsDone() || !m_bFitsInVolume ) ) // @TAG\n"),
     ])
 
     print("AIActionMoveTo.cpp")
@@ -358,6 +398,29 @@ def main():
          lambda m: m.group(1) + "\t// @TAG: generated ladder targets are not hand-placed nodes; in multiplayer (only bots are AI)\n"
                    "\t// accept being close in height, or a bot that overshoots hangs on the ladder for good.\n"
                    "\tconst LTFLOAT vert_epsilon = g_pGameServerShell->GetGameType().IsMultiplayer() ? 12.0f : 0.5f;\n"),
+        # A move-to leg ends with Stop() (velocity and acceleration zeroed, flags cleared) when the next physics step
+        # would pass its point, and the next leg starts at the AI's next update (0.08-0.15 s later), from a standstill:
+        # every waypoint of a path was a stop (players: "bots still stop for 1-2 seconds", "movement cut in 3-4 steps,
+        # then a stop"). A bot whose path goes on with another move-to point keeps its speed and updates on the next
+        # frame (the stock line commented out below); the stop stays at a path's end and before jumps, drops, ladders.
+        # A move action started within the character's AIPopDist of its point (24 for humans, synthetics and Predators)
+        # "pops" the AI there with MoveObject and is done at once; the move strategy counts the point reached only
+        # within 1 unit of it. A step or an edge in the way stops the pop short (MoveObject does not step up): the AI
+        # popped again at every update, standing still with its path until its goal changed (2026-12-19 traces: bots
+        # stood 2-8 s 15 units from a point at the foot of steps). A bot's pop that stopped short walks the rest
+        # (BotMgr_PopShort), as players climb the step.
+        ("popwalk",
+         r"^(\t\tGetAIPtr\(\)->GetMovement\(\)->SetPos\(m_vDest\);\r?\n)\t\tm_bDone = LTTRUE;\r?\n\t\treturn;\r?\n",
+         lambda m: m.group(1) + "\t\t// @TAG: a bot's pop stopped short by a step walks the rest (bots.cfg popwalk)\n"
+                   "\t\tif( !BotMgr_PopShort(GetAIPtr(), m_vDest, m_vStartDir) )\n\t\t{\n"
+                   "\t\t\tm_bDone = LTTRUE;\n\t\t\treturn;\n\t\t}\n"),
+        ("pathflow",
+         r"^(\t\t\*pNewOffset = LTVector\(vCurrentDist\.x, pNewOffset->y, vCurrentDist\.z\);\n)(\t\tGetAIPtr\(\)->Stop\(\);\n)",
+         lambda m: m.group(1) + "\t\t// @TAG: a bot keeps its speed through a waypoint its path goes on from (bots.cfg pathflow)\n"
+                   "\t\tif( BotMgr_PathFlow(GetAIPtr()) )\n\t\t{\n"
+                   "\t\t\tm_bDone = LTTRUE;\n"
+                   "\t\t\tg_pLTServer->SetNextUpdate(GetAIPtr()->m_hObject, 0.001f);\n"
+                   "\t\t\treturn;\n\t\t}\n" + m.group(2)),
     ])
 
     print("AIStrategyFollowPath.cpp")

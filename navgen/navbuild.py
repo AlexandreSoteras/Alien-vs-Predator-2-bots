@@ -33,6 +33,10 @@ DEFAULTS = dict(
     jump=60.0,           # max height of a one-way jump-up link (jump speed 550 u/s)
     max_slope=46.0,      # degrees; steeper surfaces are walls
     max_drop=260.0,      # max height of a one-way drop link
+    high_drop=900.0,     # max height of a one-way 'high drop' ('hd' lines: Predators, no fall damage up to
+                         # FallDistSafe 1024, and Aliens, none at all; humans take damage past 320)
+    hd_radius=24.0,      # half-width a high drop's opening must take (the adult Aliens' box: 24; Predators 15)
+    hd_margin=8.0,       # the landing's body clears the edge by this much (a box resting on the lip stays up)
     max_climb=800.0,     # max height of a wall an Alien climbs ('climb'/'climbdown' links, Aliens only)
     spring=220.0,        # max height of a ledge a Predator spring-jumps onto ('spring' links, Predators only):
                          # SpringJumpSpeed 1100 against gravity 2000 = a 302 apex; pressed against the wall, AirAccel
@@ -193,6 +197,158 @@ def link(spans, P):
                     jumps[key].add(nk)
                     break
     return adj, drops, jumps
+
+
+def high_drops(spans, P):
+    """One-way drops higher than max_drop and at most high_drop (Predators and Aliens): from a floor span to the
+    first floor below in a neighbouring column (where a body walking off the edge lands), with the column open
+    from that floor up to the agent's height above ours. Only where that first floor is beyond max_drop: a lower
+    one makes an ordinary drop (link). The opening must take a body: an adult Alien's box (hd_radius) hd_margin past
+    the edge, all over open columns (a 16-unit slit between a walkway and a wall is no way down: 2026-12-19 review,
+    ~1.5 FAKEDROPs a match; a landing in the first open cell beside the edge of another upper floor kept the box on
+    it: 59 more in 25 matches). Across the way, the body goes nearest the edge cell's line with hd_margin to both
+    sides where the open run is wide enough, else centred in a run just its width. Returns
+    {upper span: {lower span: ((fx, fz) landing in cell units, floor y, (dx, dz))}}: world = origin + f * cs."""
+    by_col = collections.defaultdict(list)
+    for key in spans:
+        by_col[(key[0], key[1])].append(key)
+    cs, r = P["cs"], P["hd_radius"]
+    along = (r + P["hd_margin"]) / cs                                  # the body's centre past the edge, in cells
+    deep = max(1, int(math.ceil(along + r / cs)))                     # cells past the edge the body covers
+    body = r / cs                                                     # half-width in cells
+    gap = P["hd_margin"] / cs
+    reach = int(math.ceil(2 * body + gap))                            # how far aside open columns are looked for
+
+    def open_below(col, fy):
+        """The highest floor below fy - climb in that column, if it is a high drop and open up past our head."""
+        below = None
+        for nk in by_col.get(col, ()):
+            nfy, ncy = spans[nk]
+            if nfy < fy - P["climb"] and (below is None or nfy > spans[below][0]):
+                below = nk
+        if below is None:
+            return None
+        nfy, ncy = spans[below]
+        if P["max_drop"] < fy - nfy <= P["high_drop"] and ncy - fy >= P["agent_height"]:
+            return below
+        return None
+
+    out = collections.defaultdict(dict)
+    for key, (fy, cy) in spans.items():
+        ix, iz, _ = key
+        for dx, dz in NEIGHBOURS:
+            below = open_below((ix + dx, iz + dz), fy)
+            if below is None:
+                continue
+            px, pz = -dz, dx   # across the way down
+            clear = {j: all(open_below((ix + dx * k + px * j, iz + dz * k + pz * j), fy) is not None
+                            for k in range(1, deep + 1)) for j in range(-reach, reach + 1)}
+            best = None
+            for start in (0, 1, -1):
+                if not clear[start]:
+                    continue
+                a = b = start
+                while a - 1 >= -reach and clear[a - 1]:
+                    a -= 1
+                while b + 1 <= reach and clear[b + 1]:
+                    b += 1
+                lo, hi = a - 0.5 + body + gap, b + 0.5 - body - gap   # where the centre has the margin both sides
+                if lo <= hi:
+                    c = min(max(0.0, lo), hi)
+                elif b - a + 1 >= 2 * body:
+                    c = (a + b) / 2.0
+                else:
+                    continue
+                if best is None or abs(c) < abs(best):
+                    best = c
+            if best is None:
+                continue
+            lk = max(1, int(along + 0.5))                             # the cell under the body's centre
+            lj = int(math.floor(best + 0.5))
+            land = open_below((ix + dx * lk + px * lj, iz + dz * lk + pz * lj), fy)
+            fx = ix + 0.5 + dx * (0.5 + along) + px * best
+            fz = iz + 0.5 + dz * (0.5 + along) + pz * best
+            out[key][below] = ((fx, fz), spans[land][0], (dx, dz))
+    return out
+
+
+def remap_high_drops(hdrops, adj, keys, P):
+    """remap_drops for high_drops' output, keeping each pair's landings: {(src, dst): [landing, ...]}."""
+    reach = max(1, int(math.ceil(P["agent_radius"] / P["cs"]))) + 1
+
+    def nearest_kept(start):
+        if start in keys:
+            return start
+        seen, q = {start}, collections.deque([(start, 0)])
+        while q:
+            k, dist = q.popleft()
+            if dist >= reach:
+                continue
+            for nk in adj[k]:
+                if nk not in seen:
+                    if nk in keys:
+                        return nk
+                    seen.add(nk)
+                    q.append((nk, dist + 1))
+        return None
+
+    out = collections.defaultdict(list)
+    for src, targets in hdrops.items():
+        s = nearest_kept(src)
+        if s is None:
+            continue
+        for t, land in targets.items():
+            d = nearest_kept(t)
+            if d is not None and d != s:
+                out[(s, d)].append(land)
+    return out
+
+
+class DropPortal(tuple):
+    """The (x, y, z) border point on the upper floor of a high drop, plus .land: the point past the edge where a
+    body walking off it is clear of every upper floor (high_drops)."""
+
+    def __new__(cls, portal, land):
+        obj = super().__new__(cls, portal)
+        obj.land = land
+        return obj
+
+
+def high_drop_links(hdrops, owner, spans, edges, bounds, P, nodes):
+    """'hdrop' edges between waypoint areas joined by high drops, where no other edge joins them already: per area
+    pair, the border span nearest the middle of the two waypoints (as cluster() places drop portals)."""
+    ox, oz, _, _ = bounds
+    cs = P["cs"]
+    # the links a Predator may take already (an alien's climb down the same wall is not one)
+    have = ({(a, b) for a, b, _, kind in edges if kind in ("walk", "ladder", "drop", "jump")} |
+            {(b, a) for a, b, _, kind in edges if kind in ("walk", "ladder")})
+
+    def world(key):
+        ix, iz, _ = key
+        return (ox + (ix + 0.5) * cs, spans[key][0], oz + (iz + 0.5) * cs)
+
+    def land_world(land):
+        (fx, fz), fy, _ = land
+        return (ox + fx * cs, fy, oz + fz * cs)
+
+    portals = {}
+    for (k, nk), lands in hdrops.items():
+        if k not in owner:
+            continue
+        a = owner[k]
+        b = owner.get(nk)
+        if b is not None and b != a and (a, b) not in have:
+            portals.setdefault((a, b), []).append((k, lands))
+    out = []
+    for (a, b), border in sorted(portals.items()):
+        ax, _, az = nodes[a]
+        bx, _, bz = nodes[b]
+        mx, mz = (ax + bx) / 2, (az + bz) / 2
+        best, lands = min(border, key=lambda e: (world(e[0])[0] - mx) ** 2 + (world(e[0])[2] - mz) ** 2)
+        p = world(best)
+        land = min((land_world(l) for l in lands), key=lambda q: (q[0] - p[0]) ** 2 + (q[2] - p[2]) ** 2)
+        out.append((a, b, DropPortal(p, land), "hdrop"))
+    return out
 
 
 def climb_pairs(spans, P, lo=None, hi=None, head=40.0):
@@ -516,9 +672,9 @@ def write_nav(path, mapname, P, nodes, edges, badspawns=(), use_doors=(), heads=
         f.write(f"nodes {len(nodes)}\n")
         for i, (x, y, z) in enumerate(nodes):
             f.write(f"n {i} {x:.1f} {y:.1f} {z:.1f}\n")
-        f.write(f"edges {sum(1 for e in edges if e[3] != 'spring')}\n")
+        f.write(f"edges {sum(1 for e in edges if e[3] not in ('spring', 'hdrop'))}\n")
         for a, b, p, kind in edges:
-            if kind == "spring":
+            if kind in ("spring", "hdrop"):
                 continue
             px, py, pz = p
             extra = ""
@@ -536,6 +692,13 @@ def write_nav(path, mapname, P, nodes, edges, badspawns=(), use_doors=(), heads=
             if kind == "spring":
                 f.write(f"sj {a} {b} " + " ".join(f"{c:.2f}" if i >= 6 else f"{c:.1f}"
                                                    for i, c in enumerate((*p.foot, *p.top, *p.normal))) + "\n")
+        # high drops (Predators, Aliens): 'hd <a> <b> <portal: the border point on the upper floor>', own lines too
+        for a, b, p, kind in edges:
+            if kind == "hdrop":
+                # + the landing past the edge (builds before 2026-12-20 read the first five fields only)
+                land = getattr(p, "land", None)
+                tail = f" {land[0]:.1f} {land[1]:.1f} {land[2]:.1f}" if land else ""
+                f.write(f"hd {a} {b} {p[0]:.1f} {p[1]:.1f} {p[2]:.1f}{tail}\n")
         # doors the graph goes through: bots press Use on these (and only these) as they reach them
         for name in use_doors:
             f.write(f"usedoor {name}\n")
@@ -585,7 +748,7 @@ def render(path, P, bounds, spans_all, spans, comp, main_comp, nodes, edges, sta
         mx, mz = px(pxw, pzw)
         col = {"walk": (240, 200, 60), "drop": (255, 120, 220), "ladder": (60, 230, 255), "jump": (255, 60, 60),
                "climb": (120, 255, 120), "climbdown": (120, 255, 120), "teleport": (255, 0, 255),
-               "spring": (255, 160, 0)}.get(kind, (255, 255, 255))
+               "spring": (255, 160, 0), "hdrop": (170, 60, 255)}.get(kind, (255, 255, 255))
         d.line([ax, az, mx, mz, bx, bz], fill=col, width=3 if kind in ("ladder", "spring") else 1)
     for x, _, z in nodes:
         cx, cz = px(x, z)
@@ -915,12 +1078,14 @@ def main():
         spans_all = drop_deep_water(spans_all, bounds, P, info.water)
         print(f"water volumes: {len(info.water)}, deep-water spans removed: {n0 - len(spans_all)}")
     adj, drops, jumps = link(spans_all, P)
+    hdrops = high_drops(spans_all, P) if P["high_drop"] > P["max_drop"] else {}
     climbs = climb_pairs(spans_all, P)
     springs = climb_pairs(spans_all, P, P["jump"], P["spring"], P["agent_height"] + 8.0) if P["spring"] > P["jump"] else []
     spans = erode(spans_all, adj, P)
     keys = set(spans)
     drops = remap_drops(drops, adj, keys, P)
     jumps = remap_drops(jumps, adj, keys, P)
+    hdrops = remap_high_drops(hdrops, adj, keys, P)
     adj_all = adj
     adj = {k: {n for n in v if n in keys} for k, v in adj.items() if k in keys}
     adj = collections.defaultdict(set, adj)
@@ -937,6 +1102,9 @@ def main():
         print("ladder", line)
     edges += climb_links(climbs, spans_all, adj_all, keys, spans, owner, nodes, bounds, P)
     edges += climb_links(springs, spans_all, adj_all, keys, spans, owner, nodes, bounds, P, kind="spring")
+    hd_edges = high_drop_links(hdrops, owner, spans, edges, bounds, P, nodes)
+    print(f"high drops: {len(hdrops)} span pairs -> {len(hd_edges)} links")
+    edges += hd_edges
     # teleporters: one way, from the waypoint under the trigger to the one under its TeleportPoint; the portal is the
     # trigger's position on the floor (a bot walks there and the trigger sends it, as it does a player)
     for name, src, dst in (info.teleports if a.teleports else ()):
@@ -956,6 +1124,8 @@ def main():
     graph = collections.defaultdict(set)
     graph_any = collections.defaultdict(set)
     for ea, eb, _, kind in edges:
+        if kind == "hdrop":
+            continue
         graph_any[ea].add(eb)
         if kind not in ("drop", "jump", "climb", "climbdown", "teleport", "spring"):
             graph_any[eb].add(ea)

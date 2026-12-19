@@ -22,7 +22,7 @@ float DistXZ(const Vec3& a, const Vec3& b)
     return std::sqrt(dx * dx + dz * dz);
 }
 
-BotNav::BotNav() : m_useLadders(false), m_lastExpanded(0), m_agentHeight(0.0f), m_crawlWalk(false), m_avoid(0), m_springs(false), m_climbScale(1.0f) {}
+BotNav::BotNav() : m_useLadders(false), m_lastExpanded(0), m_agentHeight(0.0f), m_crawlWalk(false), m_avoid(0), m_springs(false), m_climbScale(1.0f), m_springScale(1.0f), m_highDrops(false) {}
 
 bool PathBias::InCone(const Vec3& p) const
 {
@@ -63,6 +63,7 @@ static void AddLink(NavNode& from, int to, const Vec3& portal, NavLinkKind kind,
     l.blocked = false;
     l.head = 1e9f;
     l.hasEnds = false;
+    l.high = false;
     // cost = path length through the portal; drops are cheap to take but slightly penalised
     // so bots prefer walking routes of similar length
     l.cost = Dist(from.pos, portal) + Dist(portal, toPos);
@@ -191,6 +192,36 @@ bool BotNav::Load(const char* path, std::string* error)
                 l.normal = Vec3(nx, 0.0f, nz);
             }
         }
+        else if (line[0] == 'h' && line[1] == 'd' && line[2] == ' ')
+        {
+            // a high drop (Predators, Aliens): the border point on the upper floor; walked off like a drop. Cost: the
+            // way across plus the fall's time at a run (a 900-unit fall takes about 0.95 s; my weights), x1.25 as drops
+            int a, b;
+            float px, py, pz, lx, ly, lz;
+            const int got = std::sscanf(line + 3, "%d %d %f %f %f %f %f %f", &a, &b, &px, &py, &pz, &lx, &ly, &lz);
+            if (got >= 5 && a >= 0 && b >= 0 && a < (int)m_nodes.size() && b < (int)m_nodes.size() && a != b)
+            {
+                const Vec3 portal(px, py, pz);
+                AddLink(m_nodes[a], b, portal, NAV_DROP, m_nodes[b].pos);
+                NavLink& l = m_nodes[a].links.back();
+                l.high = true;
+                // navs from 2026-12-20 on: the landing past the edge (the lower waypoint can lie under the upper floor,
+                // and a bot heading for it stood on the edge: FAKEDROP)
+                if (got == 8)
+                {
+                    l.hasEnds = true;
+                    l.enter = portal;
+                    l.exit = Vec3(lx, ly, lz);
+                }
+                const float fall = portal.y - m_nodes[b].pos.y;
+                l.cost = 1.25f * (DistXZ(m_nodes[a].pos, portal) + DistXZ(portal, m_nodes[b].pos) + 0.4f * (fall > 0.0f ? fall : 0.0f));
+                // never below the straight line: FindPath's estimate is the 3D distance, and a cost under it (half
+                // the height for a sheer drop) made the search miss shorter ways and some drops (review 2026-12-19)
+                const float line = Dist(m_nodes[a].pos, m_nodes[b].pos);
+                if (l.cost < line)
+                    l.cost = line;
+            }
+        }
         else if (std::strncmp(line, "usedoor ", 8) == 0)
         {
             char name[128] = {0};
@@ -295,7 +326,7 @@ int BotNav::PreferDrops()
             bool drop = false;
             if (ls[i].kind == NAV_CLIMBDOWN)
                 for (size_t j = 0; j < ls.size() && !drop; ++j)
-                    drop = j != i && ls[j].to == ls[i].to && (ls[j].kind == NAV_DROP || ls[j].kind == NAV_JUMP);
+                    drop = j != i && ls[j].to == ls[i].to && !ls[j].high && (ls[j].kind == NAV_DROP || ls[j].kind == NAV_JUMP);
             if (drop)
             {
                 ls.erase(ls.begin() + i);
@@ -433,12 +464,14 @@ bool BotNav::FindPath(int a, int b, std::vector<Vec3>* points, std::vector<int>*
             int t = ls[i].to;
             if (closed[t] || ls[i].blocked || (t != b && IsBlocked(t)) || (ls[i].kind == NAV_LADDER && !ladders) ||
                 ((ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN) && !allowClimb) ||
-                (ls[i].kind == NAV_SPRING && !m_springs) ||
+                (ls[i].kind == NAV_SPRING && !m_springs) || (ls[i].high && !m_highDrops) ||
                 TooLow(ls[i], t) || Avoided(k, t))
                 continue;
             float c = ls[i].cost;
             if (ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN)
                 c *= m_climbScale;
+            else if (ls[i].kind == NAV_SPRING)
+                c *= m_springScale;
             if (bias)
             {
                 if (ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN)
@@ -498,7 +531,7 @@ int BotNav::ReachableCount(int from, int limit, int allowLadders, bool allowClim
             const int t = ls[i].to;
             if (seen[t] || ls[i].blocked || IsBlocked(t) || (ls[i].kind == NAV_LADDER && !ladders) ||
                 ((ls[i].kind == NAV_CLIMB || ls[i].kind == NAV_CLIMBDOWN) && !allowClimb) ||
-                (ls[i].kind == NAV_SPRING && !m_springs) ||
+                (ls[i].kind == NAV_SPRING && !m_springs) || (ls[i].high && !m_highDrops) ||
                 TooLow(ls[i], t))
                 continue;
             seen[t] = 1;
@@ -577,14 +610,14 @@ static bool InBox(const Vec3& p, const Vec3& mn, const Vec3& mx)
     return p.x >= mn.x && p.x <= mx.x && p.z >= mn.z && p.z <= mx.z && p.y >= mn.y && p.y <= mx.y;
 }
 
-int BotNav::BlockDropsNear(const Vec3& portal, float radius)
+int BotNav::BlockDropsNear(const Vec3& portal, float radius, bool highOnly)
 {
     int n = 0;
     for (size_t i = 0; i < m_nodes.size(); ++i)
     {
         std::vector<NavLink>& ls = m_nodes[i].links;
         for (size_t k = 0; k < ls.size(); ++k)
-            if (ls[k].kind == NAV_DROP && !ls[k].blocked && Dist(ls[k].portal, portal) <= radius)
+            if (ls[k].kind == NAV_DROP && !ls[k].blocked && (!highOnly || ls[k].high) && Dist(ls[k].portal, portal) <= radius)
             {
                 ls[k].blocked = true;
                 ++n;

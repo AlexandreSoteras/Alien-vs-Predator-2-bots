@@ -146,9 +146,13 @@ void BotRoamGoal::Update()
     const int amb = BotMgr_AmbushUpdate(GetAIPtr(), m_Follow.IsSet() && !m_Follow.IsDone() && now <= m_fGiveUpTime,
                                         m_Follow.IsDone());
     if (amb == BOTAMB_WAITING)
+    {
+        BotMgr_RoamTrace(GetAIPtr(), 3);
         return;
+    }
     if (amb == BOTAMB_GOING)
     {
+        BotMgr_RoamTrace(GetAIPtr(), 4);
         m_Follow.Update();
         return;
     }
@@ -156,10 +160,12 @@ void BotRoamGoal::Update()
     // a drop on the path turned out not to exist (BotMgr's FAKEDROP): a new destination, by another way
     if (!m_Follow.IsSet() || m_Follow.IsDone() || now > m_fGiveUpTime || BotMgr_TakeRepath(GetAIPtr()))
     {
+        BotMgr_RoamTrace(GetAIPtr(), !m_Follow.IsSet() ? 5 : m_Follow.IsDone() ? 6 : now > m_fGiveUpTime ? 7 : 8);
         if (now >= m_fRetryTime)
             PickDestination();
         return;
     }
+    BotMgr_RoamTrace(GetAIPtr(), 1);
     m_Follow.Update();
 }
 

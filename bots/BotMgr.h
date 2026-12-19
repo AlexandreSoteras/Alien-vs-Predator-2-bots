@@ -188,6 +188,14 @@ bool BotMgr_HugRoam(CAI* pAI);
 bool BotMgr_KillMove(CAI* pAI);
 // true once after one of the bot's path drops proved not to exist (FAKEDROP): BotRoam picks a new destination
 bool BotMgr_TakeRepath(CAI* pAI);
+// bots.cfg stuckpush: the Attack goal's approach (hooks approachrepath*) finds its path again now (once)
+bool BotMgr_TakeFightRepath(CAI* pAI);
+// bots.cfg reachlevel (hooks reachlevel*): a bot's move point this far above it is not reached from under it
+bool BotMgr_DestAbove(CAI* pAI, const LTVector& vDest);
+// bots.cfg popwalk (hook popwalk): a bot's move-to "pop" (within AIPopDist) stopped short walks the rest; sets vStartDir
+bool BotMgr_PopShort(CAI* pAI, const LTVector& vDest, LTVector& vStartDir);
+// debug: which way BotRoamGoal::Update went (shown on the MOVE line)
+void BotMgr_RoamTrace(CAI* pAI, int branch);
 // AI side steps and step backs (dodge, backoff) on maps without AIVolumes: clear way and floor there.
 bool BotMgr_MoveDestOK(CAI* pAI, const LTVector& vDest);
 // Every frame after a bot's action (CAI::Update, hook 'firemove'): while a Marine or Predator bot fires at or
@@ -310,6 +318,8 @@ bool BotMgr_KeepPose(HOBJECT hObj);
 bool BotMgr_HurtBreak(CAI* pAI);
 // A bot walking its path with its target in view faces the target and strafes (hook botfacemove, bots.cfg facemove)
 bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse);
+// A bot reaching a waypoint its path goes on from keeps its speed instead of stopping (hook pathflow, bots.cfg pathflow)
+bool BotMgr_PathFlow(CAI* pAI);
 // A bot's model lacks a single-player animation the AI asks for: the same weapon's nearest one (hook botanimsub,
 // bots.cfg animfix). Writes it to out and returns true when there is one to try (in and out may be the same buffer).
 bool BotMgr_AnimSubstitute(HOBJECT hObj, const char* in, char* out, int outSize);

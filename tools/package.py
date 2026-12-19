@@ -175,8 +175,22 @@ recloakquick = 1
 # Jumps: Predators spring onto ledges (the .nav's sj links); human bots hop in fights (set by skill);
 # a bot may jump again once it stands; alien wall climbs' path cost (lower = more climbs)
 springjump = 1
+springcost = 0.7
+# A Predator stands up once its crouch or spring jump has landed
+jumpstand = 1
 rearmjump = 1
 climbcost = 2
+# Predators and aliens jump down from heights up to 900 units when that is shorter (the .nav's hd links)
+highdrop = 1
+# Try-out, off: hop again after this many strides on the floor (2.5 = a jump every 2-3 steps)
+bunnyhop = 0
+# Snipers keep the rail gun up close, lob grenades at Predators too (chance per target); human bots fire
+# as far as their bullets fly
+railclose = 1
+pipepred = 0.5
+longrange = 1
+# Pulse rifle, Smart Gun and minigun bots open fire from afar instead of walking in first
+farengage = 1
 # The chance a cloaked Predator bot goes in with its blades on a human not facing it
 predmelee = 0.5
 # A stunned bot cannot move but still turns and fires
@@ -189,12 +203,32 @@ stunturn = 0.25
 pouncecry = 1
 # Marine bots back away from aliens and blades while they shoot
 backpedal = 1
-# Marine and Predator bots jump aside from a disc they see coming
+# Marine and Predator bots jump aside from a disc they see coming (strafe, then jump, in their own updates)
 discdodge = 1
+dodgejump = 1
+dodgeheavy = 1
+# ... on the way it already moves sideways, jumping once that strafe is fast (a jump keeps its take-off speed)
+dodgewith = 1
+dodgefast = 0.7
+# Bots keep their speed through their path's waypoints (0 = the stock AI's stop at each one)
+pathflow = 1
+# ... but stops where the floor ends just past a waypoint (a walkway's corner, a ladder's shaft)
+flowedge = 1
+# An animation switch that waits longer than this (seconds) is forced
+animwait = 0.25
+# A bot left in the single-player "Combat" animation style (no animations for it in MP: it cannot move) goes back to standard
+stylefix = 1
+# A human or Predator bot whose move-to "pop" (the game's AIPopDist, 24) was stopped short by a step runs the rest
+# (it stood there until its goal changed)
+popwalk = 1
 # Chance per second that a Predator or alien bot close to its target crouch-jumps
 crouchjump = 0.3
 # A bot running in place against something jumps
 stuckjump = 1
+# ... also when a wall stops it dead; pushing in place again, it takes another way
+stuckpush = 1
+# A waypoint well above a bot is reached only once it is up there (0 = the stock AI's rule)
+reachlevel = 1
 # Chance per second that a running Predator bot with an enemy jumps, as Predator players hop (0 = never)
 predjump = 0.6
 # Predator bots open fire from the players' ranges instead of closing in to the single-player AI's

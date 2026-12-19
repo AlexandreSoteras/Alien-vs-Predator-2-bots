@@ -45,11 +45,12 @@ struct NavLink
     NavLinkKind kind;
     float cost;
     bool blocked;    // crosses a solid obstacle found at runtime (BlockBox)
-    bool hasEnds;    // ladders and climbs: 'enter' and 'exit' are set
+    bool hasEnds;    // ladders and climbs: 'enter' and 'exit' are set; high drops: 'exit' is the landing past the edge
     Vec3 enter;      // floor point to stand on before climbing
     Vec3 exit;       // floor point to step off to at the other end
     Vec3 normal;     // climbs: the wall's normal (horizontal)
     float head;      // clear height at the portal ('he' lines; 1e9 = not written: at least the graph's agent + 32)
+    bool high;       // a drop higher than humans take ('hd' lines: Predators and Aliens; SetHighDrops)
 };
 
 struct NavNode
@@ -133,7 +134,7 @@ public:
     // waypoints blocked. ClearBlocks() undoes all of them.
     int BlockBox(const Vec3& mn, const Vec3& mx, int* linksBlocked = 0);
     // block the drop links whose portal lies within radius of portal (a drop the game does not have); their count
-    int BlockDropsNear(const Vec3& portal, float radius);
+    int BlockDropsNear(const Vec3& portal, float radius, bool highOnly = false);   // highOnly: the high drops (hd) only
     void ClearBlocks();
     bool IsBlocked(int node) const { return node >= 0 && node < (int)m_blocked.size() && m_blocked[node] != 0; }
     // A bot taller than the graph's agent (120: the Predalien is 140) skips waypoints and links with less clear
@@ -147,6 +148,11 @@ public:
     void SetAvoid(const std::vector<std::pair<int, int> >* avoid) { m_avoid = avoid; }
     // Spring-jump links (Predators): FindPath and ReachableCount take them only while set. Set around a search.
     void SetSprings(bool s) { m_springs = s; }
+    // Spring links cost this times their stored cost in FindPath (bots.cfg springcost; 1 = the cost before 2026-12-19).
+    void SetSpringScale(float s) { m_springScale = s > 0.1f ? s : 0.1f; }
+    // High drops ('hd' lines, Predators and Aliens): FindPath and ReachableCount take them only while set.
+    void SetHighDrops(bool h) { m_highDrops = h; }
+    int HighDropLinks() const { int n = 0; for (size_t k = 0; k < m_nodes.size(); ++k) for (size_t i = 0; i < m_nodes[k].links.size(); ++i) n += m_nodes[k].links[i].high; return n; }
     // Wall climbs cost 2x their length (AddLink); FindPath multiplies that by this (bots.cfg climbcost / 2).
     void SetClimbScale(float s) { m_climbScale = s > 0.1f ? s : 0.1f; }
     int SpringLinks() const { int n = 0; for (size_t k = 0; k < m_nodes.size(); ++k) for (size_t i = 0; i < m_nodes[k].links.size(); ++i) n += m_nodes[k].links[i].kind == NAV_SPRING; return n; }
@@ -162,6 +168,8 @@ private:
     bool m_crawlWalk;                // SetCrawlWalk
     const std::vector<std::pair<int, int> >* m_avoid;   // SetAvoid
     bool m_springs;                  // SetSprings
+    float m_springScale;             // SetSpringScale
+    bool m_highDrops;                // SetHighDrops
     float m_climbScale;              // SetClimbScale
     bool Avoided(int from, int to) const
     {

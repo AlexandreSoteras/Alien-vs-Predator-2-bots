@@ -252,12 +252,13 @@ struct AmbushState
     LTFLOAT until;         // waiting ends then
     LTFLOAT nextTry;       // no new ambush before then
     LTVector waitPos;      // where it hangs
+    LTFLOAT settle;        // path done by the wall, still turning onto it: the miss waits until then
     AmbushState() { Reset(); }
     void Reset()
     {
         state = AMB_NONE;
         spot = -1;
-        since = until = nextTry = 0.0f;
+        since = until = nextTry = settle = 0.0f;
         waitPos = LTVector(0, 0, 0);
     }
 };
@@ -433,16 +434,24 @@ struct Bot
     LTFLOAT circleFlipAt;        // circling a stunned victim: next change of side
     bool clawHold;               // closing in: the claws' fire keys strike nothing yet (BotMgr_OnFire)
     LTFLOAT dodgeAt;             // last jump aside from a disc (bots.cfg discdodge)
+    const char* discWhy;         // debug: why it did not dodge discWhyDisc (shown on a disc's DMG line)
+    HOBJECT discWhyDisc;
+    LTFLOAT discWhyAt;
     HOBJECT dodgeDisc;           // the disc the bot last decided about, and whether it tries (bots.cfg dodgechance)
     bool dodgeTry;
     // the drops of the bot's last path (FakeDropUpkeep): portal and landing floor point; a forced re-route
+    std::vector<char> dropsHigh;   // per drop: a high drop link (hd), FakeDropUpkeep blocks only it
     std::vector<std::pair<Vec3, Vec3> > drops;
     bool repathNow;
+    bool fightRepath;   // the Attack goal's approach finds its path again now (bots.cfg stuckpush; hooks approachrepath*)
+    LTFLOAT blockedAt;   // when a link of its path last turned out impassable (STUCK, stuckpush, fake drop, spring, reachlevel)
+    LTFLOAT feedWalkAt;  // when its walk to a body began (BotMgr_FeedGoal)
     // the spring jumps of the bot's last path (bots.cfg springjump, SpringUpkeep): floor point at the wall, point on
     // the ledge, the link's waypoints; which one its move heads for, the crouch / jump timers, tries on that one
     struct SpringLeg { Vec3 enter, exit; int from, to; };
     std::vector<SpringLeg> springs;
     int spWatch, spTries, spLeg;
+    bool spNear;   // standing where its spring jump onto the watched ledge can be tried (bots.cfg stuckpush leaves it be)
     SpringLeg spAirLeg;   // the leg of the jump in flight (a new path may replace 'springs' meanwhile)
     bool spAirSeen;
     LTFLOAT spCrouchUntil, spJumpUntil, spNext, spStart;
@@ -451,7 +460,23 @@ struct Bot
     // bots.cfg predmelee: the target the bot last rolled for, and whether it goes in with its blades when it can
     HOBJECT rushTarget;
     bool rushRoll;
+    // bots.cfg pipepred: the Predator target the Sniper last rolled for, and whether it lobs grenades at it
+    HOBJECT pipePredTarget;
+    bool pipePredRoll;
+    // bots.cfg bunnyhop: the last time the bot was off the floor (in the air or landing)
+    LTFLOAT hopAirAt;
+    // bots.cfg dodgejump: a disc dodge in progress (until its end, its jump from dodgeJumpAt), its direction, whether
+    // the bot is off the floor yet, whether the jump guard was armed
+    LTFLOAT dodgeUntil, dodgeJumpAt;
+    LTVector dodgeDir, dodgeFrom;
+    bool dodgeAir, dodgeArmed;
+    float dodgeLeadT;    // a dodge whose jump waits for the disc to be this close (s; 0 = none): dodgelead, dodgehop
     LTFLOAT rushLogAt;   // debug: when the last PREDRUSH line was written (one per rush)
+    LTFLOAT fmAt;        // debug: the last AIActionMoveTo::Update (BotMgr_FaceMove's call) and what it answered
+    int fmWhy;           // 0 the stock move, 1 left alone for a dodge, 2 face-move, 3 face-move held (no movement anim)
+    LTFLOAT roamAt;      // debug: the last BotRoamGoal::Update and its branch (BotMgr_RoamTrace)
+    int roamBr;
+    LTFLOAT smAt;        // debug: the last CAIStrategyMove::UpdateMoveTo (BotMgr_DestAbove's call)
     // stuck re-route (bots.cfg stuckrepath): the waypoints of the bot's last path, and the links it got stuck on
     // with the time each is avoided until (BotMgr_FindPath skips them for this bot)
     std::vector<int> pathNodes;
@@ -461,9 +486,15 @@ struct Bot
     LTFLOAT poseSince;
     std::vector<LTFLOAT> avoidUntil;
     int dropWatch;   // the drop whose landing the bot is moving to (-1: none)
+    // FakeDropUpkeep: a drop whose landing the move went on from, judged at dropCheckAt (0: none)
+    LTFLOAT dropCheckAt;
+    Vec3 dropCheckPortal, dropCheckLand;
+    bool dropCheckHigh;
     bool stanceLow;  // debug (stance): crouched on the floor last frame (STANCE lines at each switch)
-    LTFLOAT cjCrouchUntil, cjJumpUntil, cjNext;   // crouch jump (bots.cfg crouchjump): crouched, then jump held; next
+    LTFLOAT cjCrouchUntil, cjJumpUntil, cjNext, cjStandAt;   // crouch jump (bots.cfg crouchjump): crouched, then jump held; next
     LTVector sjPos; LTFLOAT sjSince, sjJumpUntil, sjNext;   // stuck jump (bots.cfg stuckjump)
+    LTVector spushPos; int spushJumps;   // bots.cfg stuckpush: where its last stuck jumps were, how many in a row there
+    LTVector rlDest; LTFLOAT rlSince, rlLast; bool rlGiven;   // bots.cfg reachlevel: the point held above it, since when
     LTFLOAT prefireNext;   // pre-fire at a tracker contact's way out (bots.cfg prefire)
     // nets and remote bombs, counted as a player's (bots.cfg netplay, hotbomb): the class carries them; how many are left
     bool usesNets, usesBombs;
@@ -648,6 +679,28 @@ struct Config
     float predMelee;   // the chance (per target) a cloaked Predator goes in with its blades on a human not facing it
     bool rearmJump;    // a bot's physics jump is allowed again once it stands (the engine's repeat guard: see ArmJump)
     float nearMiss;    // the chance an enemy shot passing close makes a bot with no enemy in sight turn on the shooter
+    bool highDrop;     // Predators and Aliens take the nav's high drops ('hd' lines: down to 900 units, no fall damage)
+    float springCost;  // a spring jump costs this times its stored cost in the path search (1 = before 2026-12-19)
+    bool railClose;    // a Sniper or Dunya bot keeps its rail gun at close range instead of the pistol (aliens excepted)
+    float pipePred;    // the chance (per target) a Sniper bot lobs its timed grenades at a lone Predator too
+    bool longRange;    // human bots fire their guns as far as the multiplayer bullets fly, not the single-player AI's range
+    float bunnyHop;    // 0 = off; else Marine, Corporate and Predator bots hop again after this many strides on the ground
+    bool pathFlow;     // a bot keeps its speed through its path's waypoints instead of stopping at each (hook pathflow)
+    bool farEngage;    // with longrange: the pulse rifle, Smart Gun and minigun bots open fire from afar instead of walking in
+    float animWait;    // a tracker set switch that has waited this long is forced (s; 1 before 2026-12-19)
+    bool dodgeJump;    // the disc dodge's strafe and jump are applied in the bot's own updates (before: lost, no take-off)
+    float dodgeEarly;  // a bot dodges a disc that reaches it within this many seconds (by skill: 0.35; 0.5 at level 6)
+    bool stuckPush;    // a bot pushing in place with its speed gone jumps too, then leaves that link (any goal)
+    bool reachLevel;   // a bot's waypoint well above it is not reached from under it (hook reachlevel)
+    bool dodgeHeavy;   // Smart Gun, SADAR and Minigun bots dodge discs too (walking and a lower jump, as players)
+    bool jumpStand;    // a Predator stands up once a crouch jump or spring jump has landed
+    bool flowEdge;     // pathflow keeps the stop where the floor ends past a waypoint along the way in
+    bool popWalk;      // a move-to pop (AIPopDist) stopped short walks the rest (hook popwalk)
+    bool dodgeWith;    // a disc dodge goes the way the bot already moves sideways (no turnaround before the jump)
+    bool styleFix;     // a bot left in an animation style its MP model has no animations for goes back to "Standard"
+    float dodgeFast;   // a disc dodge jumps once its sideways speed is this share of the run speed (0 = after 0.06 s)
+    float dodgeLead;   // a disc dodge strafes at once and jumps when the disc is this many seconds away (0 = off)
+    float dodgeHop;    // with no room to the side, a jump in place when the disc is this many seconds away (0 = off)
     bool stunFire;  // a stunned bot can still turn (slowly) and fire, as a stunned player; it only cannot move
     bool stunLike;  // a stunned bot plays the players' Stunned animation, aims worse (stunAim) and turns slower (stunTurn)
     bool cloakFire; // a Predator bot turns its cloak off itself before a decloaking shot, a sift or the medicomp
@@ -871,14 +924,15 @@ void ApplySkill(const std::set<std::string>& written)
     if (g_cfg.skillLevel <= 0)
         return;
     // dodge: the chance to try a disc dodge (5 = always, as before skill levels had it); react: bots.cfg dodgereact
-    struct Level { float accuracy, see, cloakNear, cloakFar, cloakAim, cloakAimBlind, alert, jump, dodge, react, hop, nearHit; };
+    // early: bots.cfg dodgeearly (level 6: a player asked for disc dodges "50 % better")
+    struct Level { float accuracy, see, cloakNear, cloakFar, cloakAim, cloakAimBlind, alert, jump, dodge, react, hop, nearHit, early; };
     static const Level kLevels[6] = {
-        {0.25f, 0.6f, 250.0f, 600.0f, 2.5f, 4.0f, 3.0f, 0.05f, 0.20f, 0.25f, 0.10f, 0.30f},     // 1
-        {0.40f, 0.8f, 300.0f, 700.0f, 2.2f, 3.5f, 4.0f, 0.10f, 0.35f, 0.25f, 0.20f, 0.45f},     // 2
-        {0.50f, 1.0f, 300.0f, 800.0f, 2.0f, 3.0f, 5.0f, 0.15f, 0.50f, 0.25f, 0.30f, 0.60f},     // 3 = the defaults
-        {0.70f, 1.4f, 400.0f, 1100.0f, 1.6f, 2.2f, 7.0f, 0.25f, 0.75f, 0.25f, 0.45f, 0.75f},    // 4
-        {0.90f, 2.0f, 500.0f, 1500.0f, 1.25f, 1.5f, 10.0f, 0.35f, 1.00f, 0.25f, 0.60f, 0.90f},  // 5
-        {0.95f, 2.5f, 700.0f, 2500.0f, 1.1f, 1.3f, 12.0f, 0.40f, 1.00f, 0.15f, 0.70f, 1.00f},   // 6
+        {0.25f, 0.6f, 250.0f, 600.0f, 2.5f, 4.0f, 3.0f, 0.05f, 0.20f, 0.25f, 0.10f, 0.30f, 0.35f},     // 1
+        {0.40f, 0.8f, 300.0f, 700.0f, 2.2f, 3.5f, 4.0f, 0.10f, 0.35f, 0.25f, 0.20f, 0.45f, 0.35f},     // 2
+        {0.50f, 1.0f, 300.0f, 800.0f, 2.0f, 3.0f, 5.0f, 0.15f, 0.50f, 0.25f, 0.30f, 0.60f, 0.35f},     // 3 = the defaults
+        {0.70f, 1.4f, 400.0f, 1100.0f, 1.6f, 2.2f, 7.0f, 0.25f, 0.75f, 0.25f, 0.45f, 0.75f, 0.35f},    // 4
+        {0.90f, 2.0f, 500.0f, 1500.0f, 1.25f, 1.5f, 10.0f, 0.35f, 1.00f, 0.25f, 0.60f, 0.90f, 0.35f},  // 5
+        {0.95f, 2.5f, 700.0f, 2500.0f, 1.1f, 1.3f, 12.0f, 0.40f, 1.00f, 0.15f, 0.70f, 1.00f, 0.50f},   // 6
     };
     const Level& l = kLevels[g_cfg.skillLevel - 1];
     if (!written.count("accuracy"))
@@ -905,6 +959,8 @@ void ApplySkill(const std::set<std::string>& written)
         g_cfg.humanJump = l.hop;
     if (!written.count("nearmiss"))
         g_cfg.nearMiss = l.nearHit;
+    if (!written.count("dodgeearly"))
+        g_cfg.dodgeEarly = l.early;
 }
 
 // A bots.cfg key naming a class ("sniper", "snipers", "Smartgunner"; "marauder" and "berserker" for the game's
@@ -1018,6 +1074,28 @@ void LoadConfig()
     g_cfg.predMelee = 0.5f;
     g_cfg.rearmJump = true;
     g_cfg.nearMiss = 0.6f;
+    g_cfg.highDrop = true;
+    g_cfg.springCost = 0.7f;
+    g_cfg.railClose = true;
+    g_cfg.pipePred = 0.5f;
+    g_cfg.longRange = true;
+    g_cfg.bunnyHop = 0.0f;
+    g_cfg.pathFlow = true;
+    g_cfg.farEngage = true;
+    g_cfg.animWait = 0.25f;
+    g_cfg.dodgeJump = true;
+    g_cfg.dodgeEarly = 0.35f;
+    g_cfg.stuckPush = true;
+    g_cfg.reachLevel = true;
+    g_cfg.dodgeHeavy = true;
+    g_cfg.jumpStand = true;
+    g_cfg.flowEdge = true;
+    g_cfg.popWalk = true;
+    g_cfg.dodgeWith = true;
+    g_cfg.styleFix = true;
+    g_cfg.dodgeFast = 0.7f;
+    g_cfg.dodgeLead = 0.0f;
+    g_cfg.dodgeHop = 0.0f;
     g_cfg.stunFire = true;
     g_cfg.stunLike = true;   // on: package e (A/B, all keys on: no species out of line)
     g_cfg.cloakFire = true;  // on: package e (A/B, all keys on: no species out of line)
@@ -1116,6 +1194,28 @@ void LoadConfig()
         else if (!_stricmp(key, "rearmjump")) g_cfg.rearmJump = value != 0.0f;
         else if (!_stricmp(key, "nearmiss")) g_cfg.nearMiss = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
         else if (!_stricmp(key, "predmelee")) g_cfg.predMelee = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+        else if (!_stricmp(key, "highdrop")) g_cfg.highDrop = value != 0.0f;
+        else if (!_stricmp(key, "springcost")) g_cfg.springCost = value < 0.2f ? 0.2f : (value > 3.0f ? 3.0f : value);
+        else if (!_stricmp(key, "railclose")) g_cfg.railClose = value != 0.0f;
+        else if (!_stricmp(key, "pipepred")) g_cfg.pipePred = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+        else if (!_stricmp(key, "longrange")) g_cfg.longRange = value != 0.0f;
+        else if (!_stricmp(key, "bunnyhop")) g_cfg.bunnyHop = value <= 0.0f ? 0.0f : (value < 1.0f ? 1.0f : (value > 8.0f ? 8.0f : value));
+        else if (!_stricmp(key, "pathflow")) g_cfg.pathFlow = value != 0.0f;
+        else if (!_stricmp(key, "farengage")) g_cfg.farEngage = value != 0.0f;
+        else if (!_stricmp(key, "animwait")) g_cfg.animWait = value < 0.1f ? 0.1f : (value > 5.0f ? 5.0f : value);
+        else if (!_stricmp(key, "dodgejump")) g_cfg.dodgeJump = value != 0.0f;
+        else if (!_stricmp(key, "dodgeearly")) g_cfg.dodgeEarly = value < 0.15f ? 0.15f : (value > 1.0f ? 1.0f : value);
+        else if (!_stricmp(key, "stuckpush")) g_cfg.stuckPush = value != 0.0f;
+        else if (!_stricmp(key, "reachlevel")) g_cfg.reachLevel = value != 0.0f;
+        else if (!_stricmp(key, "dodgeheavy")) g_cfg.dodgeHeavy = value != 0.0f;
+        else if (!_stricmp(key, "jumpstand")) g_cfg.jumpStand = value != 0.0f;
+        else if (!_stricmp(key, "flowedge")) g_cfg.flowEdge = value != 0.0f;
+        else if (!_stricmp(key, "popwalk")) g_cfg.popWalk = value != 0.0f;
+        else if (!_stricmp(key, "dodgewith")) g_cfg.dodgeWith = value != 0.0f;
+        else if (!_stricmp(key, "stylefix")) g_cfg.styleFix = value != 0.0f;
+        else if (!_stricmp(key, "dodgehop")) g_cfg.dodgeHop = value < 0.0f ? 0.0f : (value > 0.5f ? 0.5f : value);
+        else if (!_stricmp(key, "dodgelead")) g_cfg.dodgeLead = value < 0.0f ? 0.0f : (value > 0.5f ? 0.5f : value);
+        else if (!_stricmp(key, "dodgefast")) g_cfg.dodgeFast = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
         else if (!_stricmp(key, "humanjump")) g_cfg.humanJump = value < 0.0f ? 0.0f : (value > 2.0f ? 2.0f : value);
         if (!_stricmp(key, "marines")) g_cfg.count[BOT_MARINE] = (int)value;
         else if (!_stricmp(key, "aliens")) g_cfg.count[BOT_ALIEN] = (int)value;
@@ -1468,6 +1568,8 @@ const MPWeaponDef* FindMPWeapon(const char* name)
     return 0;
 }
 
+const float kLongRangeMax = 8000.0f;   // longrange: the rail gun's reach for bots (its barrel: 30000; my cap)
+
 // Registers "<mp name>" as an AI weapon once; false when the game data lacks a piece.
 bool EnsureMPWeapon(const MPWeaponDef& def)
 {
@@ -1493,6 +1595,39 @@ bool EnsureMPWeapon(const MPWeaponDef& def)
     }
     if (def.fireMax > 0.0f)
         w.fMaxFireRange = def.fireMax;
+    // bots.cfg longrange: the single-player AI fires its guns up to 3000 units at most (pulse rifle 3000, Smart Gun 2550,
+    // minigun 2000 here, pistol 1000), while the multiplayer bullets fly as far as their barrel's Range (pulse rifle
+    // 3500, Smart Gun and minigun 3000, pistol 1500, rail gun 30000): bots that saw a player far off ran at him without
+    // firing (players: "bots are seeing me from very far but start engaging at distance of 50-60 meters"). The aim
+    // error is an angle, so far shots miss more by themselves. The rail gun, a sniper's weapon, is also ideal that far:
+    // its bot holds its ground and shoots instead of walking in to 2500. The shotgun's pellets are left as they were.
+    if (g_cfg.longRange)
+    {
+        const char* const kLong[] = {"Pulse_Rifle_MP", "Smart_Gun_MP", "Minigun_MP", "Pistol_MP", "Rail_Gun_MP"};
+        for (size_t i = 0; i < sizeof(kLong) / sizeof(kLong[0]); ++i)
+            if (!_stricmp(def.mp, kLong[i]) && (float)barrel->nRange > w.fMaxFireRange)
+            {
+                const float reach = (float)barrel->nRange < kLongRangeMax ? (float)barrel->nRange : kLongRangeMax;
+                Log("MPWEAPON %s: fires up to %.0f (was %.0f; barrel range %d)", def.mp, reach, w.fMaxFireRange, barrel->nRange);
+                w.fMaxFireRange = reach;
+                if (!_stricmp(def.mp, "Rail_Gun_MP"))
+                    w.fMaxIdealRange = reach;
+                // bots.cfg farengage: the AI walks toward its target, without firing, until the target is inside its
+                // main weapon's ideal range (AttackGoal: ApproachTarget): pulse rifle 2000, Smart Gun and minigun 1500
+                // here. 2026-12-19 farm (27 maps): 1534 pulse rifle shots at 1500-2000 units, 36 beyond; players:
+                // "if they see and run towards me, they should start engaging quickly from far distance". Their
+                // ideal range goes to 500 short of their reach (at most 3000): the combat move's legs still close in.
+                else if (g_cfg.farEngage && _stricmp(def.mp, "Pistol_MP"))
+                {
+                    const float ideal = reach - 500.0f < 3000.0f ? reach - 500.0f : 3000.0f;
+                    if (ideal > w.fMaxIdealRange)
+                    {
+                        Log("MPWEAPON %s: ideal up to %.0f (was %.0f)", def.mp, ideal, w.fMaxIdealRange);
+                        w.fMaxIdealRange = ideal;
+                    }
+                }
+            }
+    }
     if (const PredRangeDef* pr = PredRange(def.mp))
     {
         w.fMinIdealRange = pr->idealMin;
@@ -2257,6 +2392,9 @@ void AwareUpkeep(Bot& b, CAI* ai, LTFLOAT now)
         Log("FEAR %s off after %.2f s", b.name.c_str(), (float)(now - b.fearSince));
 }
 
+int g_animForced = 0;   // bots.cfg animwait: forced tracker set switches since the map started (AMBSTAT line)
+void DodgeTick(Bot& b, CAI* ai, LTFLOAT now);   // (bots.cfg dodgejump, with the disc dodge)
+
 void AnimWatchdog(Bot& b, CAI* ai)
 {
     CharacterAnimation* an = ai->GetAnimation();
@@ -2271,12 +2409,22 @@ void AnimWatchdog(Bot& b, CAI* ai)
         b.animWaitSince = now;
         return;
     }
-    if (now - b.animWaitSince < 1.0f)
+    // bots.cfg animwait (0.25 s; 1 before 2026-12-19, when every forced switch had held the bot a full second: 1.5 a
+    // Marine-minute, players: "bots still stop for 1-2 seconds")
+    if (now - b.animWaitSince < g_cfg.animWait)
         return;
+    const int last = an->BotLastTrackerSet();
+    TrackerSet* from = last >= 0 ? g_pAnimationButeMgr->GetTrackerSet((uint16)last) : LTNULL;
+    // a reload plays out, as a player's (the cut was seen on 27 of 2015 forced switches, SADAR reloads mostly): the
+    // second it had before 2026-12-19
+    if (from && strstr(from->szName, "_REL") && now - b.animWaitSince < 1.0f)
+        return;
+    ++g_animForced;
     if (g_cfg.debug)
     {
         TrackerSet* ts = g_pAnimationButeMgr->GetTrackerSet((uint16)an->GetTrackerSet());
-        Log("ANIMUNSTICK %s waited %.1f s to switch to %s", b.name.c_str(), now - b.animWaitSince, ts ? ts->szName : "?");
+        Log("ANIMUNSTICK %s waited %.2f s to switch from %s to %s", b.name.c_str(), now - b.animWaitSince,
+            from ? from->szName : "?", ts ? ts->szName : "?");
     }
     an->ForceTrackerSwitch();
     b.animWaitSince = 0.0f;
@@ -3423,6 +3571,9 @@ bool Spawn(Bot& b)
     b.dodgeAt = -100.0f;
     b.dodgeDisc = LTNULL;
     b.dodgeTry = false;
+    b.discWhy = "";
+    b.discWhyDisc = LTNULL;
+    b.discWhyAt = -100.0f;
     b.netRollAt = b.netNext = 0.0f;
     b.bombRollAt = b.bombNext = b.bombModeUntil = b.bombHeldAt = b.bombSeenAt = b.bombCheckAt = 0.0f;
     b.bombLastShot = -100.0f;
@@ -3430,8 +3581,10 @@ bool Spawn(Bot& b)
     b.bombsOut = 0;
     b.tjNext = b.tjJumpUntil = b.tjAirUntil = 0.0f;
     b.drops.clear();
+    b.dropsHigh.clear();
     b.springs.clear();
     b.spWatch = -1;
+    b.spNear = false;
     b.spTries = 0;
     b.spLeg = -1;
     b.spAirSeen = false;
@@ -3439,20 +3592,41 @@ bool Spawn(Bot& b)
     b.spAir = false;
     b.rushTarget = LTNULL;
     b.rushRoll = false;
+    b.pipePredTarget = LTNULL;
+    b.pipePredRoll = false;
+    b.hopAirAt = 0.0f;
+    b.dodgeUntil = 0.0f;
+    b.dodgeLeadT = 0.0f;
+    b.dodgeJumpAt = 0.0f;
+    b.dodgeDir = b.dodgeFrom = LTVector(0.0f, 0.0f, 0.0f);
+    b.dodgeAir = false;
+    b.dodgeArmed = false;
     b.rushLogAt = 0.0f;
+    b.fmAt = 0.0f;
+    b.fmWhy = 0;
+    b.roamAt = b.smAt = 0.0f;
+    b.roamBr = 0;
     b.repathNow = false;
+    b.fightRepath = false;
+    b.blockedAt = b.feedWalkAt = 0.0f;
     b.pathNodes.clear();
     b.poseWas.clear();
     b.poseSince = 0.0f;
     b.avoidLinks.clear();
     b.avoidUntil.clear();
     b.dropWatch = -1;
+    b.dropCheckAt = 0.0f;
     b.stanceLow = false;
     b.cjCrouchUntil = 0.0f;
     b.cjJumpUntil = 0.0f;
-    b.cjNext = 0.0f;
+    b.cjNext = b.cjStandAt = 0.0f;
     b.sjPos = LTVector(0.0f, 0.0f, 0.0f);
     b.sjSince = b.sjJumpUntil = b.sjNext = 0.0f;
+    b.spushPos = LTVector(0.0f, 0.0f, 0.0f);
+    b.spushJumps = 0;
+    b.rlDest = LTVector(0.0f, 0.0f, 0.0f);
+    b.rlSince = b.rlLast = 0.0f;
+    b.rlGiven = false;
     b.prefireNext = 0.0f;
     b.ladBurst = b.ladShots = 0;
     b.ladAiming = false;
@@ -3793,11 +3967,13 @@ void LogStatus(Bot& b, LTFLOAT now)
         const LTVector& vel = cm->GetVelocity();
         // injured: the AI's forced crawl after losing a leg (hook 'botlimbs' keeps it at 0 for bots)
         const LTVector md = mv ? mv->BotGetDest() : LTVector(0.0f, 0.0f, 0.0f);
-        Log("  MOVE %s action=%s canAct=%d move=%s cms=%s ctrl=%08lX speed=%.0f injured=%d dest=%.0f %.0f %.0f",
+        Log("  MOVE %s action=%s canAct=%d move=%s cms=%s ctrl=%08lX speed=%.0f injured=%d dest=%.0f %.0f %.0f actdone=%d upd=%.2f fm=%d roam=%.2f br=%d sm=%.2f",
             b.name.c_str(), act ? typeid(*act).name() : "none", (int)ai->CanDoNewAction(),
             !mv ? "none" : mv->IsSet() ? "set" : mv->IsDone() ? "done" : mv->IsStuck() ? "stuck" : "other",
             cm->GetMovementStateName(cm->GetMovementState()), (unsigned long)cm->GetControlFlags(), vel.Mag(),
-            (int)ai->GetInjuredMovement(), md.x, md.y, md.z);
+            (int)ai->GetInjuredMovement(), md.x, md.y, md.z, act ? (int)act->IsDone() : -1,
+            g_pLTServer->GetTime() - b.fmAt, b.fmWhy, g_pLTServer->GetTime() - b.roamAt, b.roamBr,
+            g_pLTServer->GetTime() - b.smAt);
         if (ai->HasTarget())
         {
             // what the attack code sees of the target: sense (partial/full), range, burst delay
@@ -3824,6 +4000,15 @@ void LogStatus(Bot& b, LTFLOAT now)
             Log("  ANIM %s set=%s trans=%d moveOK=%d moveOKnext=%d action=%s recoil=%d",
                 b.name.c_str(), ts ? ts->szName : "?", (int)an->UsingTransAnim(), (int)an->MovementAllowed(LTTRUE),
                 (int)an->MovementAllowed(LTFALSE), actionRef ? actionRef : "-", (int)ai->IsRecoiling());
+            if (!ts)
+            {
+                // no tracker set for these layers: the AI cannot move (MovementAllowed); which combination
+                const char* l0 = an->GetLayerReference(ANIMSTYLELAYER_STYLE);
+                const char* l1 = an->GetLayerReference(ANIMSTYLELAYER_WEAPON);
+                const char* l3 = an->GetLayerReference(ANIMSTYLELAYER_EXT_ACTION);
+                Log("  NOSET %s style=%s weapon=%s action=%s ext=%s", b.name.c_str(), l0 ? l0 : "-", l1 ? l1 : "-",
+                    actionRef ? actionRef : "-", l3 ? l3 : "-");
+            }
             // the weapon pose (CAI::UpdateAnimation: the AI weapon's WeaponAnimation, else the held weapon's name;
             // "None" when the model has no such set). Players: "he held the minigun as if it was a pistol", "seen it
             // with the smartgun too sometimes". Logged when the pose is not the held weapon's or the AI's weapon
@@ -3936,6 +4121,8 @@ void LogStatus(Bot& b, LTFLOAT now)
                     Log("STUCKREPATH %s (off its path)", b.name.c_str());
                 b.pathNodes.clear();
                 b.repathNow = true;
+                b.fightRepath = true;
+                b.blockedAt = g_pLTServer->GetTime();
             }
             // stuck on the way to an ammo box: no box runs to that box for two minutes
             if (HOBJECT hb = b.goalBox.GetHOBJECT())
@@ -4219,6 +4406,9 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.dodgeAt = -100.0f;
     b.dodgeDisc = LTNULL;
     b.dodgeTry = false;
+    b.discWhy = "";
+    b.discWhyDisc = LTNULL;
+    b.discWhyAt = -100.0f;
     b.netRollAt = b.netNext = 0.0f;
     b.bombRollAt = b.bombNext = b.bombModeUntil = b.bombHeldAt = b.bombSeenAt = b.bombCheckAt = 0.0f;
     b.bombLastShot = -100.0f;
@@ -4226,8 +4416,10 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.bombsOut = 0;
     b.tjNext = b.tjJumpUntil = b.tjAirUntil = 0.0f;
     b.drops.clear();
+    b.dropsHigh.clear();
     b.springs.clear();
     b.spWatch = -1;
+    b.spNear = false;
     b.spTries = 0;
     b.spLeg = -1;
     b.spAirSeen = false;
@@ -4235,20 +4427,41 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.spAir = false;
     b.rushTarget = LTNULL;
     b.rushRoll = false;
+    b.pipePredTarget = LTNULL;
+    b.pipePredRoll = false;
+    b.hopAirAt = 0.0f;
+    b.dodgeUntil = 0.0f;
+    b.dodgeLeadT = 0.0f;
+    b.dodgeJumpAt = 0.0f;
+    b.dodgeDir = b.dodgeFrom = LTVector(0.0f, 0.0f, 0.0f);
+    b.dodgeAir = false;
+    b.dodgeArmed = false;
     b.rushLogAt = 0.0f;
+    b.fmAt = 0.0f;
+    b.fmWhy = 0;
+    b.roamAt = b.smAt = 0.0f;
+    b.roamBr = 0;
     b.repathNow = false;
+    b.fightRepath = false;
+    b.blockedAt = b.feedWalkAt = 0.0f;
     b.pathNodes.clear();
     b.poseWas.clear();
     b.poseSince = 0.0f;
     b.avoidLinks.clear();
     b.avoidUntil.clear();
     b.dropWatch = -1;
+    b.dropCheckAt = 0.0f;
     b.stanceLow = false;
     b.cjCrouchUntil = 0.0f;
     b.cjJumpUntil = 0.0f;
-    b.cjNext = 0.0f;
+    b.cjNext = b.cjStandAt = 0.0f;
     b.sjPos = LTVector(0.0f, 0.0f, 0.0f);
     b.sjSince = b.sjJumpUntil = b.sjNext = 0.0f;
+    b.spushPos = LTVector(0.0f, 0.0f, 0.0f);
+    b.spushJumps = 0;
+    b.rlDest = LTVector(0.0f, 0.0f, 0.0f);
+    b.rlSince = b.rlLast = 0.0f;
+    b.rlGiven = false;
     b.prefireNext = 0.0f;
     b.ladBurst = b.ladShots = 0;
     b.ladAiming = false;
@@ -7063,6 +7276,9 @@ bool FlameMarkDone(HOBJECT hAI)
     return tc->GetCloakState() == CLOAK_STATE_INACTIVE || Burning(tc->m_hObject);
 }
 
+const float kRailPistolNear = 160.0f;    // railclose: the pistol inside this (the rail gun fires from 75; my margin)
+const float kRailPistolAlien = 300.0f;   // railclose: and against an alien inside this (my choice)
+
 bool BotMgr_WeaponUsable(HOBJECT hAI, const char* szWeapon)
 {
     if (!szWeapon || g_bots.empty())
@@ -7105,6 +7321,26 @@ bool BotMgr_WeaponUsable(HOBJECT hAI, const char* szWeapon)
         // the pulse rifle's grenades: only those the bot carries (bots.cfg altfire)
         Bot* b = FindBot(hAI);
         return b && g_cfg.altFire && b->grenades > 0;
+    }
+    // bots.cfg railclose: the rail gun (a 400-damage slug a second) against the pistol (35 a bullet, 4 a second). The AI
+    // took the pistol wherever the rail gun's single-player ideal range (500-2500) did not reach: 250-750 units (players:
+    // "Sniper too often switches to pistol in close combat which is not effective"). A Sniper player keeps the rail gun
+    // up close; the pistol stays for a target inside the rail gun's own minimum and for an alien within 300 units
+    // (fast and small: one slug a second misses it). The bots' rail gun never runs dry (bInfiniteAmmo).
+    if (g_cfg.railClose && !_stricmp(szWeapon, "Pistol_MP"))
+    {
+        Bot* rb = FindBot(hAI);
+        CAI* rai = rb && HumanBot(rb->species) &&
+                   std::find(rb->owned.begin(), rb->owned.end(), std::string("Rail_Gun_MP")) != rb->owned.end() ? BotAI(*rb) : 0;
+        if (rai && rai->HasTarget())
+        {
+            const CCharacter* tc = rai->GetTarget().GetCharacterPtr();
+            LTVector tp;
+            g_pLTServer->GetObjectPos(rai->GetTarget().GetObject(), &tp);
+            const float d = (tp - rai->GetPosition()).Mag();
+            if (d > kRailPistolNear && !(tc && SpeciesOf(tc) == Alien && d < kRailPistolAlien))
+                return false;
+        }
     }
     Bot* bot = FindBot(hAI);
     if (!bot || bot->species != BOT_PREDATOR)
@@ -7626,7 +7862,7 @@ void AltFireUpkeep(Bot& b, CAI* ai)
 // usual weapon back; each change costs the players' switch time (switchtime).
 const float kPipeGroup = 300.0f;   // another enemy this close to the target: a group (my choice)
 
-bool PipeWanted(CAI* ai)
+bool PipeWanted(Bot& b, CAI* ai)
 {
     if (!ai->HasTarget() || g_pAIWeaponButeMgr->GetIDByName(kLauncher) < 0)
         return false;
@@ -7659,7 +7895,20 @@ bool PipeWanted(CAI* ai)
         if (cd2 <= kPipeGroup * kPipeGroup)
             group = true;
     }
-    return group || SpeciesOf(tc) == Alien;
+    if (group || SpeciesOf(tc) == Alien)
+        return true;
+    // bots.cfg pipepred: a lone Predator too, at pipepred chances per target (players: "Sniper ... still doesn't use
+    // grenades", against Predators). The splash finds a jumping or shimmering Predator that a slug misses.
+    if (g_cfg.pipePred > 0.0f && SpeciesOf(tc) == Predator)
+    {
+        if (b.pipePredTarget != tc->m_hObject)
+        {
+            b.pipePredTarget = tc->m_hObject;
+            b.pipePredRoll = GetRandom(0.0f, 1.0f) < g_cfg.pipePred;
+        }
+        return b.pipePredRoll;
+    }
+    return false;
 }
 
 void PipeUpkeep(Bot& b, CAI* ai)
@@ -7668,7 +7917,7 @@ void PipeUpkeep(Bot& b, CAI* ai)
         return;
     const LTFLOAT now = g_pLTServer->GetTime();
     const AIWBM_AIWeapon* w = ai->GetCurrentWeaponButesPtr();
-    const bool wanted = b.pipes > 0 && PipeWanted(ai);
+    const bool wanted = b.pipes > 0 && PipeWanted(b, ai);
     if (b.pipeOn)
     {
         if (wanted)
@@ -8351,6 +8600,7 @@ bool BotMgr_FeedGoal(CAI* pAI, LTVector* pDest, HOBJECT* phBody)
     g_pCharacterMgr->RemoveDeadBody(body);
     FeedFinish(*b, pAI, "new");
     b->feedBody = body->m_hObject;
+    b->feedWalkAt = g_pLTServer->GetTime();
     b->feedPending = (HOBJECT)LTNULL;
     b->feedSince = 0.0f;
     if (g_cfg.debug)
@@ -8385,9 +8635,11 @@ int BotMgr_Feed(CAI* pAI, HOBJECT hBody, bool walkDone)
         why = "full";
     else if (b->feedMisses >= 6)   // three claw animations without healing: the strikes cannot reach it
         why = "missed";
+    else if (!b->feeding && b->blockedAt > b->feedWalkAt)   // its way there turned out impassable: BotRoam goes on
+        why = "blocked";
     if (why)
     {
-        if (!strcmp(why, "missed") && hBody)
+        if ((!strcmp(why, "missed") || !strcmp(why, "blocked")) && hBody)
             b->feedBad[(b->feedBadNext++) & 3] = hBody;
         FeedFinish(*b, pAI, why);
         return BOTFEED_DONE;
@@ -8649,6 +8901,35 @@ void NestedCreateFixUpkeep()
 
 void FakeDropUpkeep(Bot& b, CAI* ai);   // (a drop the game does not have, below)
 
+// bots.cfg stylefix: the single-player attack and lurk code sets the "Combat" movement style (CAI::SetMovementStyle),
+// which the MP characters have no tracker sets for, only "Standard" (and a few "Investigate"): with no tracker set,
+// MovementAllowed is false and a MoveTo whose action layer was already set stops pushing (AIActionMoveTo: the layer's
+// SetLayerReference returns at once when unchanged). Bots stood still up to 16 s with a path (2026-12-19 traces,
+// dm_compound: 12 runs of 5 s or more in 12 matches, prod too; NOSET debug lines: style=Combat every time). Players'
+// characters only ever have the standard style.
+void StyleUpkeep(Bot& b, CAI* ai)
+{
+    if (!g_cfg.styleFix)
+        return;
+    CharacterAnimation* an = ai->GetAnimation();
+    if (!an || g_pAnimationButeMgr->GetTrackerSet((uint16)an->GetTrackerSet()))
+        return;
+    const char* style = an->GetLayerReference(ANIMSTYLELAYER_STYLE);
+    if (!style || !_stricmp(style, "Standard"))
+        return;
+    char was[32];
+    strncpy(was, style, sizeof(was) - 1);
+    was[sizeof(was) - 1] = 0;
+    an->SetLayerReference(ANIMSTYLELAYER_STYLE, "Standard");
+    if (g_cfg.debug)
+    {
+        const char* w = an->GetLayerReference(ANIMSTYLELAYER_WEAPON);
+        const char* a = an->GetLayerReference(ANIMSTYLELAYER_ACTION);
+        Log("STYLEFIX %s style %s -> Standard (weapon=%s action=%s): %s", b.name.c_str(), was, w ? w : "-", a ? a : "-",
+            g_pAnimationButeMgr->GetTrackerSet((uint16)an->GetTrackerSet()) ? "tracker set found" : "still none");
+    }
+}
+
 void BotMgr_PostStartWorld()
 {
     g_bots.clear();
@@ -8683,7 +8964,8 @@ void BotMgr_PostStartWorld()
     Log("WORLD map=%s nav=%s %s", g_map.c_str(), g_navLoaded ? "loaded" : "missing", g_navLoaded ? "" : err.c_str());
     if (!g_navLoaded)
         return;
-    Log("NAV nodes=%d links=%d low=%d springs=%d", g_nav.NodeCount(), g_nav.LinkCount(), g_nav.LowNodes(), g_nav.SpringLinks());
+    Log("NAV nodes=%d links=%d low=%d springs=%d highdrops=%d", g_nav.NodeCount(), g_nav.LinkCount(), g_nav.LowNodes(),
+        g_nav.SpringLinks(), g_nav.HighDropLinks());
     LogPounceReach();
     g_nav.UseLadders(g_cfg.ladders);
     if (g_cfg.preferDrops)
@@ -8900,6 +9182,7 @@ void BotMgr_Update()
             HotbombUpkeep(b, ai, now);
             PredWeaponUpkeep(b, ai);
             AnimWatchdog(b, ai);
+            DodgeTick(b, ai, now);
             TrackerUpkeep(b, ai);
             HearUpkeep(b, ai);
             AwareUpkeep(b, ai, now);
@@ -8913,6 +9196,7 @@ void BotMgr_Update()
             PounceAwayUpkeep(b, ai, now);
             HugHunt(b, ai, now);
             FakeDropUpkeep(b, ai);
+            StyleUpkeep(b, ai);
             if (g_cfg.stance && g_cfg.debug && b.species == BOT_ALIEN && !strcmp(ClassName(b), "Predalien"))
             {
                 // each crouch / stand switch on the floor (a crouched alien is in wall-walk mode, its up still up)
@@ -9700,7 +9984,12 @@ void BotMgr_OnDamage(HOBJECT hVictim, HOBJECT hDamager, LTFLOAT fDamage, int nTy
         return;
     }
     const char* wn = (g_strikeName && hDamager == g_strikeShooter) ? g_strikeName : KillWeaponLabel(hDamager, nType);
-    Log("DMG %s -> %s %.1f weapon=%s", ObjectLabel(hDamager).c_str(), ObjectLabel(hVictim).c_str(), fDamage, wn);
+    const Bot* wb = (g_cfg.debug && wn && !strcmp(wn, "Disc_MP")) ? FindBot(hVictim) : LTNULL;
+    if (wb)
+        Log("DMG %s -> %s %.1f weapon=%s nododge=%s", ObjectLabel(hDamager).c_str(), ObjectLabel(hVictim).c_str(), fDamage, wn,
+            wb->discWhyDisc && g_pLTServer->GetTime() - wb->discWhyAt < 1.5f ? wb->discWhy : "unseen");
+    else
+        Log("DMG %s -> %s %.1f weapon=%s", ObjectLabel(hDamager).c_str(), ObjectLabel(hVictim).c_str(), fDamage, wn);
 }
 
 bool BotMgr_NoFear(HOBJECT hAI)
@@ -11009,6 +11298,125 @@ bool DriveCombatMove(Bot& b, CAI* ai, LTFLOAT now, float dt, const AIAction* act
 
 } // namespace
 
+// bots.cfg dodgejump: the dodge below was set from the disc's update, outside the bot's: the AI's next PreUpdate cleared
+// its jump and strafe flags before any movement update (2026-12-19 traces: 0 of 45 DISCDODGE jumps took off; player:
+// "disc dodge needs 50 % improvement"). The dodge is kept in the bot and applied in its own updates, the AI updated
+// every frame until it is in the air (a player's keys act at once): the strafe away from the disc's line from the
+// first frame (GroundAccel 7500: the run speed within a few frames), the jump from kDodgeStrafe on, held until the
+// jump state shows (strafe, then jump: the take-off keeps the ground speed, AirAccel is only 300); the strafe is held
+// in the air until it lands, or kDodgeAirMax.
+int g_dodges = 0, g_dodgeAir = 0, g_dodgeFail = 0;   // AMBSTAT line
+namespace {
+const LTFLOAT kDodgeStrafe = 0.06f, kDodgeHold = 0.2f, kDodgeAirMax = 1.2f;   // my choices
+const LTFLOAT kDodgeWait = 0.15f;   // dodgefast: the longest wait for the strafe's speed (under kDodgeHold; my choice)
+const float kDodgeReach = 192.0f;   // a dodge ends this far from where it started (its leg checked 160: kDodgeLeg)
+
+bool DodgeInAir(CharacterMovementState cms)
+{
+    return cms == CMS_PRE_JUMPING || cms == CMS_STAND_JUMP || cms == CMS_WALK_JUMP || cms == CMS_RUN_JUMP ||
+           cms == CMS_PRE_FALLING || cms == CMS_STAND_FALL || cms == CMS_WALK_FALL || cms == CMS_RUN_FALL;
+}
+
+// once per frame: a dodge still on the floor updates the AI on the next frame, not at its next think
+void DodgeTick(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (b.dodgeUntil > now && !b.dodgeAir)
+        g_pLTServer->SetNextUpdate(ai->m_hObject, 0.001f);
+}
+
+// in the bot's update (BotMgr_CombatMove, after its action): the dodge's flags
+void DodgeUpkeep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (b.dodgeUntil <= 0.0f)
+        return;
+    CharacterMovement* m = ai->GetMovement();
+    const CharacterMovementState cms = m->GetMovementState();
+    const bool air = DodgeInAir(cms);
+    const char* end = 0;
+    if (ai->IsDead() || ai->IsNetted() || ai->IsStunned())
+        end = "held";
+    else if (b.dodgeAir && !air)
+        end = "landed";
+    else if (now >= b.dodgeUntil)
+        end = "time";
+    else if ((ai->GetPosition().x - b.dodgeFrom.x) * (ai->GetPosition().x - b.dodgeFrom.x) +
+             (ai->GetPosition().z - b.dodgeFrom.z) * (ai->GetPosition().z - b.dodgeFrom.z) > kDodgeReach * kDodgeReach)
+        end = "far";   // past the leg CheckLeg checked (a jump carries farther than its 160 units)
+    else if (!b.dodgeAir && !air && now >= b.dodgeJumpAt + kDodgeHold)
+    {
+        end = "nojump";
+        ++g_dodgeFail;
+    }
+    if (end)
+    {
+        if (g_cfg.debug)
+            Log("DODGEEND %s %s air=%d cms=%d", b.name.c_str(), end, b.dodgeAir ? 1 : 0, (int)cms);
+        b.dodgeUntil = 0.0f;
+        return;
+    }
+    if (g_cfg.debug)
+    {
+        const LTVector d = ai->GetPosition() - b.dodgeFrom;
+        const LTVector v = m->GetVelocity();
+        Log("DODGEF %s lat=%.1f latv=%.0f fwd=%.1f h=%.1f vy=%.0f cms=%d ctrl=%X", b.name.c_str(), d.x * b.dodgeDir.x + d.z * b.dodgeDir.z,
+            v.x * b.dodgeDir.x + v.z * b.dodgeDir.z, d.x * b.dodgeDir.z - d.z * b.dodgeDir.x, d.y, v.y, (int)cms,
+            (unsigned)m->GetControlFlags());
+    }
+    if (air && !b.dodgeAir)
+    {
+        b.dodgeAir = true;
+        b.cm.jumped = true;
+        ++g_dodgeAir;
+        if (g_cfg.debug)
+        {
+            LTVector v = m->GetVelocity();
+            const float side = v.x * b.dodgeDir.x + v.z * b.dodgeDir.z;
+            Log("DODGEAIR %s side speed %.0f, up %.0f", b.name.c_str(), side, v.y);
+        }
+    }
+    // the strafe away from the disc's line, in the bot's frame (it may have turned)
+    const float rr = ai->GetRight().Dot(b.dodgeDir);
+    const float fr = ai->GetForward().Dot(b.dodgeDir);
+    if (rr > 0.3f)
+        ai->StrafeRight();
+    else if (rr < -0.3f)
+        ai->StrafeLeft();
+    if (fr > 0.5f)
+        ai->Forward();
+    else if (fr < -0.5f)
+        ai->Reverse();
+    ai->Run();
+    // bots.cfg dodgefast: the jump waits for the strafe's speed (the take-off keeps the ground speed and AirAccel is
+    // low: a jump with none was a hop in place; 2026-12-19 traces: 58 % of the dodges that took off under 100 units/s
+    // sideways were hit, 10 % of those at 300+), at most kDodgeWait past kDodgeStrafe
+    bool go = true;
+    if (!b.dodgeAir && !b.dodgeArmed && g_cfg.dodgeFast > 0.0f && b.dodgeDir.MagSqr() > 0.5f && now >= b.dodgeJumpAt &&
+        now < b.dodgeJumpAt + kDodgeWait)
+    {
+        const LTVector v = m->GetVelocity();
+        go = v.x * b.dodgeDir.x + v.z * b.dodgeDir.z >= g_cfg.dodgeFast * m->GetMaxSpeed(CMS_RUNNING);
+    }
+    if (!b.dodgeAir && now >= b.dodgeJumpAt && go)
+    {
+        if (!b.dodgeArmed)
+        {
+            ArmJump(ai);
+            b.dodgeArmed = true;
+            b.dodgeJumpAt = now;   // the "nojump" check counts from the press
+        }
+        ai->Jump();
+    }
+    const char* layer = "RunF";
+    switch (cms)
+    {
+        case CMS_PRE_JUMPING: case CMS_STAND_JUMP: case CMS_WALK_JUMP: case CMS_RUN_JUMP: layer = "Jump"; break;
+        case CMS_PRE_FALLING: case CMS_STAND_FALL: case CMS_WALK_FALL: case CMS_RUN_FALL: layer = "Fall"; break;
+        default: break;
+    }
+    ai->GetAnimation()->SetLayerReference(ANIMSTYLELAYER_ACTION, layer);
+}
+} // namespace
+
 // bots.cfg discdodge: players jump aside from a Predator's disc they see coming, at the last moment (players: "Bots
 // should attempt to dodge the pred disk if they see it coming, by jumping sideways at the last moment (bots with heavy
 // weapons should fail at it)"). Each frame of a disc's flight (hook 'discdodge', CPredDisk::Update) a Marine or
@@ -11018,9 +11426,11 @@ bool DriveCombatMove(Bot& b, CAI* ai, LTFLOAT now, float dt, const AIAction* act
 // manage. At most one dodge every kDodgeGap.
 namespace {
 const float kDodgeMiss = 48.0f;     // a body's half-width and the disc's
-const float kDodgeEarly = 0.35f, kDodgeLate = 0.1f;   // the last moment (my choice)
+const float kDodgeLate = 0.1f;      // the last moment (my choice); the earliest: bots.cfg dodgeearly (0.35 s, 0.5 at skill 6)
 // the disc must have flown bots.cfg dodgereact (0.25 s, a person's reaction; 0.15 at skill 6) before a bot reacts
 const float kDodgeLeg = 160.0f;     // a strafe leg's length (CheckLeg's minimum use)
+const float kDodgeLegLong = 256.0f;  // dodgelead: the strafe before the jump (~90) and the jump's carry (~165)
+const float kDodgeWithSpeed = 100.0f;   // dodgewith: a sideways speed that counts as a strafe under way (my choice)
 const LTFLOAT kDodgeGap = 1.5f;
 std::map<HOBJECT, LTFLOAT> g_discSince;   // when each disc in flight was first seen moving
 }
@@ -11046,19 +11456,62 @@ void BotMgr_DiscFlying(HOBJECT hDisc, HOBJECT hThrower, const LTVector& vPos, co
     for (size_t i = 0; i < g_bots.size(); ++i)
     {
         Bot& b = g_bots[i];
-        if (!b.alive || (!HumanBot(b.species) && b.species != BOT_PREDATOR) || b.stage != 0 || now - b.dodgeAt < kDodgeGap)
+        if (!b.alive || (!HumanBot(b.species) && b.species != BOT_PREDATOR) || b.stage != 0)
             continue;
+        // a dodge under way from this disc: its jump at the last moment (bots.cfg dodgelead), and the debug trace
+        if (b.dodgeDisc == hDisc && (g_cfg.debug || (b.dodgeLeadT > 0.0f && b.dodgeUntil > now && !b.dodgeArmed)))
+        {
+            CAI* dai = BotAI(b);
+            if (dai && !dai->IsDead())
+            {
+                const LTVector dr = dai->GetPosition() - vPos;
+                const float dt = dr.Dot(vVel) / v2;
+                if (b.dodgeLeadT > 0.0f && b.dodgeUntil > now && !b.dodgeArmed && dt <= b.dodgeLeadT && b.dodgeJumpAt > now)
+                    b.dodgeJumpAt = now;
+                if (g_cfg.debug && dt > -0.15f && dt < 1.0f)
+                {
+                    LTVector side(-vVel.z, 0.0f, vVel.x);
+                    side.Norm();
+                    const LTVector dm = dr - vVel * dt;
+                    Log("DISCTRK %s t=%.3f dist=%.0f side=%.1f up=%.1f frame=%.3f dodging=%d air=%d", b.name.c_str(), dt, dr.Mag(),
+                        side.Dot(dm), dm.y, g_pLTServer->GetFrameTime(), b.dodgeUntil > now ? 1 : 0, b.dodgeAir ? 1 : 0);
+                }
+            }
+        }
         CAI* ai = BotAI(b);
-        if (!ai || ai->IsDead() || ai->m_hObject == hThrower || b.heavy || ai->IsStunned() || ai->IsNetted())
+        if (!ai || ai->IsDead() || ai->m_hObject == hThrower)
             continue;
         const LTVector pos = ai->GetPosition();
         const LTVector r = pos - vPos;
         const float t = r.Dot(vVel) / v2;
-        if (t < kDodgeLate || t > kDodgeEarly)
-            continue;
         const LTVector miss = r - vVel * t;
-        if (miss.Mag() > kDodgeMiss)
+        // (debug: why a bot in the disc's way did not dodge, shown on its DMG line if the disc hits it; the last reason
+        // in the dodge window, else "late" for a disc first in its way under kDodgeLate)
+        const bool aimed = g_cfg.debug && miss.Mag() < kDodgeMiss + 16.0f &&
+                           ((t >= kDodgeLate && t <= g_cfg.dodgeEarly) || (t > -0.05f && t < kDodgeLate && b.discWhyDisc != hDisc));
+#define AVP2BOTS_DISCWHY(w) do { if (aimed) { b.discWhy = (w); b.discWhyDisc = hDisc; b.discWhyAt = now; } } while (0)
+        if (now - b.dodgeAt < kDodgeGap)
+        {
+            AVP2BOTS_DISCWHY(b.dodgeUntil > now ? "dodging" : "gap");
             continue;
+        }
+        // (bots.cfg dodgeheavy: a player with the Smart Gun, SADAR or Minigun walks and jumps lower, but dodges too;
+        // 52 of 104 disc hits on human bots were on heavy-weapon bots, which never tried)
+        if ((b.heavy && !g_cfg.dodgeHeavy) || ai->IsStunned() || ai->IsNetted())
+        {
+            AVP2BOTS_DISCWHY(b.heavy && !g_cfg.dodgeHeavy ? "heavy" : "stunned");
+            continue;
+        }
+        if (t < kDodgeLate || t > g_cfg.dodgeEarly)
+        {
+            AVP2BOTS_DISCWHY("late");
+            continue;
+        }
+        if (miss.Mag() > kDodgeMiss)
+        {
+            AVP2BOTS_DISCWHY("wide");
+            continue;
+        }
         // one roll per disc (bots.cfg dodgechance, by skill): a bot that lets this one come does so to the end
         if (b.dodgeDisc != hDisc)
         {
@@ -11068,7 +11521,10 @@ void BotMgr_DiscFlying(HOBJECT hDisc, HOBJECT hThrower, const LTVector& vPos, co
                 Log("DISCNODODGE %s from %s's disc (chance %.2f)", b.name.c_str(), ObjectLabel(hThrower).c_str(), g_cfg.dodgeChance);
         }
         if (!b.dodgeTry)
+        {
+            AVP2BOTS_DISCWHY("roll");
             continue;
+        }
         // it faces the disc and sees it
         LTVector toDisc = vPos - pos;
         toDisc.y = 0.0f;
@@ -11078,24 +11534,53 @@ void BotMgr_DiscFlying(HOBJECT hDisc, HOBJECT hThrower, const LTVector& vPos, co
             continue;
         toDisc.Norm();
         f.Norm();
-        if (f.Dot(toDisc) < 0.5f || !ClearLine(pos, vPos))
+        if (f.Dot(toDisc) < 0.5f)
+        {
+            AVP2BOTS_DISCWHY(f.Dot(toDisc) < -0.5f ? "behind" : "side");
             continue;
+        }
+        if (!ClearLine(pos, vPos))
+        {
+            AVP2BOTS_DISCWHY("los");
+            continue;
+        }
         CharacterMovement* cmv = ai->GetMovement();
         const CharacterMovementState cms = cmv->GetMovementState();
         if ((cms != CMS_IDLE && cms != CMS_WALKING && cms != CMS_RUNNING) || (cmv->GetControlFlags() & (CM_FLAG_WALLWALK | CM_FLAG_DUCK)))
+        {
+            AVP2BOTS_DISCWHY((cmv->GetControlFlags() & (CM_FLAG_WALLWALK | CM_FLAG_DUCK)) ? "crouched" : "notonfloor");
             continue;
-        // away from the disc's line (the side the bot already is on), else the other side
+        }
+        // away from the disc's line (the side the bot already is on), else the other side. bots.cfg dodgewith: the way
+        // the bot already moves sideways, as a player keeps his strafe and jumps (2026-12-19 traces: a bot that had to
+        // turn its strafe around took off with no sideways speed, and 57 % of those dodges were hit, 17 % of the ones
+        // already under way)
         LTVector side(-vVel.z, 0.0f, vVel.x);
         side.Norm();
-        if (side.Dot(LTVector(miss.x, 0.0f, miss.z)) < 0.0f)
+        const LTVector vb = ai->GetMovement()->GetVelocity();
+        const float vl = vb.x * side.x + vb.z * side.z;
+        if (g_cfg.dodgeWith && fabsf(vl) > kDodgeWithSpeed)
+        {
+            if (vl < 0.0f)
+                side = -side;
+        }
+        else if (side.Dot(LTVector(miss.x, 0.0f, miss.z)) < 0.0f)
             side = -side;
         const int start = FeetNode(ai);
         if (start < 0)
-            continue;
-        bool ok = false;
-        for (int k = 0; k < 2 && !ok; ++k)
         {
-            const LTVector dest = pos + (k ? -side : side) * kDodgeLeg;
+            AVP2BOTS_DISCWHY("offnav");
+            continue;
+        }
+        // bots.cfg dodgelead: the strafe at once, the jump when the disc is dodgelead s away (a homing disc lags a body
+        // that moves across it only in its last ~0.2 s, and follows a jump through its apex); that dodge covers more
+        // ground, so its leg is checked kDodgeLegLong out, else the plain dodge on the kDodgeLeg one
+        bool ok = false;
+        for (int idx = g_cfg.dodgeLead > 0.0f ? 0 : 1; idx < 4 && !ok; idx += g_cfg.dodgeLead > 0.0f ? 1 : 2)
+        {
+            const int k = idx / 2;
+            const bool longLeg = (idx % 2) == 0;
+            const LTVector dest = pos + (k ? -side : side) * (longLeg ? kDodgeLegLong : kDodgeLeg);
             if (CheckLeg(ai, start, dest, false, dest) == LEG_OK)
             {
                 CombatMove& c = b.cm;
@@ -11104,14 +11589,51 @@ void BotMgr_DiscFlying(HOBJECT hDisc, HOBJECT hThrower, const LTVector& vPos, co
                 c.legStart = now;
                 c.legUntil = now + 1.0f;
                 c.pauseUntil = 0.0f;
-                ArmJump(ai);
-                ai->Jump();
-                c.jumped = true;
+                if (g_cfg.dodgeJump)
+                {
+                    // applied in the bot's own updates (DodgeUpkeep), from its next frame on (DodgeTick)
+                    b.dodgeDir = k ? -side : side;
+                    b.dodgeFrom = pos;
+                    b.dodgeUntil = now + kDodgeAirMax;
+                    b.dodgeJumpAt = now + (longLeg ? std::max(kDodgeStrafe, t - g_cfg.dodgeLead) : kDodgeStrafe);
+                    b.dodgeLeadT = longLeg ? g_cfg.dodgeLead : 0.0f;
+                    b.dodgeAir = false;
+                    b.dodgeArmed = false;
+                    ++g_dodges;
+                    g_pLTServer->SetNextUpdate(ai->m_hObject, 0.001f);
+                }
+                else
+                {
+                    ArmJump(ai);
+                    ai->Jump();
+                    c.jumped = true;
+                }
                 ok = true;
             }
         }
+        if (!ok && g_cfg.dodgeHop > 0.0f && g_cfg.dodgeJump)
+        {
+            // bots.cfg dodgehop: no floor to either side (a corridor, a walkway): a player jumps where he stands, at the
+            // last moment (a homing disc lags a body rising fast in its last ~0.2 s: 550 up gives about 96 units)
+            b.dodgeDir = LTVector(0.0f, 0.0f, 0.0f);
+            b.dodgeFrom = pos;
+            b.dodgeUntil = now + kDodgeAirMax;
+            b.dodgeJumpAt = now + std::max(kDodgeStrafe, t - g_cfg.dodgeHop);
+            b.dodgeLeadT = g_cfg.dodgeHop;
+            b.dodgeAir = false;
+            b.dodgeArmed = false;
+            ++g_dodges;
+            g_pLTServer->SetNextUpdate(ai->m_hObject, 0.001f);
+            ok = true;
+            if (g_cfg.debug)
+                Log("DISCDODGE %s from %s's disc, %.2f s from it, hop", b.name.c_str(), ObjectLabel(hThrower).c_str(), t);
+        }
         if (!ok)
+        {
+            AVP2BOTS_DISCWHY("noleg");
             continue;
+        }
+#undef AVP2BOTS_DISCWHY
         b.dodgeAt = now;
         if (g_cfg.debug)
             Log("DISCDODGE %s from %s's disc, %.2f s from it, miss %.0f", b.name.c_str(), ObjectLabel(hThrower).c_str(), t,
@@ -11134,8 +11656,26 @@ const LTFLOAT kCjGap = 3.0f;                   // my choice (the players' spring
 
 void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now);   // (below, with the path's other upkeeps)
 
+// bots.cfg jumpstand: the AI's crouch (CM_FLAG_DUCK) stays on until something calls StandUp, and nothing did after a
+// crouch jump or a spring jump: the Predator went on at crawl speed, most often until it died (2026-12-19 traces:
+// 21 of 23 spring jumps; 7-9 % of all Predator time crouched that way, in prod too). A player lets the crouch key go.
+int g_jumpStands = 0;   // AMBSTAT line
+void JumpStand(Bot& b, CAI* ai)
+{
+    if (!g_cfg.jumpStand || b.species != BOT_PREDATOR)
+        return;
+    ai->StandUp();
+    ++g_jumpStands;
+}
+
 void CrouchJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now, float dt)
 {
+    if (b.cjStandAt > 0.0f && now >= b.cjStandAt && b.cjCrouchUntil <= 0.0f && b.cjJumpUntil <= 0.0f &&
+        ai->GetMovement()->IsStandingOn())
+    {
+        b.cjStandAt = 0.0f;   // landed (or never left the ground)
+        JumpStand(b, ai);
+    }
     if (g_cfg.crouchJump <= 0.0f || b.stage != 0 || (b.species != BOT_PREDATOR && b.species != BOT_ALIEN))
         return;
     const bool alien = b.species == BOT_ALIEN;
@@ -11164,6 +11704,8 @@ void CrouchJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now, float dt)
             {
                 b.cjJumpUntil = 0.0f;
                 b.cjNext = now + kCjGap;
+                if (!alien)
+                    b.cjStandAt = now + 0.3f;   // in the air by then: stand up on landing (jumpstand)
             }
         }
         return;
@@ -11199,6 +11741,60 @@ void CrouchJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now, float dt)
 namespace {
 const float kSjMove = 12.0f;
 const LTFLOAT kSjTime = 1.0f, kSjHold = 0.15f, kSjGap = 2.0f;   // my choices
+// bots.cfg stuckpush: a wall stops a body dead (speed 0), and the stuck jump waited for a speed over 100 that never
+// came; STUCK checks 6 s windows and only outside fights. 2026-12-19 traces (10 Hz): bots pushed in place on their path
+// for 1 s or more 0.25-0.38 times a minute, half of it 2-20 s, in every build since prod (players: "stuck here and
+// there for 1-2 s"). With stuckpush a path move pushing in place for kSpushTime jumps; pushing in place again within
+// kSpushSpot of that jump, the bot leaves the path's link (60 s) and finds its path again, in any goal.
+const LTFLOAT kSpushTime = 0.6f, kSpushGap = 1.0f;   // my choices
+const float kSpushSpot = 48.0f;
+}
+
+int g_spushJumps = 0, g_spushLeaves = 0;   // AMBSTAT line
+
+// The link of its path the bot pushes along (the one ending at its move's point, else the one from its nearest path
+// node) is avoided for 60 s and the bot finds its path again (BotRoam and the Attack goal's approach).
+void LeaveStuckLink(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const LTVector& pos = ai->GetPosition();
+    const float dimY = ai->GetDims().y;
+    const Vec3 feet(pos.x, pos.y - dimY, pos.z);
+    int j = -1;
+    if (const CAIStrategyMove* mv = ai->GetMovePtr())
+    {
+        const LTVector& md = mv->BotGetDest();
+        const Vec3 dest(md.x, md.y - dimY, md.z);
+        for (size_t k = 1; k < b.pathNodes.size() && j < 0; ++k)
+        {
+            const Vec3& np = g_nav.Node(b.pathNodes[k]).pos;
+            if (avp2bots::DistXZ(np, dest) < 8.0f && fabsf(np.y - dest.y) < 24.0f)
+                j = (int)k - 1;
+        }
+    }
+    float best = 96.0f;
+    for (size_t k = 0; j < 0 && k < b.pathNodes.size(); ++k)
+    {
+        const float d = avp2bots::Dist(feet, g_nav.Node(b.pathNodes[k]).pos);
+        if (d < best && k + 1 < b.pathNodes.size())
+        {
+            best = d;
+            j = (int)k;
+        }
+    }
+    ++g_spushLeaves;
+    if (j >= 0 && j + 1 < (int)b.pathNodes.size())
+    {
+        b.avoidLinks.push_back(std::make_pair(b.pathNodes[j], b.pathNodes[j + 1]));
+        b.avoidUntil.push_back(now + 60.0f);
+        Log("STUCKPUSH %s at %.0f %.0f %.0f: link %d -> %d avoided for 60 s", b.name.c_str(), pos.x, pos.y, pos.z,
+            b.pathNodes[j], b.pathNodes[j + 1]);
+    }
+    else
+        Log("STUCKPUSH %s at %.0f %.0f %.0f: new path (off its path)", b.name.c_str(), pos.x, pos.y, pos.z);
+    b.pathNodes.clear();
+    b.repathNow = true;
+    b.fightRepath = true;
+    b.blockedAt = g_pLTServer->GetTime();
 }
 
 void StuckJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now)
@@ -11215,22 +11811,41 @@ void StuckJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now)
     CharacterMovement* m = ai->GetMovement();
     const CharacterMovementState cms = m->GetMovementState();
     const LTVector& p = ai->GetPosition();
-    const bool pushing = (cms == CMS_RUNNING || cms == CMS_WALKING || cms == CMS_WALLWALKING) && m->GetVelocity().Mag() > 100.0f &&
-                         !ai->IsNetted() && !ai->IsStunned();
-    if (!pushing || (p - b.sjPos).Mag() > kSjMove || b.sjSince == 0.0f)
+    bool pushing = (cms == CMS_RUNNING || cms == CMS_WALKING || cms == CMS_WALLWALKING) && m->GetVelocity().Mag() > 100.0f;
+    // stuckpush: a path move held in place, its speed gone
+    if (!pushing && g_cfg.stuckPush && b.dodgeUntil <= 0.0f &&
+        (cms == CMS_RUNNING || cms == CMS_WALKING || cms == CMS_IDLE || cms == CMS_CRAWLING) &&
+        (m->GetControlFlags() & CM_FLAG_DIRECTIONAL) && dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        pushing = true;
+    if (!pushing || ai->IsNetted() || ai->IsStunned() || (p - b.sjPos).Mag() > kSjMove || b.sjSince == 0.0f)
     {
         b.sjPos = p;
         b.sjSince = now;
         return;
     }
-    if (now - b.sjSince < kSjTime || now < b.sjNext)
+    if (now - b.sjSince < (g_cfg.stuckPush ? kSpushTime : kSjTime) || now < b.sjNext)
         return;
+    b.sjSince = now;
+    if (g_cfg.stuckPush)
+    {
+        b.sjNext = now + kSpushGap;
+        if (b.spushJumps > 0 && (p - b.spushPos).Mag() < kSpushSpot)
+        {
+            // the jump did not free it: this link cannot be passed
+            b.spushJumps = 0;
+            LeaveStuckLink(b, ai, now);
+            return;
+        }
+        b.spushPos = p;
+        b.spushJumps = 1;
+        ++g_spushJumps;
+    }
+    else
+        b.sjNext = now + kSjGap;
     b.sjJumpUntil = now + kSjHold;
     ArmJump(ai);
-    b.sjNext = now + kSjGap;
-    b.sjSince = now;
     if (g_cfg.debug)
-        Log("STUCKJUMP %s at %.0f %.0f %.0f", b.name.c_str(), p.x, p.y, p.z);
+        Log("STUCKJUMP %s at %.0f %.0f %.0f speed %.0f", b.name.c_str(), p.x, p.y, p.z, m->GetVelocity().Mag());
 }
 
 // bots.cfg predjump: Predator players hop as they run, on their way to a fight and in it; a jumping target is harder
@@ -11266,10 +11881,29 @@ float HopRoamFactor(const Bot& b)
     return b.species == BOT_PREDATOR ? kTjRoam : kHjRoam;
 }
 
+// bots.cfg bunnyhop (a player's idea, off by default: "can you try to code the bot movement to be 2-3 steps one jump?
+// just to see if this will make it look more players like"): instead of the predjump/humanjump chances, a Marine,
+// Corporate or Predator bot hops again as soon as it has run bunnyhop strides on the floor since its last landing,
+// wherever the usual checks let a hop go (a straight level path or strafe leg ahead, safe floor, at a run).
+const float kBunnyStride = 0.3f;   // seconds a stride takes at a run (a run cycle of two strides ~0.6 s; my estimate)
+
+bool Bunny(const Bot& b)
+{
+    return g_cfg.bunnyHop > 0.0f && (HumanBot(b.species) || b.species == BOT_PREDATOR) && b.stage == 0;
+}
+
+// true when the hop roll passes (rate: the chance a second; bunnyhop: the strides since the last landing)
+bool HopRoll(const Bot& b, LTFLOAT now, float rate)
+{
+    if (Bunny(b))
+        return now - b.hopAirAt >= g_cfg.bunnyHop * kBunnyStride;
+    return GetRandom(0.0f, 1.0f) < rate * (float)kTjRoll;
+}
+
 void TravelJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now, const AIAction* act)
 {
     const float rate = HopRate(b);
-    if (rate <= 0.0f)
+    if (rate <= 0.0f && !Bunny(b))
         return;
     CombatMove& c = b.cm;
     CharacterMovement* m = ai->GetMovement();
@@ -11282,6 +11916,8 @@ void TravelJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now, const AIAction* act)
         case CMS_STAND_LAND: case CMS_WALK_LAND: case CMS_RUN_LAND: layer = "Land"; break;
         default: break;
     }
+    if (layer || !m->IsStandingOn())
+        b.hopAirAt = now;   // bunnyhop: strides count from the landing
     if (b.tjJumpUntil > 0.0f)
     {
         if (layer || now >= b.tjJumpUntil)
@@ -11311,7 +11947,7 @@ void TravelJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now, const AIAction* act)
         !m->IsStandingOn() || b.walkOnly || b.cjCrouchUntil > 0.0f || b.cjJumpUntil > 0.0f)
         return;
     b.tjNext = now + kTjRoll;
-    if (GetRandom(0.0f, 1.0f) >= rate * (float)kTjRoll)
+    if (!HopRoll(b, now, rate))
         return;
     const LTVector pos = ai->GetPosition();
     LTVector rel = c.legDest - pos;
@@ -11339,7 +11975,10 @@ void BotMgr_CombatMove(CAI* pAI)
     const LTFLOAT now = g_pLTServer->GetTime();
     float dt = c.lastTime > 0.0f ? (float)(now - c.lastTime) : 0.0f;
     SpringUpkeep(b, pAI, now);
-    const bool springing = b.spCrouchUntil > 0.0f || b.spJumpUntil > 0.0f || b.spWatch >= 0;
+    // (bots.cfg stuckpush: a bot whose move heads for a ledge top it cannot spring onto from where it stands, as one
+    // fallen under it far from the jump's floor point, is no longer left pushing: reachlevel keeps that point)
+    const bool springing = b.spCrouchUntil > 0.0f || b.spJumpUntil > 0.0f || b.spAir ||
+                           (b.spWatch >= 0 && (!g_cfg.stuckPush || b.spNear));
     if (!springing)
     {
         CrouchJumpUpkeep(b, pAI, now, dt);
@@ -11378,6 +12017,7 @@ void BotMgr_CombatMove(CAI* pAI)
         c.hasLeg = false;
     }
     TravelJumpUpkeep(b, pAI, now, act);
+    DodgeUpkeep(b, pAI, now);
 }
 
 // A player walks to his enemy, or around it, looking at it; the AI's path move turns the whole body along its path
@@ -11390,9 +12030,22 @@ const float kFaceMin = 150.0f;   // my choice: closer, the path leads at the tar
 
 bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
 {
-    if (!g_cfg.faceMove || bReverse || !pAI || g_bots.empty())
+    if (!pAI || g_bots.empty())
         return false;
     Bot* pb = FindBot(pAI->m_hObject);
+    if (pb)
+    {
+        pb->fmAt = g_pLTServer->GetTime();
+        pb->fmWhy = 0;
+    }
+    // bots.cfg dodgejump: a dodging bot's path move leaves it alone (it would turn it and cap its sideways speed)
+    if (pb && pb->dodgeUntil > 0.0f)
+    {
+        pb->fmWhy = 1;
+        return true;
+    }
+    if (!g_cfg.faceMove || bReverse)
+        return false;
     if (!pb || pb->species == BOT_ALIEN || pb->stage != 0 || !pAI->HasTarget())
         return false;
     const CAITarget& t = pAI->GetTarget();
@@ -11442,8 +12095,12 @@ bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
             at = now + 5.0f;
         }
     }
+    pb->fmWhy = 2;
     if (!an->MovementAllowed())
+    {
+        pb->fmWhy = 3;
         return true;   // as the stock move: no sliding before the run animation plays
+    }
     if (rr > 2.0f)
         pAI->StrafeRight(vDest);
     else if (rr < -2.0f)
@@ -11452,6 +12109,60 @@ bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
         pAI->Forward(vDest);
     else if (back)
         pAI->Reverse(vDest);
+    return true;
+}
+
+// bots.cfg pathflow (hook pathflow, AIActionMoveTo::PhysicsMsg): a move-to leg ended with Stop() when the next physics
+// step would pass its point, and the next leg started at the AI's next think (0.08-0.15 s later) from a standstill.
+// 2026-12-19 traces (10 Hz): Marines on their way stopped 47 times a minute, 40 of them at waypoints, at 202 units/s on
+// average against 300-340; players: "bots still stop for 1-2 seconds", "movement cut in 3-4 steps, then a stop". A bot
+// whose path goes on with another move-to point keeps its speed and thinks on the next frame (the AI's next leg turns
+// it; AIActionMoveTo caps the sideways speed). A path's end and the legs before a jump, drop or ladder keep the stop.
+int g_pathFlows = 0, g_flowEdges = 0;   // AMBSTAT line
+
+// bots.cfg flowedge: the floor ends within a body past the point along the bot's way in (a walkway's corner, a ladder's
+// shaft): the bot would carry its speed over the edge while it turns onto the next leg. 2026-12-19 A/B (4 maps x 6
+// matches): human falls 3.9 a match with pathflow, 2.4 without; dm_fury151's ladder top (960 0 1936): 5 against 1.
+bool FlowEdge(CAI* pAI, const LTVector& md)
+{
+    LTVector v = pAI->GetMovement()->GetVelocity();
+    v.y = 0.0f;
+    const float sp = v.Mag();
+    if (sp < 1.0f)
+        return false;
+    v /= sp;
+    const LTVector& dims = pAI->GetDims();
+    const float reach = dims.x + 32.0f;
+    const LTVector probe(md.x + v.x * reach, md.y, md.z + v.z * reach);
+    if (RayHit(md, probe, pAI->m_hObject))
+        return false;   // a wall: the body stops against it
+    return !RayHit(probe, LTVector(probe.x, md.y - dims.y - 72.0f, probe.z), pAI->m_hObject);
+}
+
+bool BotMgr_PathFlow(CAI* pAI)
+{
+    if (!g_cfg.pathFlow || !pAI || g_bots.empty())
+        return false;
+    const Bot* pb = FindBot(pAI->m_hObject);
+    if (!pb || pb->stage != 0)
+        return false;
+    const CAIStrategyMove* mv = pAI->GetMovePtr();
+    if (!mv || !mv->BotHasNextDest())
+        return false;
+    // a drop's edge keeps the stock stop: the bot turns to its landing before it runs off. With its speed it left the
+    // edge along its way in and in the air (AirAccel 300) could not turn: past narrow landings (review 2026-12-19:
+    // crush damage on human bots 29 in 27 matches before, 39-61 with pathflow; a 224-unit drop that fell 719)
+    const LTVector& md = mv->BotGetDest();
+    const Vec3 dest(md.x, md.y, md.z);
+    for (size_t i = 0; i < pb->drops.size(); ++i)
+        if (avp2bots::DistXZ(dest, pb->drops[i].first) < 8.0f)
+            return false;
+    if (g_cfg.flowEdge && FlowEdge(pAI, md))
+    {
+        ++g_flowEdges;
+        return false;
+    }
+    ++g_pathFlows;
     return true;
 }
 
@@ -11527,6 +12238,8 @@ bool BotMgr_ZigZag(CAI* pAI, LTVector& vDest)
     return false;
 }
 
+extern int g_pathFlows, g_dodges, g_dodgeAir, g_dodgeFail, g_spushJumps, g_spushLeaves, g_reachHolds, g_reachRepaths, g_popWalks;   // (AMBSTAT line, below)
+
 namespace {
 
 // --- wall ambush (bots.cfg 'wallambush') ------------------------------------------------------------------------
@@ -11553,6 +12266,7 @@ LTFLOAT g_nextHeat = 0.0f;
 int g_ambStarted = 0, g_ambWaits = 0, g_ambSprung = 0, g_ambTimeout = 0, g_ambFailed = 0;  // since map start
 int g_approachBiased = 0, g_approachClimbs = 0;
 int g_springTries = 0, g_springUp = 0, g_springLow = 0;   // bots.cfg springjump (AMBSTAT line)
+int g_highDropPaths = 0;   // bots.cfg highdrop: paths taking at least one high drop (AMBSTAT line)
 extern int g_jumpArmed, g_jumpRefused;
 
 const float kTrafficCell = 128.0f;
@@ -11562,6 +12276,7 @@ const float kAmbushMinHeight = 120.0f;
 const float kAmbushMaxHeight = 480.0f;
 const float kAmbushReach = 750.0f;
 const float kAmbushTripMax = 1000.0f;   // spots farther than this from the alien are not considered (my choice)
+const LTFLOAT kAmbSettle = 1.0f;         // the wait for an alien by the wall to turn onto it (my choice)
 
 long long TrafficKey(float x, float y, float z)
 {
@@ -11586,6 +12301,8 @@ void BuildAmbushData()
     g_ambStarted = g_ambWaits = g_ambSprung = g_ambTimeout = g_ambFailed = 0;
     g_approachBiased = g_approachClimbs = 0;
     g_springTries = g_springUp = g_springLow = 0;
+    g_highDropPaths = 0;
+    g_pathFlows = g_animForced = g_dodges = g_dodgeAir = g_dodgeFail = g_spushJumps = g_spushLeaves = g_reachHolds = g_reachRepaths = g_jumpStands = g_flowEdges = g_popWalks = 0;
     g_jumpArmed = g_jumpRefused = 0;
     g_nearMiss = g_nearMissTurn = 0;
     if (!g_navLoaded)
@@ -11688,9 +12405,10 @@ float SpotScore(const AmbushSpot& s)
 
 void LogAmbushStats()
 {
-    Log("AMBSTAT started=%d waits=%d sprung=%d timeout=%d failed=%d approachpaths=%d approachclimbs=%d springs=%d up=%d low=%d jumpguard=%d rearmed=%d nearmiss=%d turned=%d",
+    Log("AMBSTAT started=%d waits=%d sprung=%d timeout=%d failed=%d approachpaths=%d approachclimbs=%d springs=%d up=%d low=%d jumpguard=%d rearmed=%d nearmiss=%d turned=%d highdroppaths=%d pathflows=%d animforced=%d dodges=%d dodgeair=%d dodgefail=%d stuckpushjumps=%d stuckpushleaves=%d reachholds=%d reachrepaths=%d jumpstands=%d flowedges=%d popwalks=%d",
         g_ambStarted, g_ambWaits, g_ambSprung, g_ambTimeout, g_ambFailed, g_approachBiased, g_approachClimbs, g_springTries,
-        g_springUp, g_springLow, g_jumpRefused, g_jumpArmed, g_nearMiss, g_nearMissTurn);
+        g_springUp, g_springLow, g_jumpRefused, g_jumpArmed, g_nearMiss, g_nearMissTurn, g_highDropPaths, g_pathFlows,
+        g_animForced, g_dodges, g_dodgeAir, g_dodgeFail, g_spushJumps, g_spushLeaves, g_reachHolds, g_reachRepaths, g_jumpStands, g_flowEdges, g_popWalks);
 }
 
 void AmbushEnd(Bot& b, const char* why, bool sprung)
@@ -11833,7 +12551,8 @@ int CbPickSpot(Bot& b, CAI* ai, const std::vector<CCharacter*>& enemies, float* 
             const avp2bots::NavLink& lk = node.links[l];
             if (lk.blocked || g_nav.IsBlocked(lk.to) || depth.count(lk.to))
                 continue;
-            if (lk.kind != avp2bots::NAV_WALK && lk.kind != avp2bots::NAV_DROP && lk.kind != avp2bots::NAV_JUMP)
+            // (not the high drops: a chestburster's path cannot take them, BotMgr_FindPath)
+            if ((lk.kind != avp2bots::NAV_WALK && lk.kind != avp2bots::NAV_DROP && lk.kind != avp2bots::NAV_JUMP) || lk.high)
                 continue;
             depth[lk.to] = depth[k] + 1;
             reach.push_back(lk.to);
@@ -12110,6 +12829,7 @@ bool BotMgr_AmbushPick(CAI* pAI, LTVector* pDest)
     }
     const AmbushSpot& s = g_ambushSpots[best];
     b.amb.state = AMB_GOING;
+    b.amb.settle = 0.0f;
     b.amb.spot = best;
     b.amb.since = now;
     *pDest = LTVector(s.wall.x, s.wall.y, s.wall.z);
@@ -12157,15 +12877,27 @@ int BotMgr_AmbushUpdate(CAI* pAI, bool following, bool pathDone)
                     cmv->GetMovementStateName(cmv->GetMovementState()));
                 return a.state;
             }
+            // by the wall in wall-walk mode, its turn onto the wall (or a short fall) still under way: up to
+            // kAmbSettle more (2026-12-19: 47 misses in 81 matches, 39 of them within 96 units, wall-walking, up 1.00, in
+            // "Start ..." or "Wall Walk Fall": paths that keep their speed get there first; 12 in prod)
+            if ((pAI->GetMovementFlags() & CM_FLAG_WALLWALK) && d < 96.0f && (a.settle == 0.0f || now < a.settle))
+            {
+                if (a.settle == 0.0f)
+                    a.settle = now + kAmbSettle;
+                return a.state;
+            }
             Log("AMBUSH MISS %s at=%.0f %.0f %.0f wall=%.0f up=%.2f wallwalk=%d cms=%s", b.name.c_str(), pos.x, pos.y,
                 pos.z, d, pAI->GetUp().y, (int)((pAI->GetMovementFlags() & CM_FLAG_WALLWALK) != 0),
                 cmv->GetMovementStateName(cmv->GetMovementState()));
             AmbushEnd(b, "notonwall", false);
             return AMB_NONE;
         }
-        if (!following)
+        // a link it could not pass since it set off (STUCK, stuckpush, a fake drop, a failed spring jump): the way to the
+        // wall is gone, and BotRoam picks a new destination now (it held the old path for up to 17 s against a wall on
+        // dm_dropzone). Not a heard shot (repathNow too): the ambush keeps its wall then, as before.
+        if (!following || b.blockedAt > a.since)
         {
-            AmbushEnd(b, "lostpath", false);
+            AmbushEnd(b, following ? "blocked" : "lostpath", false);
             return AMB_NONE;
         }
         return a.state;
@@ -12695,9 +13427,9 @@ static bool PredTravelJump(Bot& b, CAI* pAI, const CAIPathWaypoint& current, CAI
     const LTFLOAT now = g_pLTServer->GetTime();
     if (now < b.tjNext)
         return false;
-    b.tjNext = now + kTjRoll;
+    b.tjNext = now + (Bunny(b) ? 0.1f : kTjRoll);
     if (current.GetInstruction() != CAIPathWaypoint::eInstructionMoveTo ||
-        GetRandom(0.0f, 1.0f) >= HopRate(b) * (float)kTjRoll * (pAI->HasTarget() ? 1.0f : HopRoamFactor(b)))
+        !HopRoll(b, now, HopRate(b) * (pAI->HasTarget() ? 1.0f : HopRoamFactor(b))))
         return false;
     CharacterMovement* m = pAI->GetMovement();
     if (m->GetMovementState() != CMS_RUNNING || !m->IsStandingOn() || (m->GetControlFlags() & (CM_FLAG_WALLWALK | CM_FLAG_DUCK)) ||
@@ -12775,7 +13507,7 @@ bool BotMgr_TravelPounce(CAI* pAI, const CAIPathWaypoint& current, CAIPath& path
     {
         Bot* pb = FindBot(pAI->m_hObject);
         if (pb && pb->species != BOT_ALIEN)
-            return HopRate(*pb) > 0.0f && PredTravelJump(*pb, pAI, current, path);
+            return (HopRate(*pb) > 0.0f || Bunny(*pb)) && PredTravelJump(*pb, pAI, current, path);
     }
     if (!g_cfg.travelPounce || !g_navLoaded || !pAI)
         return false;
@@ -13252,11 +13984,43 @@ void BotMgr_HugStarted(CAI* pAI)
 // A drop the game does not have: the graph saw a floor's edge where the world goes on (a grating, a ledge wider than
 // its collision), so a bot walked the lower floor's waypoints on the upper one (a MoveTo ignores height) into a wall:
 // dm_bunker -407 568 -2991, the drop at -719 288 -3064 (prod: on four servers). When the bot's move goes on from one of
-// its path's drop landings (the path counted it reached) while the bot stands on the ground 64 or more above it, that
-// drop is blocked for the map, with the drops of the same edge (96 units), and the bot picks a new way
-// (BotMgr_TakeRepath).
+// its path's drop landings (the path counted it reached) and kFakeDropWait later the bot stands on the ground 64 or
+// more above it, that drop is blocked for the map, with the drops of the same edge (96 units), and the bot picks a new
+// way (BotMgr_TakeRepath). (Judged at once until 2026-12-19: the move puts the bot on the landing, past the edge, and
+// goes on in the same frame, before the fall: its standing state was the last frame's; 55 % of the high drops and a
+// quarter of the ordinary ones it blocked were bots that went down.)
+namespace { const LTFLOAT kFakeDropWait = 0.35f; }   // a 100-unit drop lands by then; a higher one is still falling
 void FakeDropUpkeep(Bot& b, CAI* ai)
 {
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if (b.dropCheckAt > 0.0f && now >= b.dropCheckAt)
+    {
+        b.dropCheckAt = 0.0f;
+        CharacterMovement* m = ai->GetMovement();
+        const CharacterMovementState cms = m->GetMovementState();
+        const LTVector& p = ai->GetPosition();
+        const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z);
+        const Vec3& land = b.dropCheckLand;
+        if (m->IsStandingOn() && (cms == CMS_IDLE || cms == CMS_WALKING || cms == CMS_RUNNING) && feet.y > land.y + 64.0f &&
+            avp2bots::DistXZ(feet, land) < 64.0f + 300.0f * kFakeDropWait)
+        {
+            // the same edge: its neighbouring drops too; a high drop (hd, Predators and aliens) only itself: a ledge
+            // half-way down caught the bot, the ordinary drops beside it are sound (review 2026-12-19: 81-105 links
+            // blocked a set on high drops, ordinary ones of every species with them, until the map changed)
+            const bool high = b.dropCheckHigh;
+            const int n = g_nav.BlockDropsNear(b.dropCheckPortal, high ? 8.0f : 96.0f, high);
+            Log("FAKEDROP %s stands at %.0f %.0f %.0f above the landing %.0f %.0f %.0f: %d %sdrop link(s) blocked for this map",
+                b.name.c_str(), feet.x, feet.y, feet.z, land.x, land.y, land.z, n, high ? "high " : "");
+            b.drops.clear();
+            b.dropsHigh.clear();
+            b.dropWatch = -1;
+            b.repathNow = true;
+            b.fightRepath = true;
+            b.blockedAt = now;
+            g_pathFails.clear();
+            return;
+        }
+    }
     if (b.drops.empty())
         return;
     const CAIStrategyMove* mv = ai->GetMovePtr();
@@ -13272,26 +14036,16 @@ void FakeDropUpkeep(Bot& b, CAI* ai)
     b.dropWatch = heading;
     if (was < 0 || heading == was || was >= (int)b.drops.size())
         return;
-    // the move has left landing 'was' behind: did the bot get down?
-    CharacterMovement* m = ai->GetMovement();
-    const CharacterMovementState cms = m->GetMovementState();
-    if (!m->IsStandingOn() || (cms != CMS_IDLE && cms != CMS_WALKING && cms != CMS_RUNNING))
-        return;
+    // the move has left landing 'was' behind: did the bot get down? (judged kFakeDropWait later: above)
+    const size_t i = (size_t)was;
     const LTVector& p = ai->GetPosition();
     const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z);
+    if (avp2bots::DistXZ(feet, b.drops[i].second) < 64.0f && feet.y > b.drops[i].second.y + 64.0f)
     {
-        const size_t i = (size_t)was;
-        const Vec3& land = b.drops[i].second;
-        if (avp2bots::DistXZ(feet, land) < 64.0f && feet.y > land.y + 64.0f)
-        {
-            const int n = g_nav.BlockDropsNear(b.drops[i].first, 96.0f);   // the same edge: its neighbouring drops too
-            Log("FAKEDROP %s stands at %.0f %.0f %.0f above the landing %.0f %.0f %.0f: %d drop link(s) blocked for this map",
-                b.name.c_str(), feet.x, feet.y, feet.z, land.x, land.y, land.z, n);
-            b.drops.clear();
-            b.repathNow = true;
-            g_pathFails.clear();
-            return;
-        }
+        b.dropCheckAt = now + kFakeDropWait;
+        b.dropCheckPortal = b.drops[i].first;
+        b.dropCheckLand = b.drops[i].second;
+        b.dropCheckHigh = i < b.dropsHigh.size() && b.dropsHigh[i] != 0;
     }
 }
 
@@ -13310,6 +14064,7 @@ const float kSpMaxRise = 250.0f;
 
 void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now)
 {
+    b.spNear = false;
     if (b.spCrouchUntil > 0.0f || b.spJumpUntil > 0.0f)
     {
         ai->Crouch();
@@ -13363,6 +14118,7 @@ void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now)
         if (!b.spAirSeen && now - b.spStart < kSpCrouch + 0.5f)
             return;   // still on the ground at take-off
         b.spAir = false;
+        JumpStand(b, ai);   // landed (bots.cfg jumpstand)
         if (feet.y >= leg.exit.y - 24.0f)
         {
             if (g_cfg.debug)
@@ -13387,6 +14143,8 @@ void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now)
             b.spWatch = -1;
             b.spTries = 0;
             b.repathNow = true;
+            b.fightRepath = true;
+            b.blockedAt = g_pLTServer->GetTime();
             return;
         }
     }
@@ -13411,8 +14169,8 @@ void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now)
     const Bot::SpringLeg& leg = b.springs[heading];
     if (feet.y >= leg.exit.y - 24.0f)
         return;   // up already (the move goes on)
-    if (avp2bots::DistXZ(feet, leg.enter) > kSpNear || fabsf(feet.y - leg.enter.y) > 40.0f || now < b.spNext ||
-        leg.exit.y - feet.y > kSpMaxRise || ai->IsNetted() || ai->IsStunned())
+    b.spNear = avp2bots::DistXZ(feet, leg.enter) <= kSpNear && fabsf(feet.y - leg.enter.y) <= 40.0f && leg.exit.y - feet.y <= kSpMaxRise;
+    if (!b.spNear || now < b.spNext || ai->IsNetted() || ai->IsStunned())
         return;
     ++b.spTries;
     ++g_springTries;
@@ -13433,6 +14191,111 @@ bool BotMgr_TakeRepath(CAI* pAI)
         return false;
     b->repathNow = false;
     return true;
+}
+
+// (hooks approachrepath, approachrepathlast) the Attack goal's approach kept its path until its repath timer (target in
+// view) or the path's end (target out of view): a bot that cannot pass a link (STUCK, stuckpush, a failed spring jump,
+// a fake drop) leaves it now in a fight too
+bool BotMgr_TakeFightRepath(CAI* pAI)
+{
+    if (!pAI || g_bots.empty())
+        return false;
+    Bot* b = FindBot(pAI->m_hObject);
+    if (!b || !b->fightRepath)
+        return false;
+    b->fightRepath = false;
+    return true;
+}
+
+// bots.cfg reachlevel (hooks reachlevel, reachlevel2 in CAIStrategyMove::UpdateMoveTo): the move strategy counts a
+// point reached from the AI's own height (with the AI's volumes every point is on its level). A bot's waypoint can be
+// a ledge's top or a walkway it fell from; from under it the point was "reached" and the bot went on to the next one,
+// pushing against the wall (2026-12-19 traces, dm_alesserfate 271 -254 890: a Predator 5-20 s under a spring jump's
+// top it never tried, the spring watch waiting for that point; a Marine fallen 730 units walked on for 4 s). A point
+// more than kReachAbove above a bot is reached only once it is up there (its spring jump, stuckpush otherwise).
+// A point held so for kReachHold (a bot fallen off its walkway, or nothing to take it up there) is given up: the bot finds
+// a path from where it stands (BotRoam, the Attack goal's approach) and the point counts as reached meanwhile. Not
+// while its spring jump onto that ledge can be tried (SpringUpkeep's own tries and SPRINGFAIL).
+namespace {
+const float kReachAbove = 48.0f;   // AI centre to AI centre: ramps and stairs rise less within the reach distance
+const LTFLOAT kReachHold = 1.5f;   // my choice
+}
+
+int g_reachHolds = 0, g_reachRepaths = 0;   // AMBSTAT line
+int g_popWalks = 0;                          // AMBSTAT line
+
+// bots.cfg popwalk (hook popwalk, AIActionMoveTo::Start): a move action started within the character's AIPopDist of
+// its point (CharacterButes: 24 for humans, synthetics and Predators, 0 for aliens) moves the AI there with MoveObject
+// and is done at once; the move strategy counts the point reached only within 1 unit of it. A step in the way stops
+// that MoveObject short (no step-up): the AI popped again at every update, standing still with its path, until its
+// goal changed (2026-12-19 traces: dm_dropzone -2312 825, 15 units from a point at the foot of steps, 2-8 s, 6 times
+// in 3 matches). A bot's pop that stopped short walks the rest, its run climbing the step. (Counting such a point
+// reached instead cut corners: humans walked off dm_leadworks' walkway into its trench, 53 falls in 54 matches vs 5-7.)
+bool BotMgr_PopShort(CAI* pAI, const LTVector& vDest, LTVector& vStartDir)
+{
+    if (!g_cfg.popWalk || !pAI || g_bots.empty())
+        return false;
+    LTVector to = vDest - pAI->GetPosition();
+    to.y = 0.0f;
+    const float dist = to.Mag();
+    if (dist <= 1.0f)
+        return false;   // the pop got there
+    Bot* b = FindBot(pAI->m_hObject);
+    if (!b || b->stage != 0)
+        return false;
+    vStartDir = to / dist;
+    ++g_popWalks;
+    if (g_cfg.debug)
+        Log("POPWALK %s %.0f units short of its point %.0f %.0f %.0f", b->name.c_str(), dist, vDest.x, vDest.y, vDest.z);
+    return true;
+}
+
+void BotMgr_RoamTrace(CAI* pAI, int branch)
+{
+    if (!g_cfg.debug || !pAI || g_bots.empty())
+        return;
+    if (Bot* b = FindBot(pAI->m_hObject))
+    {
+        b->roamAt = g_pLTServer->GetTime();
+        b->roamBr = branch;
+    }
+}
+
+bool BotMgr_DestAbove(CAI* pAI, const LTVector& vDest)
+{
+    if (g_cfg.debug && pAI && !g_bots.empty())
+        if (Bot* tb = FindBot(pAI->m_hObject))
+            tb->smAt = g_pLTServer->GetTime();
+    if (!g_cfg.reachLevel || !pAI || g_bots.empty() || vDest.y - pAI->GetPosition().y <= kReachAbove)
+        return false;
+    Bot* b = FindBot(pAI->m_hObject);
+    // a wall-walking alien's "above" is its own up, not the world's
+    if (!b || b->stage != 0 || pAI->GetUp().y <= 0.9f)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if ((vDest - b->rlDest).MagSqr() > 1.0f || now - b->rlLast > 0.5f)
+    {
+        b->rlDest = vDest;
+        b->rlSince = now;
+        b->rlGiven = false;
+        ++g_reachHolds;
+    }
+    b->rlLast = now;
+    if (b->spNear || now - b->rlSince < kReachHold)
+        return true;
+    if (!b->rlGiven)
+    {
+        b->rlGiven = true;
+        ++g_reachRepaths;
+        b->pathNodes.clear();
+        b->repathNow = true;
+        b->fightRepath = true;
+        b->blockedAt = now;
+        const LTVector& pos = pAI->GetPosition();
+        Log("REACHLEVEL %s at %.0f %.0f %.0f under its point %.0f %.0f %.0f for %.1f s: new path", b->name.c_str(), pos.x, pos.y,
+            pos.z, vDest.x, vDest.y, vDest.z, kReachHold);
+    }
+    return false;
 }
 
 bool BotMgr_RetreatWanted(CAI* pAI)
@@ -13550,6 +14413,7 @@ const float kStanceCrouch = 0.5f;     // the crouched share of it
 const float kStanceSpeed = 300.0f;    // to time the steps: between crouched-running (260) and running (350)
 const float kStanceRange = 600.0f;    // path length shaped (the path is recomputed about every 0.6 s while chasing)
 const float kStanceMaxDist = 2000.0f; // farther, a gun's spread makes the head no special target
+const float kHdLandRadius = 24.0f;    // the half-width navbuild's hd landings clear the edge for (its hd_radius)
 }
 
 LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
@@ -13626,6 +14490,15 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     std::vector<Bot::SpringLeg> pathSprings;
     int springs = 0;
     g_nav.SetClimbScale(g_cfg.climbCost / 2.0f);   // bots.cfg climbcost (the .nav's links cost 2x)
+    g_nav.SetSpringScale(g_cfg.springCost);        // bots.cfg springcost
+    // high drops (bots.cfg highdrop): a Predator takes no fall damage up to FallDistSafe 1024 (BasePredator), an alien
+    // none at all; humans (320) keep the ordinary drops. Adults only (not a facehugger or chestburster stage).
+    const Bot* dropBot = g_cfg.highDrop ? FindBot(pAI->m_hObject) : 0;
+    struct HighDropScope
+    {
+        explicit HighDropScope(bool on) { g_nav.SetHighDrops(on); }
+        ~HighDropScope() { g_nav.SetHighDrops(false); }
+    } highDropScope(dropBot && (dropBot->species == BOT_PREDATOR || dropBot->species == BOT_ALIEN) && dropBot->stage == 0);
     std::vector<Vec3> pts;
     std::vector<avp2bots::NavLinkKind> kinds;
     std::vector<avp2bots::NavLink> links;
@@ -13714,6 +14587,7 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     int ladders = 0, climbs = 0, crawls = 0, stanced = 0;
     std::vector<size_t> ladderAt;   // the path's LadderTo steps and their ladders' portals
     std::vector<std::pair<Vec3, Vec3> > pathDrops;   // its drops: portal, landing (FakeDropUpkeep)
+    std::vector<char> pathDropsHigh;
     std::vector<Vec3> ladderPortal;
 
     // Predalien stance (bots.cfg stance): a Predalien player in sight of an enemy with a gun goes from crouching to
@@ -13866,11 +14740,26 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             // upper floor: on evac_verloc every alien from one spawn point walked down a ramp into a corner that way
             // (prod's worst stuck spot, 122 episodes in 5 h). The landing goes past the edge by the half-width + 8
             // along the drop, when that point is still on the floor below.
-            Vec3 land = node;
+            // A high drop's nav line gives its landing past the edge (navbuild: the first open cell's centre plus the
+            // agent radius): the lower waypoint can lie under the upper floor, or to the side along the edge, and a bot
+            // heading for it stood on the edge (FAKEDROP, ~1.5 a match).
+            const bool hdLand = links[i].high && links[i].hasEnds;
+            Vec3 land = hdLand ? links[i].exit : node;
+            if (hdLand && dims.x > kHdLandRadius)
+            {
+                // a body wider than the nav's (a chestburster's 31): that much farther along the way off the edge
+                float ex = land.x - portal.x, ez = land.z - portal.z;
+                const float el = sqrtf(ex * ex + ez * ez);
+                if (el > 1.0f)
+                {
+                    land.x += ex / el * (dims.x - kHdLandRadius);
+                    land.z += ez / el * (dims.x - kHdLandRadius);
+                }
+            }
             const Vec3 from = i > 0 ? pts[2 * i - 1] : Vec3(p.x, p.y - dims.y, p.z);
             float dx = node.x - from.x, dz = node.z - from.z;
             const float dl = sqrtf(dx * dx + dz * dz);
-            if (dl > 1.0f)
+            if (!hdLand && dl > 1.0f)
             {
                 dx /= dl;
                 dz /= dl;
@@ -13887,6 +14776,7 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             steps.push_back(s1);
             steps.push_back(s2);
             pathDrops.push_back(std::make_pair(portal, land));
+            pathDropsHigh.push_back(links[i].high ? 1 : 0);
         }
         else if (stancePhase >= 0.0f && kinds[i] == avp2bots::NAV_WALK && stanceArc + avp2bots::Dist(stancePrev, portal) < kStanceRange &&
                  fmodf(stancePhase + (stanceArc + avp2bots::Dist(stancePrev, portal)) / kStanceSpeed, kStancePeriod) <
@@ -14119,6 +15009,7 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     if (Bot* db = FindBot(pAI->m_hObject))
     {
         db->drops = pathDrops;
+        db->dropsHigh = pathDropsHigh;
         db->dropWatch = -1;
         db->springs = pathSprings;
         db->spWatch = -1;
@@ -14150,10 +15041,21 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         w.SetArgumentPosition(LTVector(simple[i].pos.x, simple[i].pos.y + lift, simple[i].pos.z));
         pPath->AddWaypoint(w);
     }
-    if (g_cfg.debug || ladders || climbs || ambush || crawls || springs)
-        Log("PATH ai=%s from=%d to=%d steps=%u ladders=%d climbs=%d crawls=%d%s%s stanced=%d springs=%d expanded=%d",
+    int highDrops = 0;
+    float highFall = 0.0f;
+    for (size_t i = 0; i < links.size() && i < kinds.size(); ++i)
+        if (links[i].high)
+        {
+            ++highDrops;
+            const float f = pts[2 * i].y - pts[2 * i + 1].y;
+            highFall = f > highFall ? f : highFall;
+        }
+    if (highDrops)
+        ++g_highDropPaths;
+    if (g_cfg.debug || ladders || climbs || ambush || crawls || springs || highDrops)
+        Log("PATH ai=%s from=%d to=%d steps=%u ladders=%d climbs=%d crawls=%d%s%s stanced=%d springs=%d highdrops=%d fall=%.0f expanded=%d",
             ObjectLabel(pAI->m_hObject).c_str(), a, b, (unsigned)simple.size(), ladders, climbs, crawls,
-            pBias ? " wallapproach" : "", ambush ? " ambush" : "", stanced, springs, g_nav.LastExpanded());
+            pBias ? " wallapproach" : "", ambush ? " ambush" : "", stanced, springs, highDrops, highFall, g_nav.LastExpanded());
     if (g_cfg.debug)
     {
         // the first steps (M MoveTo, W WallWalkTo, J JumpTo, w WWJumpTo, L LadderTo) and the waypoints' link kinds
