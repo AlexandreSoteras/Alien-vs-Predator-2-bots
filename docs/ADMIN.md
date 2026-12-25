@@ -489,6 +489,30 @@ The nav generator builds the waypoint graph from the map file: walking, drops, j
 - Start points that are cut off for a kind of bot (for example above a pit only an Alien can climb out of) are listed in the `.nav` file; bots of that kind do not spawn there. Players are not affected.
 - A bot that stays stuck, or ends up somewhere the waypoints do not cover, is removed and respawned automatically.
 
+### The Ultimate Mappack 3
+
+The release page has a second download, `avp2bots-ump3-nav-<date>.zip`: the `.nav` files for the community [Ultimate Mappack 3](https://ump.avpunknown.com/downloads.html). The maps themselves are not in it.
+
+1. Install the bots, and put the pack's `UMP3` folder into the game folder.
+2. Make the server load both, `botmod` last, in `customrez.txt` (`install.bat` only writes the `botmod` line: edit the file after you ran it):
+   ```
+   [Rez]
+   Rez0="UMP3"
+   Rez1="botmod"
+   ```
+3. Copy the `.nav` files of your game type from the zip into `botnav\` (the files, not the folder):
+
+   | Folder in the zip | Game types | Maps |
+   |---|---|---|
+   | `dm` | Deathmatch, Team Deathmatch, Hunt, Survivor | 515, and 8 more whose files are in the main download |
+   | `evac` | Evac | 26 |
+   | `overrun` | Overrun: set `overrun = 1` too, and `corporateraces = 1` if a team is Corporate | 13 |
+
+   A few maps are in more than one folder, with the start points of that game type: take the file of the game type you play.
+4. Put the maps in the server's rotation, for example `Map00 = "worlds\multi\dm\dm_outcast"`.
+
+Many of these maps are large: `bigmapfill = 14` adds bots where they are needed. The pack's other Evac, Overrun and Survivor maps are not in the zip: bots do not play well enough there yet, or we have not tested them.
+
 ### Adding a custom map
 
 You need Python 3, the `navgen` folder of the repository and the map's `.DAT` file (from the game's `Worlds\Multi\<type>` folder or, for a map packed in a `.rez` file, with `navgen\extract.py`).

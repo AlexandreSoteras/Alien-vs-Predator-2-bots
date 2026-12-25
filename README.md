@@ -22,11 +22,20 @@ To remove the bots, run **`uninstall.bat`**: it puts the original `customrez.txt
 
 Then, if you want, edit `botnav\bots.cfg`: for example `fill = 8` keeps the server at 8 players, bots making up the difference and balancing the teams. Every setting is described in [docs/ADMIN.md](docs/ADMIN.md).
 
-Players need nothing: they join with their normal game.
+Players need nothing: they join with their normal game (and the map pack, on a server that runs one).
 
 ## Primal Hunt
 
 A Primal Hunt server with the bots already runs on our side: look for the Team Deathmatch server with "Bots" in its name in the Primal Hunt server browser. The Primal Hunt version of the bots will be released here in 2027, when the Primal Hunt Master Server Patch 1.2 is out.
+
+## Ultimate Mappack 3
+
+The bots also play on the maps of the community [Ultimate Mappack 3](https://ump.avpunknown.com/downloads.html) (UMP3): all 516 Deathmatch maps, and a choice of its Team Deathmatch, Evac and Overrun maps.
+
+- **To play:** six of our servers run these maps (Deathmatch, Team Deathmatch, Survivor, Hunt, Evac and Overrun). Look for "UMP3" in the server list. You need the map pack.
+- **On your own server:** install the map pack and the bots, then add the navigation files from `avp2bots-ump3-nav-20261225.zip` on the [Releases](../../releases) page. The steps are in [docs/ADMIN.md](docs/ADMIN.md#the-ultimate-mappack-3).
+
+For any other map, see [Adding a custom map](docs/ADMIN.md#adding-a-custom-map).
 
 ## Commands
 
@@ -67,7 +76,7 @@ The bots try to play like people do:
 - their kills count on the scores like players' kills;
 - the server can keep a number of players topped up with bots (`fill`), balancing the teams.
 
-Each of these behaviours can be switched off in `botnav\bots.cfg`. Navigation is generated automatically from the stock map files: no hand-placed waypoints. Bots play on the 27 stock Deathmatch maps (used by Deathmatch, Team Deathmatch, Hunt and Survivor) and on the Evac maps evac_verloc, evac_colony, evac_fury151, evac_gauntlet and evac_auriga; Overrun is off by default (`overrun`), and its maps need their own `.nav` files.
+Each of these behaviours can be switched off in `botnav\bots.cfg`. Navigation is generated automatically from the map files: no hand-placed waypoints. With the files of the main download, bots play on the 27 stock Deathmatch maps (used by Deathmatch, Team Deathmatch, Hunt and Survivor) and on the Evac maps evac_verloc, evac_colony, evac_fury151, evac_gauntlet and evac_auriga; Overrun is off by default (`overrun`), and its maps need their own `.nav` files. The Ultimate Mappack 3 has [its own download](#ultimate-mappack-3).
 
 ## Documentation
 
