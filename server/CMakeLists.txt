@@ -97,7 +97,7 @@ add_library(object SHARED ${OBJECT_SOURCES})
 if(NOT DEFINED BOTS)
     set(BOTS "${CMAKE_SOURCE_DIR}/../bots")
 endif()
-target_sources(object PRIVATE ${BOTS}/CrashLog.cpp ${BOTS}/BotNav.cpp ${BOTS}/BotMgr.cpp ${BOTS}/BotRoamGoal.cpp ${BOTS}/MspClient.cpp)
+target_sources(object PRIVATE ${BOTS}/CrashLog.cpp ${BOTS}/PushGuard.cpp ${BOTS}/FirstWorld.cpp ${BOTS}/BotNav.cpp ${BOTS}/BotMgr.cpp ${BOTS}/BotRoamGoal.cpp ${BOTS}/MspClient.cpp)
 # A server's own extensions (ServerEvents.cpp, BotCamera.cpp: not published) when present, else no-op stubs
 if(EXISTS "${BOTS}/ServerEvents.cpp")
     target_sources(object PRIVATE ${BOTS}/ServerEvents.cpp ${BOTS}/BotCamera.cpp)

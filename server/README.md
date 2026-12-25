@@ -17,7 +17,8 @@
 3. Make `game/` a git repository, commit everything as is, then apply our fixes:
    ```
    cd game
-   git init && git add -A && git commit -m "Pristine import"
+   git init && git config core.autocrlf true
+   git add -A && git commit -m "Pristine import"
    git am ../patches/*.patch
    ```
 4. Insert the bot hooks and build, from `server/`:

@@ -71,7 +71,7 @@ skill = 0
 
 # Difficulty: aim from 0 (wide spread and a large human aim error) to 1 (perfect aim),
 # and damage multiplier (1 = same as players)
-accuracy = 0.5
+# accuracy = 0.5
 damage = 1.0
 
 # Movement: ladders (Marines, Predators), wall climbing (Aliens)
@@ -240,7 +240,7 @@ hotbomb = 1
 # A burning enemy is noticed faster, and seen through a cloak
 seeburning = 1
 # Seconds a bot keeps watching where a live enemy left its sight (0 = off)
-alert = 5
+# alert = 5
 # A bot hit hard keeps aiming and firing (the single-player AI froze for up to 3 s)
 nofear = 1
 # A bot turns on the enemy that is hurting it
@@ -264,7 +264,7 @@ meleereach = 1
 # A Predator steps out of an alien's acid after each blow
 meleedance = 1
 # Chance per second that a bot in a fight jumps aside, as players do (0 = never)
-combatjump = 0.15
+# combatjump = 0.15
 # Marine bots only set a strong target alight with the flame thrower, then take a stronger weapon
 # (2: only a cloaked Predator, whom the fire shows, until he burns; a strong target or a Predator in plain view gets the pulse rifle)
 flamemark = 2

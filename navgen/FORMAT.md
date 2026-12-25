@@ -1,5 +1,7 @@
 # AvP2 world file (.DAT, version 70): what `dat70.py` parses
 
+The `.nav` files the bots use are described in the last section.
+
 All values little-endian. `vec3` = 3 x float32. `lstr` = u16 length + bytes, no terminator
 (`ILTStream::ReadString`). `cstr` = zero-terminated.
 
@@ -130,3 +132,113 @@ was not verified against the engine.
 - Leaf visibility lists and PBlockTable contents are skipped, not interpreted.
 - Unknown fields: surface u8 after flags, leaf trailing u32, portal u32/u32/u16.
 - Solid model props (`Prop` objects with .abc models) are not in the DAT geometry at all.
+
+## The waypoint graph (`.nav`): what `navbuild.py` writes and `BotNav` reads
+
+A text file, one record a line, cp1252, `\n`, 510 characters a line at most. The first line is `AVP2NAV 1`. **A loader skips the lines it does not know**, so new kinds of links get a line type of their own (an unknown kind on an `e` line would be read as a walk). One exception: waypoints in water are ordinary `n` lines. An `object.lto` from before them sees waypoints without links there, and its bots fail paths. Use the files and the `object.lto` of the same release.
+
+The order matters: `n` lines first, then the `sn` lines, then the links; `nw`, `pw`, `we`, `cw` and `wc` come after the links they change; the `an` and `al` lines come last.
+
+Points are three numbers, x y z, of a floor position (a character's feet). `a`, `b` are waypoint numbers. `-->` marks a tab. Names are the map's object names and may hold spaces. One-way links go from a to b.
+
+### Head, waypoints, links
+
+| Line | Meaning |
+|---|---|
+| `map <name>`, `params <k=v> ...` | Information only: the map and the numbers the generator worked with. |
+| `nodes <count>`, `edges <count>` | The number of `n` lines and of `e` lines. **The loader counts them. When a number does not fit, the file is damaged and is not used: no bots on that map** ("damaged file" in the log). So whoever changes a file by hand has to change these numbers too. Not counted: waypoints on `ln` and `an` lines, and links on lines of their own. |
+| `n <id> <x> <y> <z>` | A waypoint; the numbers go up from 0 without a gap. |
+| `e <a> <b> <portal> walk` | A walk, both ways, through the portal (a point on the border of the two areas). |
+| `e <a> <b> <portal> drop` or `jump` | One way: down a ledge, up a step or across a gap. |
+| `e <a> <b> <climb point> ladder <foot> <top>` | A ladder, both ways: a is the foot. Climb at the climb point's x and z, stand at `foot` before, step off at `top`. |
+| `e <a> <b> <wall point> climb <floor> <ledge> <nx> <nz>` | Aliens, one way: from the floor point up the wall (normal nx, nz) onto the ledge. |
+| `e <a> <b> <wall point> climbdown <ledge> <floor> <nx> <nz>` | Aliens, the way back. |
+| `sj <a> <b> <floor> <ledge> <nx> <nz>` | Predators, one way: a spring jump onto a ledge. |
+| `hd <a> <b> <edge> [<landing>]` | Predators and Aliens, one way: a high drop. |
+| `sc <height>--><a climb's e line>` | Aliens: a climb between two openings of a shaft, or onto a wall that begins high above the floor. The Alien leaps over to the wall at this height. It may begin in the water. |
+
+### Room for the body
+
+| Line | Meaning |
+|---|---|
+| `hn <id> <height>`, `he <a> <b> <height>` | Clear height at a waypoint, at a link's portal, where a Predalien (140 tall) may not fit. |
+| `nw <id> <x> <z>`, `pw <a> <b> <x> <z>` | A waypoint, a walk's portal, moved off a corner. |
+| `we <a> <b> <half-width>` | A walk narrower than an adult Alien. |
+| `cw <a> <b> <x> <z>` | A wall climb moved along its wall (the floor point moves with it). |
+| `wc <a> <b> <half-width> <0 to 3>` | A wall climb in a shaft too narrow for an adult Alien, or onto a ledge with no room for one. The last number: +1 = the drop a to b too, +2 = the jump a to b too. |
+
+`nw`, `pw`, `we`, `cw`, `wc` are read with `widebody = 1`. `addroom.py` adds them to a file without changing anything else in it.
+
+### Low passages (`lowways`)
+
+| Line | Meaning |
+|---|---|
+| `ln <id> <x> <y> <z> <height>` | A waypoint 63 to 120 units high, gone through crouched. Numbered on from the last `n` line. |
+| `lw <a> <b> <portal> <height> low` | A link at such a waypoint, both ways; `lowdrop` and `lowjump` one way. |
+
+### Water (`swim`)
+
+| Line | Meaning |
+|---|---|
+| `sn <id> <surface y> <0 or 1> <bed y>` | Waypoint `id` is in water deeper than a body wades through (72). Its y is a swimmer's feet: 72 under the surface, or lower under a ceiling. 1 = air above the surface. |
+| `sw <a> <b> <portal> swim` | A swim, both ways. `swimdrop`: one way, a fall into the water. `swimout`: one way, out of it onto a floor above the feet. |
+
+### Liquids that hurt (`acidout`)
+
+Such a liquid is no place to go to. These waypoints and links only lead out of it, for bots that fell in. No link leads in.
+
+| Line | Meaning |
+|---|---|
+| `an <k> <x> <y> <z> <surface y> <bed y>` | Waypoint k of the liquids, numbered from 0 on its own. The loader puts them after all others. |
+| `al <k> <m> <portal> swim` | Both ways between two of them. |
+| `al <k> <b> <point> <how>` | One way out, to the ordinary waypoint b. how: `out` = on foot, `swimout` = over the rim from the surface, `jump` = by a jump. |
+| `al <k> <b> <wall point> climb <height> <foot> <top> <nx> <nz>` | Aliens: out by the wall. `swimclimb`: by a leap out of the liquid onto the wall at this height. |
+
+### Ladders with something special
+
+| Line | Meaning |
+|---|---|
+| `lx <a> <b> <climb point> <foot> <top> <side> <door or ->` | A ladder as above. side 0 = plain, 1 = found by the wider rules (starts above the floor, a landing a jump away), 2 = its lower end is above a player's head, who jumps onto it. `door` = the hatch across its shaft. |
+| `lxpress <switch>--><door>` | The switch that opens that hatch. |
+| `ld <a> <b> <climb point> <foot> <top>` | One way down (a = top): the ladder ends high above the floor, let go of there. |
+| `hx <door>--><an e, sj or hd line>` | Another link through the hatch's hole; the hatch is opened as a bot comes to it. |
+| `hl <door>--><an e line>` | A walk over the lid of a hatch, only while the hatch is shut. |
+
+### Doors, triggers, teleporters, breakables
+
+| Line | Meaning |
+|---|---|
+| `usedoor <door>` | A door the graph goes through: bots press Use on it, and on no other. |
+| `touch <trigger>`, `touchdoor <trigger>--><door>` | A trigger bots may set off by walking into it; the door it opens. |
+| `press <switch>--><door>` | A switch pressed by a bot at that door. |
+| `tp <a> <b> <trigger's place> <where it sends>` | A teleporter, one way. |
+| `bx all--><name>[--><name> ...]--><an e, hd or lw line>` | A link through things players break; it exists once they are gone. `aliens` instead of `all`: only an Alien's tear breaks them. `open`: no way at all before they are gone (nobody can break them from there). The link may be a walk, drop, jump, wall climb, ladder or high drop. |
+
+### Lifts
+
+| Line | Meaning |
+|---|---|
+| `lift <n> <x> <y0> <z> <y1> <x0> <z0> <x1> <z1> <how>--><door>` | Platform number n (from 0): its middle, its floor at rest (y0) and after its travel (y1), its rectangle. how: `use`, `touch` or `switch`. The loader adds two waypoints for it, after all those of the file. |
+| `la <n> <level> <id> <x> <y> <z> <i, o or io>` | Waypoint `id` is beside lift n at level 0 (rest) or 1, with the floor point beside the platform; i = a way on, o = a way off. |
+| `lb <n>--><switch>` | A switch that works lift n. |
+| `liftspawn <x> <y> <z>` | A start point in an area behind a lift: closed while the server has few bots. |
+| `lf <a> <b> <C or O> <0 or 1> <enter> <cabin> <exit> <floor offset> <switch>--><door>` | A cabin with a switch inside, one way. C / O: the door's state (closed / open) with the cabin at a. 1 = the switch is in reach from a. The offset is the cabin's floor above the bottom of the door object. |
+
+### Start points
+
+| Line | Meaning |
+|---|---|
+| `badspawn <x> <y> <z> <who>` | Bots do not start here. who: `all`, `aliens`, `walkers` (humans and Predators), `humans` (Marines, Corporates; older builds read it as `all`). Players are not affected. |
+| `spawnpt <x> <y> <z>` | Where bots appear when no start point is usable. |
+| `spawnpt <x> <y> <z> <races>` | A place near the start points of these races, for their bots whose own start point is cut off. races: letters out of `M` (Marines), `A` (Aliens), `P` (Predators), `C` (Corporates), without spaces. |
+| `playarea <id>` | A waypoint of the main area. Bots in a start area with only a way out go there. |
+
+### Evac objectives
+
+| Line | Meaning |
+|---|---|
+| `gate <door>--><switch>[--><unlocker>]` | What the defenders must work before the zone can be entered. |
+| `task <kind> <how>--><object>[--><until>]` | A step of a way that opens in several, in order. kind: `press`, `hack`, `cut`, `box`, `touch`, `pad`, `code`. how: what shows that it is done: `o` the object `until` is open, `u` unlocked, `s` visible, `-` the object itself. |
+| `tb <min> <max>` | A box to work on the last `task` from; several when a switch has several buttons. |
+| `taskgoal--><door>` | A door that ends the work once open. |
+| `wheel--><button>--><code brushes>--><digit brushes>` | A place of a number lock; the brushes, separated by a vertical bar, one per digit: those that show the code, those of the dial. |

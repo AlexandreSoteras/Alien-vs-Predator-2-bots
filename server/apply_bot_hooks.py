@@ -89,6 +89,28 @@ def main():
          lambda m: m.group(1) + fallback_char),
     ])
 
+    print("Trigger.cpp")
+    patch("ObjectDLL/Trigger.cpp", [
+        ("include", r'^(#include "Trigger.h"[^\n]*\n)',
+         lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        ("bottouch", r"^(\t\telse  // Not AI triggerable\n\t\t\{\n)(\t\t\treturn;\n)",
+         lambda m: m.group(1) + "\t\t\t// @TAG: bots set off the player triggers that open the graph's doors or teleport\n"
+                   "\t\t\tif( !m_bPlayerTriggerable || !BotMgr_MayTouchTrigger(m_hObject, pChar->m_hObject) )\n\t" + m.group(2)),
+    ])
+
+    print("AIVolumeMgr.cpp")
+    patch("ObjectDLL/AIVolumeMgr.cpp", [
+        ("include", r'^(#include "AIVolumeMgr.h"[^\n]*\n)',
+         lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        ("ignorevolumes", r"^(\t// Now we put the Volumes into our array and remove the objects\.\n)",
+         lambda m: "\t// @TAG: a multiplayer map with a bot graph does not load leftover single-player AIVolumes\n"
+                   "\tconst bool bIgnoreVolumes = BotMgr_IgnoreAIVolumes();\n"
+                   "\tif( bIgnoreVolumes && !m_aVolumeObjects.empty() )\n"
+                   "\t\tg_pLTServer->CPrint(\"avp2bots: %d AIVolumes ignored\", (int)m_aVolumeObjects.size());\n\n" + m.group(1)),
+        ("ignorevolumesadd", r"^(\t\t\tif\( )(!pCurVolume->IsWallWalkOnly\(\) && !pCurVolume->IsLadder\(\) \)\n)",
+         lambda m: m.group(1) + "!bIgnoreVolumes && /* @TAG */ " + m.group(2)),
+    ])
+
     print("AI.cpp")
     patch("ObjectDLL/AI.cpp", [
         ("include", r'^(#include "AI.h"[^\n]*\n)',
@@ -168,6 +190,14 @@ def main():
          r"^(void AIActionFireWeapon::Update\(\)\n\{\n)",
          lambda m: m.group(1) + "\t// @TAG: a bot's fire action without a target for a while ends (BotMgr_FireStale)\n"
                    "\tif( BotMgr_IsBot(GetAIPtr()->m_hObject) && BotMgr_FireStale(GetAIPtr()->m_hObject) )\n"
+                   "\t{\n\t\tm_bDone = LTTRUE;\n\t\treturn;\n\t}\n\n"),
+        # the same for claws, tail, spear and blades (AIActionFireMelee): without a target its Update does nothing and it ends with its
+        # animation's break only; one that began in a jump plays the fall for good: a Predator stood 18 s (UMP3, 100 maps)
+        ("botmeleestale",
+         r"^(void AIActionFireMelee::Update\(\)\n\{\n)",
+         lambda m: m.group(1) + "\t// @TAG: a bot's melee action without a target ends (BotMgr_MeleeStale, bots.cfg meleestale)\n"
+                   "\textern bool BotMgr_MeleeStale(CAI* pAI);\n"
+                   "\tif( BotMgr_MeleeStale(GetAIPtr()) )\n"
                    "\t{\n\t\tm_bDone = LTTRUE;\n\t\treturn;\n\t}\n\n"),
     ])
 
@@ -338,6 +368,18 @@ def main():
                    "\t\t\tszFrom = szSub;\n"
                    "\t\t}\n\t}\n"
                    "#endif\n\n" + m.group(1)),
+        # The AI's animation styles of people and Predators have no crouched walk or run (the single player's never move
+        # crouched): with no tracker set a crouched bot stood still. It takes the players' set for its weapon.
+        ("botcrouchset",
+         r"^(\t// Now update the current tracker set\n\tm_nTrackerSet = g_pAnimationButeMgr->GetTrackerSetFromLayers\(m_pLayers\);\n)",
+         lambda m: m.group(1) +
+                   "#ifndef _CLIENTBUILD\n"
+                   "\t// @TAG: no crouched walk or run in the AI's styles: the players' set (BotMgr_CrouchSet)\n"
+                   "\tif( m_nTrackerSet == ANIMATION_BUTE_MGR_INVALID )\n\t{\n"
+                   "\t\tconst char * szBotSet = BotMgr_CrouchSet(m_hObject, GetLayerReference(ANIMSTYLELAYER_WEAPON), GetLayerReference(ANIMSTYLELAYER_ACTION));\n"
+                   "\t\tif( szBotSet )\n\t\t\tm_nTrackerSet = g_pAnimationButeMgr->GetTrackerSetIndex(szBotSet);\n"
+                   "\t}\n"
+                   "#endif\n"),
         ("botanimsubinc",
          r'^(#include "CharacterFuncs\.h"\n)',
          lambda m: m.group(1) + "#ifndef _CLIENTBUILD\n#include \"BotMgr.h\" // @TAG\n#endif\n"),
@@ -345,6 +387,8 @@ def main():
 
     print("AI.h")
     patch("ObjectDLL/AI.h", [
+        ("botcrouchlock", r"^(\t\tLTBOOL\tGetMustCrawl\(\) const \{ return m_bCrouchLock; \}\n)",
+         lambda m: m.group(1) + "\t\tvoid\tBotCrouchLock(LTBOOL b) { m_bCrouchLock = b; } // @TAG: a bot under a low ceiling (LowUpkeep)\n"),
         ("mpsets",
          r'^(\t\tvirtual std::string GetCharacterSetName\(const std::string & root_name\) const )'
          r'\{ return root_name \+ std::string\("_AI"\); \}\n',
@@ -370,6 +414,15 @@ def main():
     patch("ObjectDLL/AIStrategyMove.cpp", [
         ("include", r'^(#include "AIStrategyMove.h"[^\n]*\n)',
          lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        ("crawlreach",
+         r"^(\tm_fMoveToTime =  speed > 0 \? 2\.5f\*dest_dist/speed : 5\.0f;\n)",
+         lambda m: m.group(1) + "\t// @TAG: a crawl step is short: the time to turn and crouch comes on top (bots.cfg crawlreach)\n"
+         + "\tif( BotMgr_CrawlStep(GetAIPtr(), m_vDest) )\n\t\tm_fMoveToTime += 1.5f;\n"),
+        ("crawlreach2",
+         r"^\tconst LTFLOAT fNearEpsilon = my_dims\.y\*1\.5f;\n",
+         lambda m: "\t// @TAG: 1.5 times the standing half-height (105) ended a Predalien's crawl steps before the doorway they were\n"
+         + "\t// for, still standing (bots.cfg crawlreach)\n"
+         + "\tconst LTFLOAT fNearEpsilon = BotMgr_CrawlStep(GetAIPtr(), m_vDest) ? 24.0f + my_dims.y*0.25f : my_dims.y*1.5f;\n"),
         # the move strategy counts a point reached when the AI stands within its width of it, or passed it, projected
         # onto the AI's own height: with the AI's volumes every point is on the AI's level. A bot's waypoint can be a
         # ledge's top (a spring jump's) or a walkway it fell from: under it, the point was "reached", the bot went on
@@ -379,14 +432,36 @@ def main():
          lambda m: m.group(1) + "\t// @TAG: a bot's point well above it is not reached from under it (bots.cfg reachlevel)\n"
                    "\tconst bool bBotBelow = BotMgr_DestAbove(GetAIPtr(), m_vDest);\n"
                    + m.group(2) + "\tif( !m_bMovedLaterally && !m_bExactMovement && !bBotBelow )\n"),
+        # a bot waits for its lift, and stands still on it (bots.cfg lifts; BotMgr_LiftHold)
+        ("lifthold", r"^\t// This may be over-ridden by obstacle avoidance\.\n\tLTVector goal = m_vDest;\n",
+         lambda m: "\tif( BotMgr_LiftHold(GetAIPtr(), m_vDest) ) // @TAG\n\t\treturn;\n\n" + m.group(0)),
         # the path smoothing: a point on the line from the AI to the next point (seen from above) was reached at once,
         # however far: a ledge's top on the AI's line was skipped with the points after it (the bot ran into the wall)
         ("reachlevel3",
          r"^\tif\( m_bCheckNextDest \)\n(\t\{\n\t\tif\(\s+GetAIPtr\(\)->GetCurrentVolumePtr\(\))",
          lambda m: "\tif( m_bCheckNextDest && !bBotBelow ) // @TAG\n" + m.group(1)),
+        # a hook of its own: trees patched before it existed carry reachlevel3's tag already
+        ("turnsback", r"^\tif\( m_bCheckNextDest && !bBotBelow \) // avp2bots:reachlevel3\n",
+         lambda m: "\tif( m_bCheckNextDest && !bBotBelow && !BotMgr_TurnsBack(GetAIPtr(), m_vDest, m_vNextDest) ) // avp2bots:reachlevel3 @TAG\n"),
         ("reachlevel2",
          r"^\tif\( !m_pLastAction \|\| m_pLastAction != GetAIPtr\(\)->GetCurrentAction\(\) \|\| m_pLastAction->IsDone\(\) \|\| !m_bFitsInVolume \)\n",
          lambda m: "\tif( !bBotBelow && ( !m_pLastAction || m_pLastAction != GetAIPtr()->GetCurrentAction() || m_pLastAction->IsDone() || !m_bFitsInVolume ) ) // @TAG\n"),
+        # a point is reached within 1 unit: a bot whose width keeps it a few units away from one pushed there for good
+        ("pointheld", r"(// avp2bots:reachlevel2\n(?:(?!\t// Wait until)[^\n]*\n)*)(\t// Wait until we can do a new action\.\n)",
+         lambda m: m.group(1) + "\t// @TAG: held a few units short of its point by the width of its body, a bot is there (bots.cfg pointheld)\n"
+                   "\tif( !bBotBelow && BotMgr_PointHeld(GetAIPtr(), m_vDest) )\n\t{\n"
+                   "\t\tGetAIPtr()->SetNextNode(LTNULL);\n\t\tGetAIPtr()->SetLastNodeReached( m_pDestNode );\n"
+                   "\t\tfsm->AddMessage(Root::eReachedDest);\n\t\treturn;\n\t}\n\n" + m.group(2)),
+    ])
+
+    print("ObstacleMgr.cpp")
+    patch("ObjectDLL/ObstacleMgr.cpp", [
+        ("include", r'^(#include "ObstacleMgr.h"[^\n]*\n)',
+         lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        # a bot with no way round a prop or a player stood still for good: like other AIs, half a second (bots.cfg propgo)
+        ("propgo", r"^\t\t\t// If we do want to avoid this obstacle, check to see if we really need to\.\n",
+         lambda m: "\t\t\tif( bAvoidObstacle && !bIgnorable && BotMgr_PropGo(self_handle, pIter->m_hObject) ) // @TAG\n"
+                   "\t\t\t\tbIgnorable = LTTRUE;\n\n" + m.group(0)),
     ])
 
     print("AIActionMoveTo.cpp")
@@ -398,6 +473,24 @@ def main():
          lambda m: m.group(1) + "\t// @TAG: generated ladder targets are not hand-placed nodes; in multiplayer (only bots are AI)\n"
                    "\t// accept being close in height, or a bot that overshoots hangs on the ladder for good.\n"
                    "\tconst LTFLOAT vert_epsilon = g_pGameServerShell->GetGameType().IsMultiplayer() ? 12.0f : 0.5f;\n"),
+        # a hook of its own: trees patched before it existed carry ladderepsilon's tag already (optional: some have the new text)
+        ("laddereps2", r"^(\tconst LTFLOAT vert_epsilon = g_pGameServerShell->GetGameType\(\)\.IsMultiplayer\(\) \? )12\.0f( : 0\.5f;\n)",
+         lambda m: "\textern float BotMgr_LadderEps(CAI* pAI, const LTVector& vExit); // @TAG\n" + m.group(1)
+                   + "BotMgr_LadderEps(GetAIPtr(), m_vExitDest)" + m.group(2), True),
+        # going down onto a sloped floor, the box rests on the slope's high side above the target (16 units on a 45-degree
+        # ramp): the bot crouched there for good (UMP3 dm_overwatch: 81 against 68). Standing on something is down enough.
+        ("ladderfloor", r"^(\t\t\telse if\( )rel_dest\.y < -vert_epsilon( \)\n\t\t\t\{\n\t\t\t\tGetAIPtr\(\)->Crouch\(\);\n)",
+         lambda m: m.group(1) + "rel_dest.y < -vert_epsilon // @TAG\n\t\t\t\t&& !( g_pGameServerShell->GetGameType().IsMultiplayer() && rel_dest.y > -40.0f"
+                   "\n\t\t\t\t\t&& GetAIPtr()->GetMovement()->IsStandingOn() )" + m.group(2)),
+        # a ladder leaning along a steep stair or chute: climb along it, not upright over its foot (bots.cfg ladderslant)
+        ("ladderslant", r"^(\tm_vLadderDest\.y = m_vExitDest\.y;\n\n)(\tm_vDest = m_vLadderDest;\n\n)(\tconst LTVector & my_pos = GetAIPtr\(\)->GetPosition\(\);\n)",
+         lambda m: m.group(1) + m.group(3) + "\t// @TAG: a ladder leaning over a steep stair (foot and top more than a landing's width apart): climb along it\n"
+                   "\tif( g_pGameServerShell->GetGameType().IsMultiplayer() )\n\t{\n"
+                   "\t\textern bool BotMgr_LadderSlant(CAI* pAI, const LTVector& vLadder, const LTVector& vExit);\n"
+                   "\t\tconst LTVector vTop( m_vExitDest.x - m_vLadderDest.x, 0.0f, m_vExitDest.z - m_vLadderDest.z );\n"
+                   "\t\tconst LTVector vMe( my_pos.x - m_vLadderDest.x, 0.0f, my_pos.z - m_vLadderDest.z );\n"
+                   "\t\tif( BotMgr_LadderSlant(GetAIPtr(), m_vLadderDest, m_vExitDest) && (vTop.MagSqr() > 110.0f*110.0f || vMe.MagSqr() > 110.0f*110.0f) )\n\t\t{\n"
+                   "\t\t\tm_vLadderDest.x = m_vExitDest.x;\n\t\t\tm_vLadderDest.z = m_vExitDest.z;\n\t\t}\n\t}\n\n" + m.group(2)),
         # A move-to leg ends with Stop() (velocity and acceleration zeroed, flags cleared) when the next physics step
         # would pass its point, and the next leg starts at the AI's next update (0.08-0.15 s later), from a standstill:
         # every waypoint of a path was a stop (players: "bots still stop for 1-2 seconds", "movement cut in 3-4 steps,
@@ -514,8 +607,38 @@ def main():
          + m.group(1) + "else if( m_Butes.fPounceChance > 0.0f )\n"),
     ])
 
-    print("CharacterMovement.cpp (pounce flight)")
+    print("CharacterMovement.cpp (pounce flight, currents)")
     patch("Shared/CharacterMovement.cpp", [
+        # the AI's movement is updated twice a tick: a volume's Current must push a bot once, as it does a player
+        ("currentonce", r"^\tvCurVel \+= vCurrent \* m_Vars\.m_fFrameTime;\n",
+         lambda m: "#ifndef _CLIENTBUILD\n\t// @TAG: a bot's movement is updated twice a tick, a current pushes and slows it once\n"
+                   "\t{\n\t\textern bool BotMgr_CurrentOnce(HOBJECT hChar, LTFLOAT fTime);\n"
+                   "\t\tif( vCurrent.MagSqr() > 0.0f && !BotMgr_CurrentOnce(m_Vars.m_hObject, g_pLTServer->GetTime()) )\n"
+                   "\t\t\treturn LTTRUE;\n\t}\n#endif\n" + m.group(0)),
+        # an AI whose body changes its size is put on the floor straight below it, however far that is; not a bot on a wall
+        # or in the air (bots.cfg floorsnap)
+        ("floorsnap", r"^\tif\( m_Vars\.m_bStandingOn && !IsPlayer\( hObject \)\)\n(\t\tMoveObjectToFloor\( hObject, LTFALSE, LTFALSE \);\n)",
+         lambda m: "\t// @TAG: not a bot on a wall or in the air: the floor may be a shaft's foot\n"
+                   "\textern bool BotMgr_FloorSnap(HOBJECT hObj, float fOldHalf);\n"
+                   "\tif( m_Vars.m_bStandingOn && !IsPlayer( hObject ) && BotMgr_FloorSnap(hObject, vCurrentDims.y) )\n" + m.group(1)),
+        # a wall walker lets go after 0.2 s of updates without the wall under it: a player's every frame, a bot's twice in one
+        # moment every 0.12 s: a bot's is looked for every frame too (bots.cfg wallhold)
+        ("wallhold", r"^(\t\tif\(m_Vars\.m_bStandingOn\)\n\t\t\{\n)(\t\t\tLTFLOAT fCheckTime = 0\.2f;\n)",
+         lambda m: m.group(1) + "#ifndef _CLIENTBUILD\n\t\t\t// @TAG: a bot's wall is looked for every frame, as a player's\n"
+                   "\t\t\textern bool BotMgr_WallHeld(HOBJECT hObj);\n"
+                   "\t\t\tif( CMS_WALLWALKING == m_cmsCurrent && BotMgr_WallHeld(m_Vars.m_hObject) )\n"
+                   "\t\t\t\tm_Vars.m_fStandingOnCheckTime = -m_Vars.m_fFrameTime;\n#endif\n" + m.group(2)),
+        ("wallplain", r"^(void CharacterMovementState_WallWalking\(CharacterMovement \*pMovement\)\n(?:.*\n)*?\tpMovement->SetObjectFlags\(OFT_Flags2, cvVars->m_dwFlags2 \| FLAG2_SPHEREPHYSICS \| FLAG2_ORIENTMOVEMENT, LTFALSE\);\n)",
+         lambda m: m.group(1) + "#ifndef _CLIENTBUILD\n\t// @TAG: a bot that the engine turned to a ladder's volume goes on along its wall without that\n"
+                   "\textern bool BotMgr_WallPlain(HOBJECT hObj);\n"
+                   "\tif( BotMgr_WallPlain(cvVars->m_hObject) )\n"
+                   "\t\tpMovement->SetObjectFlags(OFT_Flags2, (cvVars->m_dwFlags2 | FLAG2_SPHEREPHYSICS) & ~FLAG2_ORIENTMOVEMENT, LTFALSE);\n#endif\n"),
+        # an Alien bot climbs walls: a ladder's volume does not take hold of it (bots.cfg alienladder)
+        ("alienladder", r"^(LTBOOL CharacterMovement::IsInContainerType\(int nContainerCode, int nSection\) const\n\{\n)",
+         lambda m: m.group(1) + "#ifndef _CLIENTBUILD\n\t// @TAG: a ladder's volume does not take hold of an Alien bot\n"
+                   "\t{\n\t\textern bool BotMgr_NoLadder(HOBJECT hChar);\n"
+                   "\t\tif( nContainerCode == CC_LADDER && BotMgr_NoLadder(m_Vars.m_hObject) )\n"
+                   "\t\t\treturn LTFALSE;\n\t}\n#endif\n"),
         # the AI's pounce (CMS_POUNCING) flies a fixed arc to its predicted point and stops there; a player's pounce
         # flies on under half gravity until it touches something: a bot's flies like a player's (BotMgr_PounceFlight).
         # Server build only; the touch handling (Touch_Notify_Pouncing: damage, stun, end) is unchanged
@@ -637,6 +760,12 @@ def main():
                    + "BotMgr_ProjRangeSqr(m_hObject, LTFLOAT( m_pCurrentWeapon->GetBarrelData()->nRangeSqr))" + m.group(2)),
     ])
 
+    print("Door.h")
+    patch("ObjectDLL/Door.h", [
+        ("liftflags", r"^(        uint32\tGetState\(\)[^\n]*\n)",
+         lambda m: m.group(1) + "        uint32\tBotStateFlags()\t\t\tconst\t{ return m_dwStateFlags; } // @TAG: bots.cfg lifts\n"),
+    ])
+
     print("Door.cpp")
     patch("ObjectDLL/Door.cpp", [
         ("include", r'^(#include "Door.h"[^\n]*\n)',
@@ -657,6 +786,20 @@ def main():
                    "\t\t\t\t|| rel_proj_dest.MagSqr() < 24.0f*24.0f ) )\n"),
     ])
 
+    print("AIActionMoveTo.cpp (round a corner to the ladder)")
+    patch("ObjectDLL/AIActionMoveTo.cpp", [
+        # the ladder's spot lies round a corner of its frame: one axis at a time (bots.cfg ladderslide, BotMgr_LadderSlide)
+        ("ladderslide",
+         r"^(\t\t// Horizontal movement\.\n)(\t\tif\( rel_proj_dest\.Dot\( my_forward \) > horiz_epsilon \)\n(?=\t\t\{\n\t\t\tGetAIPtr\(\)->Forward\(\);\n\t\t\}\n\t\telse if\( rel_proj_dest\.Dot\( my_forward \) < -horiz_epsilon \)\n\t\t\{\n\t\t\tGetAIPtr\(\)->Reverse\(\);))",
+         lambda m: m.group(1)
+         + "\t\t// @TAG: round a corner of the ladder's frame, one axis at a time (bots.cfg ladderslide)\n"
+         + "\t\textern bool BotMgr_LadderSlide(CAI* pAI, const LTVector& vRel, LTVector* pvWay);\n"
+         + "\t\tLTVector slide_way;\n"
+         + "\t\tif( BotMgr_LadderSlide(GetAIPtr(), rel_proj_dest, &slide_way) )\n"
+         + "\t\t{\n\t\t\tGetAIPtr()->SnapTurn(slide_way);\n\t\t\tGetAIPtr()->Forward();\n\t\t\treturn;\n\t\t}\n"
+         + m.group(2)),
+    ])
+
     print("AIActionMoveTo.cpp (fire from a ladder)")
     patch("ObjectDLL/AIActionMoveTo.cpp", [
         # the ladder action cannot be interrupted and nothing fires during it: a bot shoots from the ladder as a
@@ -666,6 +809,17 @@ def main():
          lambda m: m.group(1)
          + "\n\t// @TAG: a bot on a ladder aims and fires at its target, as players do (bots.cfg ladderfire)\n"
          + "\t{\n\t\textern void BotMgr_LadderFire(CAI* pAI);\n\t\tBotMgr_LadderFire(GetAIPtr());\n\t}\n"),
+        # a hatch across the ladder (the .nav's 'lx' lines): the bot presses Use on it from the ladder, holds still
+        # clear of it while it moves, and ends the climb when it stays shut (bots.cfg ladderhatch, BotMgr_LadderHold)
+        ("ladderhold",
+         r"^(\t\tBotMgr_LadderFire\(GetAIPtr\(\)\);\n\t\}\n)",
+         lambda m: m.group(1)
+         + "\n\t// @TAG: a bot opens the hatch on its ladder's way and waits for it, as players do; the climb ends\n"
+         + "\t// when it stays shut (bots.cfg ladderhatch)\n"
+         + "\t{\n\t\textern int BotMgr_LadderHold(CAI* pAI, const LTVector& vLadderDest);\n"
+         + "\t\tconst int nHold = BotMgr_LadderHold(GetAIPtr(), m_vLadderDest);\n"
+         + "\t\tif( nHold == 2 )\n\t\t{\n\t\t\tm_bDone = LTTRUE;\n\t\t\treturn;\n\t\t}\n"
+         + "\t\tif( nHold == 1 )\n\t\t{\n\t\t\tGetAIPtr()->GetMovement()->UpdateVelocity( 0.001f, CM_DIR_FLAG_ALL );\n\t\t\treturn;\n\t\t}\n\t}\n"),
     ])
 
     print("AI.cpp (zero-length clip)")
@@ -687,6 +841,24 @@ def main():
          r"^(\t\tvDir\.y = 0\.0f;\n)(\t\tpMath->AlignRotation\(rRot, vDir, vUp\);\n\t\tpMovement->SetRot\(rRot\);\n)",
          lambda m: m.group(1) + "\t\tif( vDir.MagSqr() > 0.01f ) // @TAG: no facing from a jump of no length\n\t\t{\n"
                    + m.group(2).replace("\t\t", "\t\t\t") + "\t\t}\n"),
+        # both glides end where they should, but with the speed of their last step (measured 550 to 3000 units/s): with
+        # no floor right there the bot flew on, off the ledge or wall it had reached (bots.cfg glidestop)
+        ("jumpstop",
+         r"^(void CharacterMovementState_AIJump\(CharacterMovement \*pMovement\)\n(?:.*\n)*?\t\tpMovement->SetPos\(cvVars->m_vDestination\);\n)",
+         lambda m: m.group(1) + "\t\tif( BotMgr_GlideStop(hObject) ) // @TAG: a bot's jump ends without the speed of its last step\n"
+                   "\t\t\tpMovement->SetVelocity(LTVector(0.0f, 0.0f, 0.0f));\n"),
+        ("glidedims",
+         r"^(void CharacterMovementState_AIClip\(CharacterMovement \*pMovement\)\n(?:.*\n)*?\tpMovement->SetObjectFlags\(OFT_Flags2, dwFlags2, LTFALSE\);\n)",
+         lambda m: m.group(1) + "\tif( cbButes->m_bWallWalk && BotMgr_GlideDims(hObject) ) // @TAG: the wall walker's size from the start: at the end it pushed a bot off the wall\n"
+                   "\t\tpMovement->SetObjectDims(CM_DIMS_WALLWALK, LTNULL, LTTRUE);\n"),
+        ("clipstop",
+         r"^(void CharacterMovementState_AIClip\(CharacterMovement \*pMovement\)\n(?:.*\n)*?\t\tpMovement->SetRot\(cvVars->m_rDestination\);\n)",
+         lambda m: m.group(1) + "\t\tif( BotMgr_GlideStop(hObject) ) // @TAG: nor does a bot's glide onto a wall or a ledge\n"
+                   "\t\t\tpMovement->SetVelocity(LTVector(0.0f, 0.0f, 0.0f));\n"),
+        # the water it came out of is that of the frame before (bots.cfg clipwet)
+        ("clipwet",
+         r"^(void CharacterMovementState_AIClip\(CharacterMovement \*pMovement\)\n(?:.*\n)*?)\t\tif\(pMovement->IsInLiquidContainer\(CM_CONTAINER_MID\)\)\n",
+         lambda m: m.group(1) + "\t\tif( BotMgr_ClipWet(hObject, pMovement->IsInLiquidContainer(CM_CONTAINER_MID) != LTFALSE) ) // @TAG: where it ends, not where it was\n"),
     ])
 
     print("PickupObject.h / .cpp")
@@ -726,8 +898,22 @@ def main():
          lambda m: m.group(1) + "\t\tfriend struct BotBodyAccess; // @TAG: alien bots pick bodies to feed on\n"),
     ])
 
+    print("Turret.cpp (a turret that cannot be destroyed, with its gun shot off)")
+    patch("ObjectDLL/Turret.cpp", [
+        # it did itself infinite damage, which its dead gun answered with 'destroyed', which did it again: the server
+        # froze in one tick (UMP3 weyland_loi, 1 match in 8)
+        ("turretloop", r"^\tif\( !m_damage\.IsDead\(\) \)\n(?=\t\{\n\t\tDamageStruct damage;)",
+         lambda m: "\tif( !m_damage.IsDead() && m_damage.GetCanDamage() && !m_damage.GetNeverDestroy() ) // @TAG: endless loop\n"),
+    ])
+
     print("AIButeMgr.h")
     patch("ObjectDLL/AIButeMgr.h", [
+        # AIs keep pointers to their weapon's entry. A map's own AIs have theirs before the bots' weapons are added:
+        # a vector moved the table under them (sk_valleyofdeath crashed in CAI::FireWeapon), a deque does not
+        ("weapontable", r"^(\t\ttypedef std::)vector(<AIWBM_AIWeapon> WeaponList;)\n",
+         lambda m: m.group(1) + "deque" + m.group(2) + " // @TAG: AddWeapon must not move the entries\n"),
+        ("weapontableinc", r"^(#include <vector>\n)(?=#include <string>)",
+         lambda m: m.group(1) + "#include <deque> // @TAG\n"),
         ("addweapon",
          r"^(\tprotected :\n\n\t\tvoid SetAIWeapon\(uint32 iTemplate, const std::string & szTagName\);\n)",
          lambda m: "\t\t// @TAG: registers an AI weapon at runtime (the bots' multiplayer weapons) without touching\n"
@@ -754,6 +940,12 @@ def main():
                    + reply_code.replace("@TO", "(bFromMsg && senderID >= 0 && senderID < MAX_CLIENTS) ? "
                                                 "m_ClientData[senderID].m_hClient : LTNULL")
                    + "\t\t\treturn LTTRUE;\n\t\t}\n\t}\n\n" + m.group(1)),
+        ("firstworldinc", r'^(#include "BotMgr.h" // avp2bots:include\n)',
+         lambda m: m.group(1) + '#include "FirstWorld.h" // @TAG\n'),
+        ("firstworld",
+         r"^(\t\t\t// Load the level\.\n)(\t\t\tLTRESULT res = LoadLevel\( m_GameInfo\.m_szLevels\[m_nCurrentLevel\] \);\n)",
+         lambda m: m.group(1) + "\t\t\t// @TAG: under the server program's engine lock, which it takes for every command but this one\n"
+                   "\t\t\tFirstWorldLock engineLock;\n" + m.group(2)),
         ("consolecommand",
          r"^(\t\tcase SERVERSHELL_MESSAGE:\n\t\t\{\n\t\t\tchar szMsg\[256\];\n\t\t\tmemStream\.read\(szMsg, 256\);\n)",
          lambda m: m.group(1) + "\t\t\t// @TAG: \"/<bot command>\" typed in the dedicated server window\n"
@@ -783,11 +975,22 @@ def main():
          lambda m: "\t// @TAG: damage done by bots, for balance analysis (bots.cfg debug only)\n"
                    "\tif(g_pGameServerShell->GetGameType().IsMultiplayer())\n"
                    "\t\tBotMgr_OnDamage(m_hObject, hDamager, fDamage, (int)damage.eType);\n\n" + m.group(1)),
+        ("doorcrush",
+         r"^(\t// avp2bots:dmglog: )",
+         lambda m: "\t// @TAG: a swinging door does not kill the bot that opened it or the ones behind it (bots.cfg doorcrush)\n"
+                   "\tif(damage.eType == DT_CRUSH && BotMgr_DoorCrushIgnored(m_hObject, hDamager))\n"
+                   "\t\tdamage.fDamage = fDamage = 0.0f;\n\n" + m.group(1)),
         ("botkill",
          r"^(\tif\(hDamager\)\n\t\tpKiller = IsPlayer\(hDamager\) \? )",
          lambda m: "\t// @TAG: a player killed by a bot is not a suicide; the kill is scored for the bot's side\n"
                    "\tif(hDamager && pVictim && BotMgr_PlayerKilledByBot(pVictim->GetClient(), hDamager))\n"
                    "\t\treturn;\n\n" + m.group(1)),
+        ("botkillgone",
+         r"^([ \t]*CPlayerObj\* pKiller = LTNULL;\n)",
+         lambda m: m.group(1)
+                   + "\n\t// @TAG: nor one killed by the shot or the fire of a bot that is dead itself (bots.cfg ghostkills)\n"
+                   "\tif(pVictim && BotMgr_PlayerKilledByGone(pVictim->GetClient(), m_hObject, hDamager, (int)m_eLastDamageType))\n"
+                   "\t\treturn;\n"),
     ])
 
     print("MultiplayerMgr.cpp (game info)")
@@ -1309,6 +1512,13 @@ def main():
          + "\t\t\t\t\tBotMgr_AmmoBoxPickup(hObj, m_strPickupCommand[i].CStr());\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n"
          + m.group(2)),
     ])
+    # Evac objectives (bots.cfg evactask): BotMgr reads how many hits a lock still takes and whether a trigger is locked
+    print("HackableLock.h, HackableWorldmodel.h, Trigger.h (evac objectives)")
+    for path, head in (("ObjectDLL/HackableLock.h", r"class HackableLock : public Prop\n\{\n"),
+                       ("ObjectDLL/HackableWorldmodel.h", r"class HackableWorldmodel : public Door\n\{\n"),
+                       ("ObjectDLL/Trigger.h", r"class Trigger : public GameBase\n\{\n")):
+        patch(path, [("taskfriend", "^(" + head + ")",
+                      lambda m: m.group(1) + "\t\tfriend struct BotPickupAccess; // @TAG: evac objectives\n")])
     print("PickupObject.cpp (ammo)")
     patch("ObjectDLL/PickupObject.cpp", [
         ("botammopickup", r"^(\t// If we're only allowed for players\.\.\. check that\n)",
@@ -1334,6 +1544,13 @@ def main():
                    "\t\t\t\tg_pServerSoundMgr->PlaySoundFromPos(vGrowPos, (char*)\"Sounds\\\\Weapons\\\\Alien\\\\FaceHug\\\\chestburst.wav\", 1000.0f, SOUNDPRIORITY_MISC_HIGH);\n"
                    "\t\t\t\treturn;\n"
                    "\t\t\t}\n\n" + m.group(1)),
+        # the same for the map's own chestbursters (Facehuggers of the map) and "CHARACTER" triggers on its AIs: server crash
+        # in CAI::ChooseBestWeapon > HasAmmo (UMP3 skm_stranded_redux, 5 of 9 matches). As in single player: attachments stay
+        ("npckeepattach",
+         r"^(void CCharacter::ResetCharacter\(\)\n\{\n\tif\(!m_hObject\)\n\t\treturn;\n)",
+         lambda m: m.group(1) + "\n\t// @TAG: an AI that holds a weapon keeps its attachments, as in single player (CAI points into them)\n"
+                   "\tif( IsAI(m_hObject) && CCharacter::GetCurrentWeaponPtr() )\n"
+                   "\t{\n\t\tm_bResetAttachments = LTFALSE;\n\t\tBotMgr_NpcGrown(m_hObject, m_nCharacterSet);\n\t}\n"),
         # CCharacter::ProcessCommand "CHARACTER <set>" (level triggers): never on a bot
         ("botnochar",
          r"^(\telse if \(0 == _stricmp\(\*pTokens, TRIGGER_CHARACTER\)\)\n\t\{\n)\t\tif \(nArgs == 2\)\n",
@@ -1357,6 +1574,14 @@ def main():
     # (CPlayerObj::ValidatePosition). Hits on bots were dropped: only explosions and misses of the client's node test
     # hurt them ("10 rail gun hits on a Predalien and he's fine"). Bots take them too, checked against the bot's
     # position (BotMgr_ValidateHit).
+    print("VolumeBrush.cpp (volumes that hurt players only)")
+    patch("ObjectDLL/VolumeBrush.cpp", [
+        ("include", r'^(#include "ObjectMsgs.h"\n)', lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        ("volplayers",
+         r"^\t\tif\(m_bDamagePlayersOnly && !g_pLTServer->IsKindOf\(hClass, hPlayer\)\)\n",
+         lambda m: "\t\t// @TAG: lava, fences and killing floors marked DamagePlayersOnly take a bot as a player\n"
+                   "\t\tif(m_bDamagePlayersOnly && !g_pLTServer->IsKindOf(hClass, hPlayer) && !BotMgr_VolumeHurts(pCPStruct->m_hObject))\n"),
+    ])
     print("PlayerObj.cpp (players' client-side hits on bots)")
     patch("ObjectDLL/PlayerObj.cpp", [
         ("botweaponhit",
@@ -1390,6 +1615,67 @@ def main():
          r"^\tif\(!expCS\.hFiredFrom\) return;\n",
          lambda m: "\t// @TAG: in multiplayer the blast of a shooter who is gone (a dead bot) still goes off\n"
                    "\tif(!expCS.hFiredFrom && !BotMgr_OrphanBlasts()) return;\n"),
+    ])
+
+    # A player's object outlives his death: a shot he had in the air is still his kill. A bot's goes when it dies, so each shot keeps
+    # its bot's id and names it while it does its damage (bots.cfg ghostkills; BotShotOwner in BotMgr.h).
+    print("Projectile.h, Projectile.cpp, PredDisk.cpp (the shots of a bot that is dead)")
+    patch("ObjectDLL/Projectile.h", [
+        ("shotowner", r"^(\t\tvoid\t\tSetDims\(const LTVector & new_dims\)[^\n]*\n)",
+         lambda m: m.group(1) + "\t\tuint32\t\tm_nBotOwner;\t// @TAG: the bot that fired it (BotMgr_OwnerId), 0 = no bot\n"),
+    ])
+    patch("ObjectDLL/Projectile.cpp", [
+        ("include", r'^(#include "Projectile\.h"[^\n]*\n)', lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        ("shotownerinit", r"^(\tm_pWeapon\t+= LTNULL;\n)", lambda m: m.group(1) + "\tm_nBotOwner\t\t\t\t= 0; // @TAG\n"),
+        ("shotownerset", r"^(\tm_hFiredFrom\t+= info\.hFiredFrom;\n)(?=\tm_nWeaponId\t)",
+         lambda m: m.group(1) + "\tm_nBotOwner\t\t\t= BotMgr_OwnerId(m_hFiredFrom); // @TAG\n"),
+        ("shotownerforced", r"^(\tm_hFiredFrom\t+= info\.hFiredFrom;\n)(?=\tm_fDamageMultiplier )",
+         lambda m: m.group(1) + "\tm_nBotOwner\t\t\t= BotMgr_OwnerId(m_hFiredFrom); // @TAG\n"),
+        ("shotownerhit", r"^(\tDamageStruct damage;\n)(?=\n(?:#ifdef [^#]*#endif\n)?\tdamage\.hDamager = hDamager;\n)",
+         lambda m: "\tBotShotOwner botOwner(m_hFiredFrom, m_nBotOwner); // @TAG: the bot that fired it is dead: still its hit\n" + m.group(1)),
+        ("shotownerblast", r"^(\t\texplosion_struct\.hFiredFrom = m_hFiredFrom;\n)",
+         lambda m: m.group(1) + "\t\tBotShotOwner botOwner(m_hFiredFrom, m_nBotOwner); // @TAG: the same for its blast\n"),
+    ])
+    patch("ObjectDLL/PredDisk.cpp", [
+        ("shotownerdisc", r"^(\t\t)(damage\.DoDamage\(this, hObj\);\n)",
+         lambda m: "\t\tBotShotOwner botOwner(m_hFiredFrom, m_nBotOwner); // @TAG: the bot that threw it is dead: still its hit\n" + m.group(0)),
+    ])
+
+    # server.dll walks an object list while a world model that turns pushes, and a pushed character's weapon can leave that list
+    # under it: the whole server crashed or hung (dm_gangwar2). So PushGuard_Before (bots/PushGuard.cpp) before every RotateObject
+    # of a world model. MoveObject needs none: there the engine collects the objects first and pushes them after the walk.
+    print("RotatingDoor.cpp, KeyFramer.cpp (a push must not crash the server)")
+    patch("ObjectDLL/RotatingDoor.cpp", [
+        ("include", r'^(#include "RotatingDoor\.h"[^\n]*\n)', lambda m: m.group(1) + '#include "PushGuard.h" // @TAG\n'),
+    ] + [
+        (name, r"^(void RotatingDoor::" + func + r"\(\)\n\{\n(?:(?!\}).*\n)*?)(\tg_pServerDE->RotateObject\(m_hObject, &rRot\);)",
+         lambda m: m.group(1) + "\tPushGuard_Before(m_hObject); // @TAG: a push must not crash the server\n" + m.group(2))
+        for name, func in (("pushopening", "Opening"), ("pushclosing", "Closing"))
+    ])
+    patch("ObjectDLL/KeyFramer.cpp", [
+        ("include", r'^(#include "KeyFramer\.h"[^\n]*\n)', lambda m: m.group(1) + '#include "PushGuard.h" // @TAG\n'),
+        ("pushrotate", r"^([ \t]+)(g_pLTServer->RotateObject\(pLink->m_hObject, &rRot1\);\n)",
+         lambda m: m.group(1) + "PushGuard_Before(pLink->m_hObject); // @TAG: a push must not crash the server\n" + m.group(1) + m.group(2)),
+    ])
+
+    print("AIActionMisc.cpp (a Predalien bot jumps crouched onto a ledge too low for it to stand on)")
+    patch("ObjectDLL/AIActionMisc.cpp", [
+        ("lowjump",
+         r"^(void AIActionJumpTo::Start\(\)\n\{\n\tm_bDone = LTFALSE;\n)",
+         lambda m: m.group(1) + "\tBotMgr_LowJump(GetAIPtr(), m_vDest, true); // @TAG: crouched, as a player with the crouch key down\n"),
+        ("lowjump2",
+         r"^(void AIActionJumpTo::Update\(\)\n\{\n(?:.*\n)*?)(\t\tGetAIPtr\(\)->StandUp\(\);\n)",
+         lambda m: m.group(1) + "\t\tif( !BotMgr_LowJump(GetAIPtr(), m_vDest, false) ) // @TAG\n\t" + m.group(2)),
+    ])
+
+    print("AIActionMisc.cpp (a bot holds on to the wall its glide ends at)")
+    patch("ObjectDLL/AIActionMisc.cpp", [
+        ("glidehold",
+         r"^(void AIActionWWJumpTo::Start\(\)\n\{\n\tm_bDone = LTFALSE;\n)",
+         lambda m: m.group(1) + "\tif( BotMgr_GlideHold(GetAIPtr()) ) // @TAG: with the wall-walk key down, as UpdateWWCorrection\n\t\tGetAIPtr()->WallWalk();\n"),
+        ("glidehold2",
+         r"^(void AIActionWWJumpTo::Update\(\)\n\{\n)",
+         lambda m: m.group(1) + "\tif( BotMgr_GlideHold(GetAIPtr()) ) // @TAG\n\t\tGetAIPtr()->WallWalk();\n"),
     ])
 
     print("AIActionMisc.cpp (a Predator bot's melee reach)")
@@ -1546,6 +1832,49 @@ def main():
         ("botsfx", r"^(\t\tvirtual void\tForceCloakOff\(LTBOOL bDelay=LTFALSE\);\n)",
          lambda m: m.group(1) + "\t\t// @TAG: BotMgr rewrites a new bot's FX message once its scoreboard row exists\n"
                    "\t\tvoid\t\t\tBotCreateSFX()\t\t\t\t{ CreateSpecialFX(); }\n"),
+    ])
+
+    print("AI.cpp, Character.cpp, PredDisk (reaction time, cloak cost, unlocked disc)")
+    patch("ObjectDLL/AI.cpp", [
+        ("botfirereact", r"^(\t// Idle \"action\" is used to force an interrupt\.  No class is actually instantiated\.\n)",
+         lambda m: "\t// @TAG: a bot that still reacts to a new target holds its weapon on it (bots.cfg firereact)\n"
+                   "\tif( eAction == ACTION_FIREWEAPON && BotMgr_IsBot(m_hObject) && !BotMgr_FireAction(m_hObject) )\n"
+                   "\t\teAction = ACTION_AIM;\n\n" + m.group(1)),
+    ])
+    patch("ObjectDLL/AI.h", [
+        ("botfullyaimed", r"^(\t\tAIAction \* SetNextAction\(ActionType eAction\);\n)",
+         lambda m: m.group(1) + "\t\tbool BotFullyAimed() const { return m_bFullyAimed ? true : false; } // @TAG\n"),
+    ])
+    def cost(name, before):
+        return (name, r"^(" + before + r"[^\n]*)\(uint32\)g_cvarCloakInitialCost\.GetFloat\(\)([^\n]*\n)",
+                lambda m: m.group(1) + "(uint32)BotMgr_CloakCost(g_cvarCloakInitialCost.GetFloat())"
+                          + m.group(2).rstrip("\n") + " // @TAG: bots.cfg cloakcost\n")
+    patch("ObjectDLL/Character.cpp", [
+        cost("cloakcost1", r"\t\t\tif\( GetPredatorEnergy\(\)"), cost("cloakcost2", r"\t\t\t\tDecrementPredatorEnergy\("),
+        cost("cloakcost3", r"\t\t\tif\( GetPredatorEnergy\(\)"), cost("cloakcost4", r"\t\t\t\tDecrementPredatorEnergy\("),
+    ])
+    patch("ObjectDLL/PredDisk.h", [
+        ("discfreeinit", r"^(\t\t\tm_nBounceCount\t= 0;\n)",
+         lambda m: m.group(1) + "\t\t\tm_fSpeedMul\t\t= 1.0f;\t// @TAG\n"),
+        ("discfreevar", r"^(\t\tuint8\t\tm_nBounceCount;\n)",
+         lambda m: m.group(1) + "\t\tLTFLOAT\t\tm_fSpeedMul;\t// @TAG: bots.cfg discspeedfree, until the disc homes on something\n"),
+    ])
+    patch("ObjectDLL/PredDisk.cpp", [
+        ("discfree", r"^\tg_pLTServer->SetVelocity\(m_hObject, &\(info\.vPath \* g_vtDiskSpeed\.GetFloat\(\)\)\);\n",
+         lambda m: "\t// @TAG: a disc thrown without a lock (bots.cfg discspeedfree)\n"
+                   "\tm_fSpeedMul = info.hTestObj ? 1.0f : BotMgr_DiscSpeedFree();\n"
+                   "\tg_pLTServer->SetVelocity(m_hObject, &(info.vPath * (g_vtDiskSpeed.GetFloat() * m_fSpeedMul)));\n"),
+        ("discfreecap", r"^\tif\(fVel > g_vtDiskSpeed\.GetFloat\(\) \* g_vtDiskSpeed\.GetFloat\(\)\)\n"
+                        r"(\t\{\n\t\tvVel\.Norm\(\);\n\t\tvVel \*= )g_vtDiskSpeed\.GetFloat\(\);\n",
+         lambda m: "\t// @TAG: the cap follows; a disc that homes (back to its owner, too) has the game's speed\n"
+                   "\tif(m_hTarget.GetHOBJECT())\n\t\tm_fSpeedMul = 1.0f;\n"
+                   "\tconst LTFLOAT fMaxSpeed = g_vtDiskSpeed.GetFloat() * m_fSpeedMul;\n"
+                   "\tif(fVel > fMaxSpeed * fMaxSpeed)\n" + m.group(1) + "fMaxSpeed;\n"),
+    ])
+    patch("ObjectDLL/AIUtils.cpp", [
+        ("discleadinc", r'^(#include "MsgIDs\.h"\n)', lambda m: m.group(1) + '#include "BotMgr.h" // @TAG\n'),
+        ("disclead", r"\(fDiskSpeed > 1\.0f \? fDiskSpeed : 900\.0f\)\n",
+         lambda m: "(fDiskSpeed > 1.0f ? fDiskSpeed : 900.0f) * BotMgr_DiscLeadSpeed(ai.m_hObject) // @TAG\n"),
     ])
 
 

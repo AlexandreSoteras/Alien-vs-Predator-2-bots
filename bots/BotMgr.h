@@ -24,11 +24,20 @@ struct DamageStruct;
 namespace avp2bots { class BotNav; }
 
 void BotMgr_PreStartWorld();
+// The server app's first world load, on its window thread while its update thread runs the server (see BotMgr.cpp)
+void BotMgr_FirstLoad(bool bLoading);
+void BotMgr_FirstLoadGate();
+// CharacterMovement::UpdateContainerPhysics: false for a bot's second movement update in the same tick
+bool BotMgr_CurrentOnce(HOBJECT hChar, LTFLOAT fTime);
 void BotMgr_PostStartWorld();
 void BotMgr_Update();
 
 // The loaded waypoint graph, or 0 when the current map has none.
 avp2bots::BotNav* BotMgr_GetNav();
+// Multiplayer map with a .nav: the map's leftover single-player AIVolumes are not loaded (CAIVolumeMgr::Init)
+bool BotMgr_IgnoreAIVolumes();
+// (hook bottouch, Trigger::ObjectTouch) a bot sets off this player trigger: it opens a door of the graph, or teleports
+bool BotMgr_MayTouchTrigger(HOBJECT hTrigger, HOBJECT hBot);
 
 // Appends a timestamped line to avp2bots_bots.log (when logging is on).
 void BotMgr_Log(const char* fmt, ...);
@@ -39,7 +48,9 @@ bool BotMgr_Debug();
 int BotMgr_BotInfo(HOBJECT hObj, const char** display, int* species, int* slot);
 int BotMgr_BotCount();
 HOBJECT BotMgr_BotObject(int i);
+bool BotMgr_PropGo(HOBJECT hSelf, HOBJECT hObstacle);   // may walk on past this prop or player (hook 'propgo')
 bool BotMgr_IsBot(HOBJECT hObj);  // one of our bots (alive)
+bool BotMgr_VolumeHurts(HOBJECT hObj);  // a volume that hurts only players hurts this one, too (a bot; hook volplayers)
 
 // Pickups: a PlayerOnly pickup a bot may take as a player would (Marine bots: health and armor).
 bool BotMgr_CanTakePickup(HOBJECT hObj, const char* szMessage);
@@ -48,6 +59,9 @@ bool BotMgr_PickupGoal(CAI* pAI, LTVector* pDest);
 // Survivor (bots.cfg 'survgroup', 'survhunt'; used by BotRoam): true with *pHoldUntil > 0 = stand with the group until then;
 // true with *pHoldUntil == 0 = go to *pDest (a survivor regrouping, a mutant going where a survivor was heard).
 bool BotMgr_SurvivorDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil);
+// Evac objectives (bots.cfg evactask): a bot holding at a lock, panel or switch works on it while it faces it; true = it must
+// turn toward *pDir first.
+bool BotMgr_TaskLook(CAI* pAI, LTVector* pDir);
 // Ammunition like players (bots.cfg ammopickups): may this bot open an ammo box (HumanOnly box: Marines, else
 // Predators; AmmoBox::SetupOpenState); one of the box's pickup messages for a bot that opened it (BotMgr counts the
 // pools it uses); a PlayerOnly ammo pickup (spears stuck in walls) a bot takes: true = counted, the pickup goes.
@@ -70,6 +84,7 @@ bool BotMgr_FeedGoal(CAI* pAI, LTVector* pDest, HOBJECT* phBody);
 int BotMgr_Feed(CAI* pAI, HOBJECT hBody, bool walkDone);
 void BotMgr_FeedEnd(CAI* pAI, bool unreachable = false);
 // Debug log of damage dealt and taken by bots (DMG, DMGIN); nType is the DamageType.
+bool BotMgr_DoorCrushIgnored(HOBJECT hVictim, HOBJECT hDoor);   // hook 'doorcrush'
 void BotMgr_OnDamage(HOBJECT hVictim, HOBJECT hDamager, LTFLOAT fDamage, int nType);
 // A bot is about to fire: Predator energy (false = no shot), shoulder cannon charge level, SHOT line in debug.
 bool BotMgr_OnFire(HOBJECT hShooter);
@@ -116,6 +131,13 @@ bool BotMgr_HurtSwitch(HOBJECT hAI);
 HOBJECT BotMgr_HurtTarget(CAI* pAI, LTVector* pPos);
 // bots.cfg spawnwatch (hook 'botspawnwatch'): true when a bot's sight must pass over hChar (spawn-protected).
 bool BotMgr_SpawnWatch(HOBJECT hAI, HOBJECT hChar);
+// a waypoint to roam to, checked with a directed search (bots.cfg roamcheck), out of sight of an enemy just passed over
+int BotMgr_RoamPick(CAI* pAI, int from, int allowLadders, bool allowClimb);
+bool BotMgr_RoamReach(CAI* pAI, int to);
+// bots.cfg acidout: the waypoint of the liquid that hurts it is in, or -1; the ordinary waypoint its way out of there leads to, or -1
+int BotMgr_AcidNode(CAI* pAI);
+int BotMgr_AcidExit(CAI* pAI);
+void BotMgr_RoamRule(CAI* pAI, const char* rule);
 // May a bot fire at a cloaked target it does not fully see yet (AttackGoal::FireOnTarget)?
 bool BotMgr_CanShootCloaked(HOBJECT hAI, HOBJECT hTarget);
 // sight rate multiplier of a bot for a cloaked Predator (players' eyes); < 0 = keep the AI's own rule
@@ -138,6 +160,13 @@ LTFLOAT BotMgr_DamageScale();  // bots.cfg 'damage': bots' weapon damage relativ
 LTFLOAT BotMgr_BurstLead();
 // False once a burst's target has been out of sight 0.3 s: the burst ends (hook 'botburstsight'; bots.cfg burstsight).
 bool BotMgr_BurstSighted(HOBJECT hAI);
+// bots.cfg firereact (hook 'botfirereact', CAI::SetNextAction): false while a bot still reacts to a new target: it aims.
+bool BotMgr_FireAction(HOBJECT hAI);
+// bots.cfg cloakcost (hook 'cloakcost'): the energy to switch the cloak on, players' too.
+LTFLOAT BotMgr_CloakCost(LTFLOAT fStock);
+// bots.cfg discspeedfree: the speed factor of a disc thrown without a lock (hook 'discfree'), and for a bot's lead.
+LTFLOAT BotMgr_DiscSpeedFree();
+LTFLOAT BotMgr_DiscLeadSpeed(HOBJECT hAI);
 // a bot in a fire action without a target for 1.5 s: the action ends (hook botfirestale)
 bool BotMgr_FireStale(HOBJECT hAI);
 // A player's client claims a vector-weapon hit on hTarget, which it saw at vTargetPos (MID_WEAPON_HIT): true when
@@ -159,6 +188,7 @@ void BotMgr_PounceStarted(CAI* pAI);
 // pounceflight): true when BotMgr moved it this frame (the AI's own arc is skipped).
 class CharacterMovement;
 bool BotMgr_PounceFlight(CharacterMovement* pMovement);
+bool BotMgr_NoLadder(HOBJECT hChar);
 // Travel pounce (bots.cfg travelpounce): an alien bot running along its path pounces ahead over open ground, as
 // players cross maps. BotMgr_TravelPounce (hook 'travelpounce', CAIStrategyFollowPath::UpdateMoveTo) decides and sets
 // the pounce action, dropping the waypoints flown over (true: the caller drops the current one too);
@@ -192,8 +222,29 @@ bool BotMgr_TakeRepath(CAI* pAI);
 bool BotMgr_TakeFightRepath(CAI* pAI);
 // bots.cfg reachlevel (hooks reachlevel*): a bot's move point this far above it is not reached from under it
 bool BotMgr_DestAbove(CAI* pAI, const LTVector& vDest);
+// bots.cfg lifts (hook lifthold, CAIStrategyMove::UpdateMoveTo): true while a bot waits for a lift or rides it
+bool BotMgr_LiftHold(CAI* pAI, const LTVector& vDest);
+bool BotMgr_TurnsBack(CAI* pAI, const LTVector& vDest, const LTVector& vNext);
+// bots.cfg pointheld (hook pointheld, CAIStrategyMove::UpdateMoveTo): held a few units short of its point by its own width: reached
+bool BotMgr_PointHeld(CAI* pAI, const LTVector& vDest);
 // bots.cfg popwalk (hook popwalk): a bot's move-to "pop" (within AIPopDist) stopped short walks the rest; sets vStartDir
 bool BotMgr_PopShort(CAI* pAI, const LTVector& vDest, LTVector& vStartDir);
+// bots.cfg glidestop (hooks jumpstop, clipstop): a bot's jump or climb glide ends without the speed of its last step
+bool BotMgr_GlideStop(HOBJECT hObj);
+bool BotMgr_ClipWet(HOBJECT hObj, bool bWet);   // AI.cpp, the end of a glide (CharacterMovementState_AIClip)
+// bots.cfg wallturn (hook wallplain, CharacterMovementState_WallWalking): the engine does not turn this bot for now
+bool BotMgr_WallPlain(HOBJECT hObj);
+// bots.cfg wallhold (hook wallhold, CharacterMovement::UpdateStandingOn): a wall-walking bot had the wall under its feet in the last 0.2 s
+bool BotMgr_WallHeld(HOBJECT hObj);
+// bots.cfg floorsnap (hook floorsnap, CharacterMovement::SetObjectDims): may a character that changed its size be put on the floor under it?
+bool BotMgr_FloorSnap(HOBJECT hObj, float fOldHalf);
+// bots.cfg lowjump (hooks lowjump, lowjump2, AIActionJumpTo): a jump onto a ledge too low for the bot to stand on: crouched from
+// its start (vDest: where its middle goes) to the landing
+bool BotMgr_LowJump(CAI* pAI, LTVector& vDest, bool bStart);
+// bots.cfg glidehold (hook glidehold, AIActionWWJumpTo): a bot's glide ends with the wall-walk key down
+bool BotMgr_GlideHold(CAI* pAI);
+// (hook glidedims, CharacterMovementState_AIClip) and in the wall walker's size from the start
+bool BotMgr_GlideDims(HOBJECT hObj);
 // debug: which way BotRoamGoal::Update went (shown on the MOVE line)
 void BotMgr_RoamTrace(CAI* pAI, int branch);
 // AI side steps and step backs (dodge, backoff) on maps without AIVolumes: clear way and floor there.
@@ -223,6 +274,8 @@ int BotMgr_CbHide(CAI* pAI, bool following, bool pathDone, LTVector* pDest);
 void BotMgr_CbHideFailed(CAI* pAI);
 // The class may wall-walk (CharacterButes CanWallWalk; a chestburster cannot) and bots.cfg 'wallwalk' is on.
 bool BotMgr_CanWallWalk(CAI* pAI);
+// Half the width a bot's paths need (BotNav::SetAgentWidth): an adult Alien's, 0 for the others and with widebody 0
+float BotMgr_AgentWidth(CAI* pAI);
 
 // Friendly-fire rule for bots: true when friendly fire is off and this damage is between a bot and a
 // teammate (same species in team games), which the game only filters between two players.
@@ -259,6 +312,11 @@ struct CharFireInfo;
 void BotMgr_HeardShot(CCharacter* pShooter, const CharFireInfo& info);
 // a heard fight to go to (BotRoam picks it as its next destination)
 bool BotMgr_ShotDest(CAI* pAI, LTVector* pDest);
+// bots.cfg meet: on a sparse map, a place near where an enemy is about (a player first), for BotRoam's next trip;
+// MeetStale: nobody is about there any more, choose again
+bool BotMgr_MeetDest(CAI* pAI, LTVector* pDest);
+bool BotMgr_MeetStale(CAI* pAI);
+bool BotMgr_MeetDrop(CAI* pAI);   // it goes somewhere else (true: nowhere, the test aid meetdummy 2)
 bool BotMgr_HearImpacts();   // bots.cfg 'nearmiss': an enemy's shot passing close alerts a bot (hook 'nearmiss')
 struct CharImpactInfo;
 void BotMgr_HeardImpact(CCharacter* pShooter, const CharImpactInfo& info);
@@ -277,6 +335,21 @@ bool BotMgr_GlanceFollow(CAI* pAI, bool bFootstep);
 // A player (hVictim) died and hKiller is a bot: scores the kill for the bot's side (when 'score' is on) and
 // returns true so the game does not count it as the player's suicide. False when hKiller is not a bot.
 bool BotMgr_PlayerKilledByBot(HCLIENT hVictim, HOBJECT hKiller);
+
+// The kill of a bot that is dead itself (bots.cfg ghostkills). A player's object outlives his death, so his rocket in the
+// air, his fire and a blow traded with his killer stay his; a bot's object goes when it dies. A shot therefore keeps its
+// bot's id (hooks 'shotowner...', CProjectile::m_nBotOwner: 0 = no bot's) and names it while it does its damage
+// (BotShotOwner, only when the shooter's object is gone). PlayerKilledByGone (hook 'botkillgone'): as PlayerKilledByBot.
+// GoneKiller: that bot, for the KILL event of a victim that is dying now (id = its slot).
+uint32 BotMgr_OwnerId(HOBJECT hShooter);
+struct BotShotOwner
+{
+    BotShotOwner(HOBJECT hShooter, uint32 nOwner);
+    ~BotShotOwner();
+    uint32 m_nBefore;
+};
+bool BotMgr_PlayerKilledByGone(HCLIENT hVictim, HOBJECT hPlayer, HOBJECT hKiller, int nType);
+bool BotMgr_GoneKiller(HOBJECT hVictim, const char** ppDisplay, int* pRace, int* pSlot);
 
 // Scoreboard rows for bots ('scoreboard' option): MultiplayerMgr::SendGameInfo adds this many bot rows
 // (at most maxRows) to a joining player's client list, then writes them in the same format as clients.
@@ -320,11 +393,27 @@ bool BotMgr_HurtBreak(CAI* pAI);
 bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse);
 // A bot reaching a waypoint its path goes on from keeps its speed instead of stopping (hook pathflow, bots.cfg pathflow)
 bool BotMgr_PathFlow(CAI* pAI);
+// While it lives, the graph's searches (Nearest, FindPath, the random picks) also take the low passages this character fits
+// in (.nav 'ln' / 'lw' lines, bots.cfg lowways); without it they know nothing of them.
+struct BotLowScope
+{
+    explicit BotLowScope(CAI* pAI);
+    ~BotLowScope();
+private:
+    float m_was[5];
+};
+// A wall-walk move to vDest is a step of a Predalien bot's crouched way through a low passage (bots.cfg crawlreach)
+bool BotMgr_CrawlStep(CAI* pAI, const LTVector& vDest);
 // A bot's model lacks a single-player animation the AI asks for: the same weapon's nearest one (hook botanimsub,
 // bots.cfg animfix). Writes it to out and returns true when there is one to try (in and out may be the same buffer).
+// The players' tracker set for a Marine, Corporate or Predator bot that moves crouched (hook botcrouchset): the AI's styles
+// have none. 0 = not one of these
+const char* BotMgr_CrouchSet(HOBJECT hObj, const char* weapon, const char* action);
 bool BotMgr_AnimSubstitute(HOBJECT hObj, const char* in, char* out, int outSize);
 // a bot's current weapon pointer was not its weapon attachment's any more (hook 'botweaponsync'): logged
 void BotMgr_WeaponSync(HOBJECT hObj, bool hasWeapon);
+// an AI's character set changes while it holds a weapon (hook 'npckeepattach'): logged
+void BotMgr_NpcGrown(HOBJECT hObj, int nSet);
 // bots.cfg stunlike: a stunned bot plays the players' Stunned action (hook 'botstunanim') and turns at a stunned
 // player's rate (hook 'botstunturn': the turn rate multiplier, 1 when not stunned)
 bool BotMgr_StunAnim(HOBJECT hObj);

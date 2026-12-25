@@ -67,7 +67,7 @@ The bots try to play like people do:
 - their kills count on the scores like players' kills;
 - the server can keep a number of players topped up with bots (`fill`), balancing the teams.
 
-Each of these behaviours can be switched off in `botnav\bots.cfg`. Navigation is generated automatically from the stock map files: no hand-placed waypoints. Bots play on the 27 stock Deathmatch maps (used by Deathmatch, Team Deathmatch, Hunt and Survivor) and on the Evac maps evac_verloc, evac_colony, evac_fury151, evac_gauntlet and evac_auriga; there are no bots in Overrun.
+Each of these behaviours can be switched off in `botnav\bots.cfg`. Navigation is generated automatically from the stock map files: no hand-placed waypoints. Bots play on the 27 stock Deathmatch maps (used by Deathmatch, Team Deathmatch, Hunt and Survivor) and on the Evac maps evac_verloc, evac_colony, evac_fury151, evac_gauntlet and evac_auriga; Overrun is off by default (`overrun`), and its maps need their own `.nav` files.
 
 ## Documentation
 

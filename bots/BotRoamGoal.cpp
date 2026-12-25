@@ -158,21 +158,50 @@ void BotRoamGoal::Update()
     }
 
     // a drop on the path turned out not to exist (BotMgr's FAKEDROP): a new destination, by another way
-    if (!m_Follow.IsSet() || m_Follow.IsDone() || now > m_fGiveUpTime || BotMgr_TakeRepath(GetAIPtr()))
+    // (the old path is dropped at once: its lift stops and ways out of the water are gone, and the new place may have to
+    // wait for the retry time)
+    if (BotMgr_TakeRepath(GetAIPtr()))
+        m_Follow.Clear();
+    // the place it goes to because an enemy was about there: everybody has left it (bots.cfg meet)
+    else if (m_Follow.IsSet() && !m_Follow.IsDone() && BotMgr_MeetStale(GetAIPtr()))
+    {
+        m_Follow.Clear();
+        m_fRetryTime = 0.0f;
+    }
+    if (!m_Follow.IsSet() || m_Follow.IsDone() || now > m_fGiveUpTime)
     {
         BotMgr_RoamTrace(GetAIPtr(), !m_Follow.IsSet() ? 5 : m_Follow.IsDone() ? 6 : now > m_fGiveUpTime ? 7 : 8);
         if (now >= m_fRetryTime)
             PickDestination();
+        // at a lock or a panel on the way to the evac zone (bots.cfg evactask): face it and work on it
+        LTVector look;
+        if (!m_Follow.IsSet() && BotMgr_TaskLook(GetAIPtr(), &look))
+        {
+            const AIActionTurnTo* turning = dynamic_cast<const AIActionTurnTo*>(GetAIPtr()->GetCurrentAction());
+            look.y = 0.0f;
+            if ((!turning || turning->IsDone()) && look.Mag() > 1.0f)
+                if (AIActionTurnTo* turn = dynamic_cast<AIActionTurnTo*>(GetAIPtr()->SetNextAction(CAI::ACTION_TURNTO)))
+                    turn->Init(look);
+        }
         return;
     }
     BotMgr_RoamTrace(GetAIPtr(), 1);
     m_Follow.Update();
 }
 
+// (always true: written in front of m_Follow.Set)
+static bool Rule(CAI* pAI, const char* rule)
+{
+    BotMgr_RoamRule(pAI, rule);
+    return true;
+}
+
 void BotRoamGoal::PickDestination()
 {
     const LTFLOAT now = g_pLTServer->GetTime();
     m_fRetryTime = now + 1.0f;
+    if (BotMgr_MeetDrop(GetAIPtr()))
+        return;   // (test aid)
 
     BotNav* nav = BotMgr_GetNav();
     if (!nav || !nav->IsLoaded())
@@ -183,7 +212,7 @@ void BotRoamGoal::PickDestination()
 
     // a chestburster keeps away from the fight while it grows (cbhide)
     LTVector hide;
-    if (BotMgr_HideDest(GetAIPtr(), &hide) && m_Follow.Set(hide))
+    if (BotMgr_HideDest(GetAIPtr(), &hide) && Rule(GetAIPtr(), "hide") && m_Follow.Set(hide))
     {
         m_fGiveUpTime = now + 10.0f + (hide - p).Mag() / 150.0f;
         return;
@@ -191,7 +220,7 @@ void BotRoamGoal::PickDestination()
 
     // a Predalien leaving a fight it would lose (bots.cfg pounceaway)
     LTVector away;
-    if (BotMgr_RetreatDest(GetAIPtr(), &away) && m_Follow.Set(away))
+    if (BotMgr_RetreatDest(GetAIPtr(), &away) && Rule(GetAIPtr(), "retreat") && m_Follow.Set(away))
     {
         m_fGiveUpTime = now + 10.0f + (away - p).Mag() / 150.0f;
         return;
@@ -203,6 +232,7 @@ void BotRoamGoal::PickDestination()
     if (BotMgr_FeedGoal(GetAIPtr(), &body, &hBody))
     {
         LTVector dest(body.x, body.y + dims.y, body.z);
+        Rule(GetAIPtr(), "body");
         if (m_Follow.Set(dest))
         {
             m_hFeed = hBody;
@@ -224,7 +254,7 @@ void BotRoamGoal::PickDestination()
             GetAIPtr()->SetNextAction(CAI::ACTION_IDLE);
             return;
         }
-        if (m_Follow.Set(survDest))
+        if (Rule(GetAIPtr(), "surv") && m_Follow.Set(survDest))
         {
             m_fGiveUpTime = now + 10.0f + (survDest - p).Mag() / 150.0f;
             return;
@@ -235,7 +265,7 @@ void BotRoamGoal::PickDestination()
     LTVector wall;
     if (BotMgr_AmbushPick(GetAIPtr(), &wall))
     {
-        if (m_Follow.Set(wall))
+        if (Rule(GetAIPtr(), "ambush") && m_Follow.Set(wall))
         {
             m_fGiveUpTime = now + 10.0f + (wall - p).Mag() / 150.0f;
             return;
@@ -248,6 +278,7 @@ void BotRoamGoal::PickDestination()
     if (BotMgr_PickupGoal(GetAIPtr(), &pickup))
     {
         LTVector dest(pickup.x, pickup.y + dims.y, pickup.z);
+        Rule(GetAIPtr(), "pickup");
         if (m_Follow.Set(dest))
         {
             if (BotMgr_Debug())
@@ -270,7 +301,7 @@ void BotRoamGoal::PickDestination()
 
     // a fight heard (bots.cfg hearshots): go there, as a player runs to gunfire
     LTVector shot;
-    if (BotMgr_ShotDest(GetAIPtr(), &shot) && m_Follow.Set(shot))
+    if (BotMgr_ShotDest(GetAIPtr(), &shot) && Rule(GetAIPtr(), "shot") && m_Follow.Set(shot))
     {
         m_fGiveUpTime = now + 10.0f + (shot - p).Mag() / 150.0f;
         if (BotMgr_Debug())
@@ -282,26 +313,49 @@ void BotRoamGoal::PickDestination()
         return;
     }
 
+    // a sparse map: to where an enemy is about, as players go towards the others (bots.cfg meet)
+    LTVector meet;
+    if (BotMgr_MeetDest(GetAIPtr(), &meet) && Rule(GetAIPtr(), "meet") && m_Follow.Set(meet))
+    {
+        m_vLastDest = meet;
+        m_bHasLastDest = true;
+        m_fGiveUpTime = now + 10.0f + (meet - p).Mag() / 150.0f;
+        return;
+    }
+    BotMgr_MeetDrop(GetAIPtr());
+
+    BotLowScope lowScope(GetAIPtr());
     int from = nav->Nearest(Vec3(p.x, p.y - dims.y, p.z));
+    const int wayOut = BotMgr_AcidExit(GetAIPtr());   // (from where it gets out of a liquid that hurts)
+    if (wayOut >= 0)
+        from = wayOut;
     for (int attempt = 0; attempt < 4; ++attempt)
     {
         // Aliens do not climb ladders but climb walls: pick places they can reach that way
         const CharacterButes* cb = GetAIPtr()->GetButes();
         const bool alien = cb && cb->m_eCharacterClass == ALIEN;
-        int to = nav->RandomReachable(from, GetRandom(0.0f, 1.0f), alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr()));
+        nav->SetAgentWidth(BotMgr_AgentWidth(GetAIPtr()));
+        int to = BotMgr_RoamPick(GetAIPtr(), from, alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr()));
         // in a small pocket left by drops only (a component of its own: dm_aizin's spawn ledge at 1296 160 -1328,
         // three waypoints, a Marine paced them until removed at every map start), a place in the main area instead;
         // the path goes down the drop
-        if (nav->ComponentSize(from, alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr())) < 40)
+        // (unless BotMgr_RoamPick has chosen one outside already: bots.cfg roamout)
+        if (to < 0 || (nav->ComponentSize(from, alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr())) < 40 &&
+                       nav->SameArea(from, to, alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr()))) ||
+            // (or in a start room with a lift out: UMP3 fu_zman's sixteen)
+            (attempt < 2 && nav->RoomWithLift(from, alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr()))))
         {
-            const int inMain = nav->RandomInLargest(GetRandom(0.0f, 1.0f), alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr()));
-            if (inMain >= 0)
+            // (the largest area it can get to: on ras_odsurvival the largest of the map is outside the base's walls)
+            const int inMain = nav->RandomAhead(from, GetRandom(0.0f, 1.0f), alien ? 0 : -1, alien && BotMgr_CanWallWalk(GetAIPtr()));
+            if (inMain >= 0 && (to < 0 || BotMgr_RoamReach(GetAIPtr(), inMain)))
                 to = inMain;
         }
+        nav->SetAgentWidth(0.0f);
         if (to < 0)
             return;
         const Vec3& d = nav->Node(to).pos;
         LTVector dest(d.x, d.y + dims.y, d.z);
+        Rule(GetAIPtr(), "place");
         LTBOOL ok = m_Follow.Set(dest);
         char who[64] = "";
         g_pLTServer->GetObjectName(GetAIPtr()->m_hObject, who, sizeof(who));

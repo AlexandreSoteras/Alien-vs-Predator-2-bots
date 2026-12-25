@@ -65,7 +65,7 @@ def main():
         for f in ("avp2bots_bots.log.1",):
             if os.path.exists(os.path.join(d, f)):
                 os.remove(os.path.join(d, f))
-        p = subprocess.Popen([os.path.join(d, "AvP2Serv.exe"), "-config", "farm"], cwd=d)
+        p = subprocess.Popen([os.path.join(d, "AvP2Serv.exe"), "-config", "farm"], cwd=d, env=farm.server_env(d), executable=farm.server_exe(d))
         servers.append(dict(gt=gt, k=k, d=d, port=port, p=p, samples=[]))
         print(f"[{time.strftime('%H:%M:%S')}] {gt}: port {port}, pid {p.pid}, {len(maps)} maps x {a.maptime} min", flush=True)
 

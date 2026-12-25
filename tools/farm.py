@@ -106,6 +106,45 @@ def setup(n, mapname, bots_cfg, lto, gametype="dm", ff=None, timelimit=120, life
     return d, port
 
 
+def server_exe(d):
+    """The program file a slot's server runs from: its own link of the game's."""
+    return os.path.join(d, "AvP2Serv.exe")
+
+
+def loaded_lto(pid):
+    """The object.lto a running server has loaded (None: not seen)."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    k, ps = c.WinDLL("kernel32"), c.WinDLL("psapi")
+    k.OpenProcess.restype = w.HANDLE
+    h, found = k.OpenProcess(0x0410, False, pid), None
+    if h:
+        mods, n = (w.HMODULE * 512)(), w.DWORD()
+        if ps.EnumProcessModulesEx(w.HANDLE(h), mods, c.sizeof(mods), c.byref(n), 3):
+            for i in range(min(512, n.value // c.sizeof(w.HMODULE))):
+                b = c.create_unicode_buffer(600)
+                ps.GetModuleFileNameExW(w.HANDLE(h), w.HMODULE(mods[i]), b, 600)
+                if b.value.lower().endswith("object.lto"):
+                    found = b.value
+        k.CloseHandle(w.HANDLE(h))
+    return found
+
+
+def check_lto(pid, d):
+    """Stops the whole run when a server plays another object.lto than its slot's."""
+    got = loaded_lto(pid)
+    if got and os.path.normcase(os.path.realpath(got)) != os.path.normcase(os.path.realpath(os.path.join(d, "botmod", "object.lto"))):
+        raise SystemExit(f"WRONG BUILD: server {pid} of {d} has loaded {got}")
+
+
+def server_env(d):
+    """The engine writes sres.dll to %TEMP% under one fixed name, then loads it: two servers that start at the same moment
+    spoil each other's copy ("Unable to load the game binaries", a box that waits for a click). So a TEMP per server."""
+    tmp = os.path.abspath(os.path.join(d, "tmp"))  # the server runs in another folder than this script
+    os.makedirs(tmp, exist_ok=True)
+    return dict(os.environ, TEMP=tmp, TMP=tmp)
+
+
 def query(port):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1.5)
@@ -192,11 +231,19 @@ def main():
         procs = []
         for k, (rep, m) in enumerate(batch):
             d, port = setup(a.slot_base + k, m, a.bots, a.lto, a.gametype, a.ff, a.timelimit, a.lifecycle)
-            p = subprocess.Popen([os.path.join(d, "AvP2Serv.exe"), "-config", "farm"], cwd=d)
+            p = subprocess.Popen([os.path.join(d, "AvP2Serv.exe"), "-config", "farm"], cwd=d, env=server_env(d), executable=server_exe(d))
             procs.append((rep, m, d, port, p))
             print(f"[{time.strftime('%H:%M:%S')}] start r{rep} {m} on port {port} (pid {p.pid})", flush=True)
         time.sleep(12)
         status = {(rep, m): query(port) for rep, m, d, port, p in procs}
+        for rep, m, d, port, p in procs:
+            if p.poll() is None:
+                try:
+                    check_lto(p.pid, d)
+                except SystemExit:
+                    for q in procs:
+                        q[4].kill()
+                    raise
         time.sleep(max(0, a.duration - 12))
         for rep, m, d, port, p in procs:
             out_dir = out_dirs[rep]

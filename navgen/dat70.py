@@ -500,7 +500,35 @@ class World:
         return True
 
 
+def _turn_model(m, euler):
+    """Turns a brush about its centre by its object's Rotation, as the engine does when it creates the object: the file
+    keeps the brush unturned. (DM_RFW_RIVEROUTPOST: a drop ship 2288 long stood turned by half a turn, DM_BW.AIRBASE: a
+    carrier by 162 degrees: bots pushed against what the graph did not know, and had no floor where there was room.)"""
+    x, y, z, w = euler_to_quat(*euler)
+    r = ((1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)),
+         (2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)),
+         (2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)))
+    c = m.translation
+
+    def turn(v):
+        return tuple(sum(k * a for k, a in zip(row, v)) for row in r)
+
+    m.points = [tuple(a + b for a, b in zip(turn([p - q for p, q in zip(v, c)]), c)) for v in m.points]
+    planes = []
+    for nx, ny, nz, dist in m.planes:
+        n = turn((nx, ny, nz))
+        planes.append(n + (dist - (nx * c[0] + ny * c[1] + nz * c[2]) + sum(a * b for a, b in zip(n, c)),))
+    m.planes = planes
+    if m.points:
+        m.min_box = tuple(min(p[k] for p in m.points) for k in range(3))
+        m.max_box = tuple(max(p[k] for p in m.points) for k in range(3))
+
+
 # ---------------------------------------------------------------- parsing ----
+
+def _at_centre(o, m) -> bool:
+    return o.pos is not None and all(abs(p - (a + b) / 2) <= 4.0 for p, a, b in zip(o.pos, m.min_box, m.max_box))
+
 
 def _read_world_tree_layout(r: _R):
     """WorldTree::LoadLayout: box, counts, then one bit per node (1 = subdivide in 4)."""
@@ -728,13 +756,23 @@ def parse(data: bytes, path: str = "") -> World:
         by_name.setdefault(m.name.lower(), m)
     for o in objects:
         m = by_name.get(o.name.lower()) if o.name else None
-        if m is not None and not m.is_main_world and m.object_index is None:
+        if m is None or m.is_main_world:
+            continue
+        # FIX twin: two objects of one name: the brush is the one's that stands at its centre (DM_BW.SALVAGE: Ladder8 is a
+        # solid TranslucentWorldModel, and a Ladder 950 units away has the name too: the graph walked through the brush)
+        if m.object_index is None or (_at_centre(o, m) and not _at_centre(objects[m.object_index], m)):
             m.object_class = o.cls
             m.object_index = o.index
 
-    return World(path, version, object_data_pos, render_data_pos, dummies, info, lm_grid,
-                 ext_min, ext_max, tb_min, tb_max, t_nodes, t_depth, models_pos, models,
-                 objects, warnings)
+    world = World(path, version, object_data_pos, render_data_pos, dummies, info, lm_grid,
+                  ext_min, ext_max, tb_min, tb_max, t_nodes, t_depth, models_pos, models,
+                  objects, warnings)
+    for m in models:
+        e = objects[m.object_index].euler if m.object_index is not None else None
+        # (the main world and terrain never turn; volumes, ladders and water work by their own boxes)
+        if e and any(abs(math.remainder(a, 2 * math.pi)) > 1e-3 for a in e) and world.model_kind(m) in ("brush", "door"):
+            _turn_model(m, e)
+    return world
 
 
 def load(path: str) -> World:

@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "BotMgr.h"
+#include "PushGuard.h"
 #include "BotNav.h"
 #include "MspClient.h"
 #include "ServerExt.h"    // server extension points (no-ops unless a server adds its own: ServerExtStub.cpp)
@@ -16,6 +17,7 @@
 #include "AISenseMgr.h"
 #include "CharacterMovement.h"
 #include "ContainerCodes.h"
+#include "VolumeBrush.h"
 #include "CharacterAnimation.h"
 #include "CharacterAnimationDefs.h"
 #include "AnimationButeMgr.h"
@@ -23,6 +25,8 @@
 #include "Destructible.h"
 #include "WeaponMgr.h"
 #include <typeinfo>
+#include <queue>
+#include <functional>
 #include "Character.h"
 #include "CharacterMgr.h"
 #include "GameServerShell.h"
@@ -31,10 +35,16 @@
 #include "PlayerObj.h"
 #include "MsgIDs.h"
 #include "Door.h"
+#include "RotatingDoor.h"
 #include "PickupObject.h"
 #include "Switch.h"
+#include "ParseUtils.h"
 #include "Breakable.h"
+#include "Explosion.h"
 #include "HackableWorldmodel.h"
+#include "HackableLock.h"
+#include "TorchableLock.h"
+#include "Trigger.h"
 #include "WorldModelDebris.h"
 #include "ServerUtilities.h"
 #include "Spawner.h"
@@ -84,6 +94,12 @@ enum BotSpecies { BOT_MARINE = 0, BOT_ALIEN, BOT_PREDATOR, BOT_CORPORATE, BOT_SP
 
 // Corporates are humans as Marines are (the players' IsHuman: same weapons, pickups, motion tracker, movement):
 // every Marine-only bot behaviour applies to both.
+// who a start point must suit (BotNav::IsBadSpawn)
+inline avp2bots::BotNav::SpawnKind SpawnKindOf(int s)
+{
+    return s == BOT_ALIEN ? avp2bots::BotNav::SPAWN_ALIEN : s == BOT_PREDATOR ? avp2bots::BotNav::SPAWN_PREDATOR
+                                                                             : avp2bots::BotNav::SPAWN_HUMAN;
+}
 inline bool HumanBot(BotSpecies s) { return s == BOT_MARINE || s == BOT_CORPORATE; }
 
 struct SpeciesDef
@@ -191,6 +207,30 @@ enum LegResult { LEG_OK = 0, LEG_WALL, LEG_FLOOR, LEG_GRAPH, LEG_CLIP, LEG_LOS, 
 
 // Combat movement (hook 'firemove': Marines and Predators strafe while they fire) and the alien zig-zag
 // (hook 'zigzag'): per-bot state, and statistics since the last status report (debug CMOVE line).
+// A bot's engagement with one target (ReactUpkeep): when it saw it, when it had turned onto it, its first shot.
+struct React
+{
+    HOBJECT target;        // compared only, never used as a live object
+    LTFLOAT seenAt;        // last time the target was in view
+    LTFLOAT visAt;         // in view since
+    LTFLOAT faceAt;        // the gun came onto it (0 = still turning)
+    LTFLOAT delay;         // this engagement's reaction time (bots.cfg firereact +- 25 %)
+    bool shotBack;         // the target had shot at the bot just before: it answers toward a shot it did not see leave
+    bool fired;            // the first shot is out
+    HOBJECT prev;          // the target before, which the bot was already firing at
+    LTFLOAT prevSeen;
+    HOBJECT spotted;       // a cloaked Predator the bot has seen move or fire
+    LTFLOAT spottedAt;
+    LTFLOAT heldLog;
+    React() { Reset(); }
+    void Reset()
+    {
+        target = prev = spotted = LTNULL;
+        seenAt = visAt = faceAt = delay = prevSeen = spottedAt = heldLog = 0.0f;
+        shotBack = fired = false;
+    }
+};
+
 struct CombatMove
 {
     bool moving;           // the action animation layer is ours (we set RunF/RunB last frame)
@@ -291,11 +331,15 @@ struct Bot
     int slot;              // 1..n within its species, unique among its bots (it names the bot)
     int classSlot;         // picks the class (ClassFor): the slot the bot was created with, kept when it changes species
     std::string name;      // current object name (unique per spawn)
+    std::string lastName;  // ... in its life before this one
+    uint32 uid;            // this bot, whatever its lives and its object (OwnerId)
     LTSmartLink hObj;
     bool alive;
     bool goalsSent;
     LTFLOAT respawnTime;   // when dead: time of the next spawn
     LTFLOAT spawnTime;
+    LTVector stillPos;     // where it stood first, until it has moved from there (leftStart)
+    bool leftStart;
     int deaths;
     int scoreSet;          // character set whose scoring class values this bot (its multiplayer class)
     // Predator energy, as a player's (the AI's own is unlimited: CAIPredator::GetPredatorEnergy returns 1000)
@@ -416,10 +460,12 @@ struct Bot
     HOBJECT smartTarget;   // Smart Gun: the target its tracking locked or is locking (BotMgr_AimError)
     LTFLOAT lockAt;        // the lock holds from then on
     LTFLOAT lockSeen;      // the last shot at smartTarget (a lock not used for a second is lost)
+    React react;           // bots.cfg firereact, aimreturn, cloakstill: this bot's engagement with its target
     // the last character that hurt this bot and when (CreditedKiller: a death by a burning or acid patch, a fall or a
     // removed damager goes to it rather than reading "killed himself")
     LTSmartLink lastFoe;
     LTFLOAT lastFoeAt;
+    uint32 lastFoeId;      // ... its OwnerId when it is a bot: known after its death too (bots.cfg ghostkills)
     // netted (NetEscapeUpkeep): since when, and the next cut at the net
     LTFLOAT netSince, netCutAt;
     int netCuts;
@@ -440,23 +486,126 @@ struct Bot
     HOBJECT dodgeDisc;           // the disc the bot last decided about, and whether it tries (bots.cfg dodgechance)
     bool dodgeTry;
     // the drops of the bot's last path (FakeDropUpkeep): portal and landing floor point; a forced re-route
+    LTVector npcFrom;              // where it stood in the last status round of a fight with one of the map's own characters
     std::vector<char> dropsHigh;   // per drop: a high drop link (hd), FakeDropUpkeep blocks only it
     std::vector<std::pair<Vec3, Vec3> > drops;
+    std::vector<Vec3> crawlSteps;   // the crouched steps of its path through low passages (BotMgr_CrawlStep)
+    std::vector<std::pair<Vec3, Vec3> > lowLegs;   // a human's or Predator's path: the legs it goes crouched (LowUpkeep)
+    bool lowOn = false;             // held crouched for them
+    LTFLOAT lowCheckAt = 0.0f;      // when to look next whether it has room to stand up
+    int cabWant;        // the lift ('lf' line) its last path waits for, cabRide: the one it stands in to ride (-1 = none)
+    int cabRide;
+    // Evac objectives (bots.cfg evactask, BotTasks.inl): what it carries, the step it stands at and until when, its next beat,
+    // the spots tried, the code it has read
+    int taskItems, taskAt, taskTry;
+    LTFLOAT taskUntil, taskHit, taskCodeUntil;
+    std::vector<int> taskCode;
+    LTFLOAT cabSince;   // since when
+    LTFLOAT feX = 0.0f, feZ = 0.0f, feUntil = 0.0f;   // faceedge: the leg's end it walks to looking ahead, until
+    LTFLOAT acidAt = 0.0f, acidSeen = -100.0f, acidNext = 0.0f;   // in a liquid that hurts since, last seen there (AcidTick)
     bool repathNow;
     bool fightRepath;   // the Attack goal's approach finds its path again now (bots.cfg stuckpush; hooks approachrepath*)
     LTFLOAT blockedAt;   // when a link of its path last turned out impassable (STUCK, stuckpush, fake drop, spring, reachlevel)
     LTFLOAT feedWalkAt;  // when its walk to a body began (BotMgr_FeedGoal)
     // the spring jumps of the bot's last path (bots.cfg springjump, SpringUpkeep): floor point at the wall, point on
     // the ledge, the link's waypoints; which one its move heads for, the crouch / jump timers, tries on that one
-    struct SpringLeg { Vec3 enter, exit; int from, to; };
+    struct SpringLeg { Vec3 enter, exit; int from, to; bool hang = false; };   // hang: the ledge is open underneath
     std::vector<SpringLeg> springs;
     int spWatch, spTries, spLeg;
+    LTFLOAT spOffAt = 0.0f;    // when its spring jump left the ground
+    LTFLOAT spHangAt = 0.0f;   // the last new path back to a spring jump's spot (springhang)
+    // the lift stops of the bot's last path (bots.cfg lifts, BotMgr_LiftHold): floor beside the platform before getting on
+    // (0), its middle at 'level' (1), floor beside it after getting off (2); the link's waypoints
+    LTFLOAT ladderOff = -1.0f;                              // no ladder takes hold of it until then (ladderlet)
+    std::pair<int, int> onClimb = std::make_pair(-1, -1);   // the wall climb it is on (climbkeep: ClimbNow)
+    struct LiftStop { Vec3 pos; int lift, level, kind, from, to; };
+    std::vector<LiftStop> liftStops;
+    int liftAt;              // the stop it waits at (lift * 8 + level * 4 + kind; -1: none), since when, the last time
+    LTFLOAT liftSince, liftHoldAt;
+    int llRode = -1;              // bots.cfg liftleave: the lift that carries it (-1: none), at rest since; the way off it
+    LTFLOAT llRest = 0.0f, llUntil = 0.0f;
+    LTVector llAt;
+    LTSmartLink upWall;           // bots.cfg wallup: the raised wall it was stuck before, where that stood, the links through it
+    LTVector upWallPos;
+    std::vector<std::pair<int, int> > upLinks;
+    LTFLOAT liftDoneAt;           // bots.cfg liftgate: its last ride ended
+    int heldLift;                 // (bots.cfg liftfree) the lift under it that stands still between its levels (-1: none), at
+    float heldTop;                // this height
+    LTFLOAT heldSince;
+    bool heldTold;
+    int gateLift, gateLevel;      // (it waits at a door of this lift, called to this level; -1: aboard, the ride over)
+    LTFLOAT gateSince, gateUntil, gateNot;   // (gateNot: given up, not again before)
+    bool liftRide;           // waiting on the platform
+    // the ways of its last path through something it breaks (bots.cfg breakways, BreakHold: indices for g_nav.Breaks());
+    // the one it works at (-1: none), since when, the last time, its next strike or shot, the clip refilled at
+    std::vector<int> breakLegs;
+    int brkWay, brkStrikes;
+    LTFLOAT brkSince, brkSeen, brkNext, brkReload, brkTick;   // brkTick: BreakHold's last run
+    LTFLOAT onBreakSince = 0.0f;   // bots.cfg breakfloor: how long it has been standing about there, on a breakable
+    LTVector onBreakPos = LTVector(0.0f, 0.0f, 0.0f);
     bool spNear;   // standing where its spring jump onto the watched ledge can be tried (bots.cfg stuckpush leaves it be)
     SpringLeg spAirLeg;   // the leg of the jump in flight (a new path may replace 'springs' meanwhile)
     bool spAirSeen;
     LTFLOAT spCrouchUntil, spJumpUntil, spNext, spStart;
     bool spAir;
     float spMaxY, spVy, spMinXZ;   // debug: the highest feet, the vertical speed at take-off, the closest to the ledge point
+    // bots.cfg swim (SwimUpkeep): the ways out of the water of the bot's last path (the portal in the water, the
+    // floor point, the link's waypoints), and its swim
+    struct SwimOutLeg { Vec3 portal, land; int from, to; bool rim; };   // rim: a 'swimout' link (a jump out)
+    std::vector<SwimOutLeg> swimOuts;
+    struct SwimState
+    {
+        bool in;                 // in the water (from the first frame in it to kSwimLand on the ground, or 4 s out of it)
+        LTFLOAT since, lastWet, landAt;
+        LTVector last;
+        float dist, under;       // swum so far; seconds with the head under water
+        bool outNear;            // on its way out of the water (the jump key held; BotMgr_DestAbove keeps the point)
+        bool outAirSeen;         // out of the liquid since the last frame in it
+        bool outIsRim;           // by a 'swimout' link (otherwise a step under the water)
+        int outLeg, outTries, outFrom, outTo;
+        LTFLOAT outSince, outLast;
+        float outRim, outMaxY;   // the floor above the surface; the highest feet of the last jump
+        LTVector stuckPos;
+        LTFLOAT stuckSince;
+        LTVector progPos;        // where it was at progAt (every kSwimProg), and whether it got on since then
+        LTFLOAT progAt, dbgAt;
+        bool slow;
+        bool haveSurf;           // surf: the water's surface when it was last in it
+        bool liftHave;           // liftSet: the vertical speed SwimLift set at the last update
+        bool noGrav;             // gravity taken off for an update (a bob through the surface, SwimCatch)
+        float surf, liftSet;
+        int bobs;
+        LTFLOAT bedAt;           // when its feet last touched the bed in the swim state
+        LTFLOAT hopAt;           // its last jump over the bed's step (kSwimHopTime long)
+        int hops;
+        int outFails;            // SWIMOUTFAIL in a row (within a minute of each other)
+        LTFLOAT outFailAt;
+        int stuckN;              // SWIMSTUCK reports in a row within kSwimStuckSpot of stuckAt
+        LTVector stuckAt;
+        bool fellAsked;          // looked, once a swim, whether its path goes on over the water (bots.cfg wetstart)
+        bool giveUp;             // the third: the bot is removed and spawns again (the bots' loop, as UNSTICK)
+        void Reset()
+        {
+            bedAt = hopAt = -1000.0f;
+            hops = 0;
+            outFails = 0;
+            outFailAt = -1000.0f;
+            stuckN = 0;
+            stuckAt.Init();
+            giveUp = fellAsked = false;
+            in = outNear = outAirSeen = outIsRim = slow = haveSurf = liftHave = noGrav = false;
+            since = lastWet = landAt = outSince = outLast = stuckSince = progAt = dbgAt = 0.0f;
+            dist = under = outRim = surf = liftSet = 0.0f;
+            bobs = 0;
+            outMaxY = -1e9f;
+            outLeg = -1;
+            outTries = 0;
+            outFrom = outTo = -1;
+            last.Init();
+            stuckPos.Init();
+            progPos.Init();
+        }
+    } sw;
     // bots.cfg predmelee: the target the bot last rolled for, and whether it goes in with its blades when it can
     HOBJECT rushTarget;
     bool rushRoll;
@@ -479,13 +628,56 @@ struct Bot
     LTFLOAT smAt;        // debug: the last CAIStrategyMove::UpdateMoveTo (BotMgr_DestAbove's call)
     // stuck re-route (bots.cfg stuckrepath): the waypoints of the bot's last path, and the links it got stuck on
     // with the time each is avoided until (BotMgr_FindPath skips them for this bot)
+    int pathStart = -1;       // the waypoint that path starts from (pathNodes begins at the next one)
     std::vector<int> pathNodes;
     std::vector<std::pair<int, int> > avoidLinks;
     // debug: the weapon pose last seen and since when (WeaponPoseWatch)
     std::string poseWas;
     LTFLOAT poseSince;
     std::vector<LTFLOAT> avoidUntil;
+    // ways that do not exist (bots.cfg unreach, trapout, offedge; see 'no way there')
+    struct NoWay
+    {
+        LTSmartLink target;      // the target no path leads to; the first and the last failure in a row
+        LTFLOAT since, last;
+        LTVector targetAt;       // where it stood when 'spot' was chosen
+        int spot;                // the waypoint it is shot at (or pounced at) from instead; -1: none
+        LTFLOAT spotUntil, spotAt;   // given up then; standing there since then (0: on the way)
+        LTFLOAT spotPick;            // chosen then
+        LTFLOAT logAt;
+        struct Pass { LTSmartLink h; LTFLOAT at, until; LTVector pos; bool sight; };   // sight: not looked at either
+        std::vector<Pass> pass;  // the enemies it passes over
+        LTSmartLink roamFrom;    // roams out of this one's sight until roamUntil
+        LTFLOAT roamUntil;
+        LTFLOAT okAt;            // the last path found to a target
+        LTFLOAT trapSince;       // in a part of the map that leads nowhere since then (0: not)
+        int startNode;           // the waypoint it started at (-1: not seen yet)
+        bool trapOut;
+        LTVector offPos, offGoal;   // offedge: where it stands still, the point past the edge it walks to until offUntil
+        LTFLOAT offSince, offUntil;
+        unsigned offTried;
+        int offFails;            // edges tried, or looked for in vain, at this place
+        void Reset()
+        {
+            target = (HOBJECT)LTNULL;
+            roamFrom = (HOBJECT)LTNULL;
+            since = last = spotUntil = spotAt = spotPick = roamUntil = okAt = trapSince = offSince = offUntil = 0.0f;
+            logAt = -100.0f;
+            targetAt = offPos = offGoal = LTVector(0.0f, 0.0f, 0.0f);
+            spot = startNode = -1;
+            pass.clear();
+            trapOut = false;
+            offTried = 0;
+            offFails = 0;
+        }
+    } nw;
     int dropWatch;   // the drop whose landing the bot is moving to (-1: none)
+    LTVector slipPos = LTVector(0.0f, 0.0f, 0.0f); LTFLOAT slipUntil = 0.0f, slipAt = -100.0f; float slipSide = 0.0f;   // bots.cfg cornerslip
+    LTVector dhDest = LTVector(0.0f, 0.0f, 0.0f);   // bots.cfg dropexact (DropHold): the landing it goes to, since when it is beside it, when last asked
+    LTFLOAT dhSince = 0.0f, dhLast = 0.0f;
+    LTVector dropRest = LTVector(0.0f, 0.0f, 0.0f); LTFLOAT dropRestAt = 0.0f; int dropLooks = 0;   // ... where it came to rest, since when; looks so far
+    LTFLOAT dropLeftAt = 0.0f;   // when the move went on from the drop judged at dropCheckAt
+    float lrBest = 0.0f, lrGap = 0.0f;   // LadderRound (ladderstraight): the nearest it came to its point, and how far it was last
     // FakeDropUpkeep: a drop whose landing the move went on from, judged at dropCheckAt (0: none)
     LTFLOAT dropCheckAt;
     Vec3 dropCheckPortal, dropCheckLand;
@@ -493,6 +685,26 @@ struct Bot
     bool stanceLow;  // debug (stance): crouched on the floor last frame (STANCE lines at each switch)
     LTFLOAT cjCrouchUntil, cjJumpUntil, cjNext, cjStandAt;   // crouch jump (bots.cfg crouchjump): crouched, then jump held; next
     LTVector sjPos; LTFLOAT sjSince, sjJumpUntil, sjNext;   // stuck jump (bots.cfg stuckjump)
+    LTVector csAt, csFrom;           // bots.cfg cornerstep: the sidestep under way goes to csAt; where the last one began
+    LTFLOAT csUntil = 0.0f, csLast = -100.0f;
+    LTFLOAT meleeNoTarget = 0.0f, noSetAt = 0.0f;   // meleestale, setfix: since when
+    float farMax = 0.0f; LTFLOAT farFor = -1.0f, calmFrom = 0.0f;   // stuckfar: how far from checkPos it has been since checkTime; without an enemy since
+    LTVector loopPos; LTFLOAT loopAt; int loops;   // links left in a row around one spot (LeaveStuckLink)
+    LTVector slantExit = LTVector(0.0f, 0.0f, 0.0f); LTFLOAT slantAt = -100.0f; bool slantFar = false;   // its climb goes up at its exit's place (BotMgr_LadderSlant)
+    LTVector lrPos = LTVector(0.0f, 0.0f, 0.0f), lrLast = LTVector(0.0f, 0.0f, 0.0f); bool lrFar = false; float lrY = 0.0f; LTFLOAT lrStart = -1.0f, lrUntil = 0.0f, lrSince = 0.0f, lrSeen = -100.0f; float lrBack = 0.0f, lrHalf = 0.0f; int lrPhase = 0, lrTries = 0, lrAxis = 0;   // LadderRound
+    HOBJECT pickupFor = LTNULL; LTFLOAT pickupAt = 0.0f;   // the health or armor it goes for (only compared), since when
+    LTFLOAT deafHears = 0.0f;   // the deaf door it stands at listens again then (DoorHold)
+    LTFLOAT touchWaitAt;   // waiting at a door a trigger opens since (PushesDoor)
+    LTFLOAT moveBreak;            // its move ends now, for the new path (BotMgr_HurtBreak), if > 0: until then
+    LTFLOAT fellAt;               // last new path because it fell below its path (FellBelow)
+    LTFLOAT leafSince = 0.0f, leafAt = -100.0f;   // bots.cfg leafstep: waits clear of a sliding leaf since, last looked at
+    LTVector slDest = LTVector(0.0f, 0.0f, 0.0f); float slBest = 0.0f; LTFLOAT slAt = 0.0f; int slHops = 0;   // bots.cfg slidehop: the nearest it came to its waypoint, when
+    LTFLOAT overAt = 0.0f;        // bots.cfg overpath: since when a floor lies between it and the place it goes to
+    LTVector wedgePos = LTVector(0.0f, 0.0f, 0.0f); LTFLOAT wedgeSince = 0.0f;   // bots.cfg wedgefree: where it falls without moving, since when
+    LTFLOAT lineAt = -100.0f;     // last new path because a wall held it beside its line (LineBack)
+    LTVector heldAt = LTVector(0.0f, 0.0f, 0.0f); LTFLOAT heldUntil = 0.0f;   // the point it is held just short of (PointHeld)
+    std::vector<char> dropsBack;  // of 'drops': the path turns back after the landing (DropTurnHold)
+    int dtDrop = -1; LTFLOAT dtUntil = 0.0f, dtStand = 0.0f; Vec3 dtPortal, dtLand;   // DropTurnHold: the landing its move heads for; held until ...
     LTVector spushPos; int spushJumps;   // bots.cfg stuckpush: where its last stuck jumps were, how many in a row there
     LTVector rlDest; LTFLOAT rlSince, rlLast; bool rlGiven;   // bots.cfg reachlevel: the point held above it, since when
     LTFLOAT prefireNext;   // pre-fire at a tracker contact's way out (bots.cfg prefire)
@@ -509,10 +721,24 @@ struct Bot
     LTFLOAT tjNext, tjJumpUntil, tjAirUntil;   // travel jump (bots.cfg predjump): next roll; jump held; in the air
     int ladBurst; LTFLOAT ladLast; int ladShots;   // fire from a ladder (bots.cfg ladderfire): burst left, last shot, shots fired
     bool ladAiming;        // ... and the gun is up
+    // the ladder link in use (LADDERUSE / LADDEREND lines; g_ladderRefs index, -1 = none), climbed upward, since, last
+    // frame of its LadderTo; the hatch on it (bots.cfg ladderhatch): waited for since, first Use, given up (link, until)
+    float lhY = 0.0f; LTFLOAT lhYAt = 0.0f;   // on a ladder: its height when it last got on by 16, and when (ladderturn)
+    int lhRef = -1; bool lhUp = false; LTFLOAT lhTurn = 0.0f;   // the ladder (g_ladderRefs) it was held on, which way, turning back until (ladderturn)
+    LTVector lhPos; LTFLOAT lhSince, lhSeen;   // on a ladder: where it last moved, when, its last frame there (LadderHangs)
+    LTFLOAT ljStart, ljHold, ljNext, ljFree; int ljTries; bool ljOn;   // LadderJump (this climb: since; jump held; next; let go at)
+    int lxRef; bool lxUp; LTFLOAT lxStart, lxSeen;
+    LTFLOAT hatchSince, hatchUsedAt, hatchFailUntil; int hatchFailRef;
+    LTVector lsPos; LTFLOAT lsAt, lsSeen, lsUntil; int lsAxis;   // BotMgr_LadderSlide
     LTFLOAT airTailAt;     // the pounce whose quick tail has been tried (its launch stamp; bots.cfg airtail)
     LTFLOAT retreatUntil, retreatPounce;   // a Predalien pouncing away (bots.cfg pounceaway): until then; the pounce judged
     LTVector retreatFrom;                  // ... and where the enemy it leaves stood
+    const char* roamRule;    // BotRoam's rule that chose its destination
     LTVector shotDest; LTFLOAT shotUntil, shotNext;   // a fight heard (bots.cfg hearshots)
+    // bots.cfg meet: the character whose area the bot goes to (compared only, never read), the place, the next check of
+    // it, the last time the bot had an enemy (or spawned)
+    HOBJECT meetOf; LTVector meetDest; LTFLOAT meetCheck;
+    LTFLOAT meetCalmFrom; bool calmTurned;   // bots.cfg meetcalm: without an enemy since; its random trip was broken off for that
     bool rowResend;        // its scoreboard row was just added: send its values again at the next row tick
     std::string handWeapon; // the weapon in hand at the last shot attempt (BotMgr_OnFire)
     LTFLOAT weaponReadyAt; // a weapon just taken fires from then on (bots.cfg switchtime)
@@ -558,6 +784,8 @@ struct Bot
     LTFLOAT travelCheckAt;
     bool travelPending;
     LTVector travelDest;
+    float popX = 0.0f, popZ = 0.0f; LTFLOAT popAt = 0.0f, popNew = 0.0f; int popN = 0;   // bots.cfg popagain: the point it popped short of last, when, how often
+    LTVector travelFrom; float travelLen = 0.0f;   // bots.cfg pouncewide: where that flight began, how far it goes (0: none)
     LTFLOAT touchStamp;   // debug: the pounce whose first contacts are being logged (BotMgr_PounceTouchIgnored)
     LTFLOAT pounceBlockLogAt;   // debug: next POUNCETERRAIN line allowed
     int touchLogs;
@@ -619,6 +847,29 @@ struct Config
     bool keepPose;    // a bot keeps its weapon pose through a weapon switch (no one-handed "None" pose, BotMgr_KeepPose)
     bool stuckRepath; // a stuck bot re-routes at once, around the link it is stuck on (60 s, that bot only)
     bool endPause;    // the end-of-level scoreboard and Evac's round pause: bots stand still and nobody fights (BotMgr_EndPause)
+    bool crawlReach;  // ... its crouched steps end where they lead, not 105 units before (BotMgr_CrawlStep)
+    bool crawlEarly;  // ... and it crouches 60 units before them, where its crouched box has room
+    bool crawlRoom;   // ... only where it has room to stand there, and not when it crouches already
+    bool lowJump;     // it jumps crouched onto a ledge too low for it to stand on (BotMgr_LowJump)
+    bool liftFree;    // a bot whose head holds a lift up between its levels steps to the middle of the platform (LiftFree)
+    bool ambushLeap;  // a wall ambush leaps to a wall that begins high over the floor, and goes on from there by the climb it hangs on
+    int lowDuck;      // low places: 1 plain crouch (48 wide) at drops and where the wall walker's cube (62) has no room, 2 everywhere
+    bool lowTest;     // lowways 2: for tests, bots look for the low passages
+    bool alienLadder; // 0: an Alien bot is never taken by a ladder's volume (it climbs walls; ladders are no way of its paths)
+    bool hatchLid;    // the .nav's walks over a floor hatch while it is shut ('hl' lines), and only bots on their way through it open it
+    bool touchDoor;   // a door opened by a trigger: a bot beside the trigger sets it off
+    bool crawlMerge;  // the crouched steps of a straight way through a low passage are walked as one
+    bool mateNoise;   // a mate that strikes or fires at nothing (a travel pounce) is no call for help
+    bool doorSide;    // a switch on the other side of a shut door is not pressed through it, and paths from there go round (DoorBlind)
+    bool doorDeaf;    // a door that is deaf for a while after it shut (CloseWaitTime): another way, or a wait at it (DoorHold)
+    bool doorRetry;   // a door that does not answer (its wait after it shut) is tried again soon, before it counts as locked
+    bool trapRoom;    // a room whose door shuts by itself and opens from outside only is not entered (FindTrapRooms)
+    bool smallStep;   // facehugger and chestburster bots hop up the steps their low body cannot walk up (SmallStep)
+    bool floorGone;   // waypoints on a brush that is hidden for now (a glass tile shot out) are no way until it is back (GoneUpkeep)
+    bool breakFloor;  // a bot that stays on a breakable of the 'bx' lines breaks it under its feet
+    bool propGo;      // a bot shut in by props or players it wants to walk round goes on past them after half a second (hook 'propgo')
+    bool climbKeep;   // a new path found half way up a wall goes on with the climb instead of letting go
+    bool lowWays;     // the .nav's low passages (vents, ducts, low doors: 'ln' / 'lw' lines): bots go through them crouched
     bool crawl;       // a tall alien (Predalien) crouches through passages lower than itself, as players do (BotMgr_FindPath)
     bool preferDrops; // no climb-down link where a drop links the same two waypoints (BotNav::PreferDrops)
     bool headroom;    // bots taller than the graph's agent avoid low waypoints and doorways (hn/he lines)
@@ -635,6 +886,10 @@ struct Config
     bool dm;      // bots in Deathmatch
     bool score;   // kills by and of bots count on the players' and teams' scores
     int fill;     // > 0: keep humans + bots at this number, bots balancing the species (overrides the counts)
+    bool dropWatch;   // a bot still in the air when its drop is judged is looked at again until it stands (FakeDropUpkeep)
+    float fillCalm;   // bigmapfill also grows where the bots see too few enemies: the percentage of their time with one it wants (FillCalmUpkeep; 0 = off)
+    bool bigMapSpread;   // bigmapfill counts how far apart 'fill' characters stand too, not only the waypoints (FillTarget)
+    int bigMapFill;   // > fill: Deathmatch and Team Deathmatch on large graphs fill up to this many players (0 = off)
     bool scoreboard; // bots get rows on the players' scoreboard and kill messages (experimental)
     bool listbots;   // bots count as players in the server list (GameSpy/master server replies)
     bool survivor;   // bots in Survivor (the races of the server's Survivor settings)
@@ -643,10 +898,26 @@ struct Config
     bool overrun;    // bots in Overrun (the same races and lives, no evacuation: the last team alive wins the round)
     float evacAttackers; // Evac with 'fill': the share of the attackers among players + bots (0.5 = even teams)
     bool evacGroup;   // Evac: defender bots go to the zone together (regroup, the lead waits for the others)
+    bool evacBalance;  // Evac, Overrun: a bot changes sides when one team keeps winning on a map (EvacBalance)
+    bool crawlClimb;  // a Predalien also climbs onto ledges too low for it to stand on, and stays crouched there
+    bool doorCrush;   // a bot takes no damage from a hinged door that swings into it
+    bool liftCabin;   // bots wait for, enter, start and ride lift cabins ('lf' lines)
+    bool evacGate;    // Evac: the defenders work the switches that open the zone ('gate' lines)
+    bool gateAgain;   // ... also one that stands in its "on" position, when a trigger may turn it back
+    bool overSearch;  // Overrun: an attacker with nobody heard looks for the defenders at their start points
+    bool evacTask;    // Evac: ... hack the panels, cut the locks and enter the codes that open it ('task' lines)
     float evacGuards; // Evac: the share of attacker bots that hold the evac zone itself (0 = none)
     float cloakNear;  // a cloaked Predator closer than this is noticed (half the sight rate)
     float cloakFar;   // up to this distance it is noticed while it moves faster than cloakSpeed, fires or hits
     float cloakSpeed;
+    float cloakStill;  // a cloaked Predator that keeps still or crouches is noticed less (1 = as one that runs or walks; by skill)
+    float fireReact;   // seconds between a bot's gun coming onto a new target and its first shot (0 = at once; by skill)
+    bool fireReactBots;   // ... against other bots too, not only against players
+    float aimFar;      // from this distance on the aim gets worse whatever the accuracy (0 = off)
+    float aimFarErr;   // by this many degrees per 1000 units beyond aimFar (by skill)
+    float aimReturn;   // degrees more when answering a shot whose shooter the bot had not seen (by skill)
+    float discSpeedFree; // the speed of a disc thrown without a lock, players' too (1 = the game's)
+    float cloakCost;   // the energy to switch the cloak on, players' too (1 = the game's)
     bool lifecycle;  // follow the server's alien lifecycle option (facehugger -> chestburster -> adult)
     bool hugBody;    // keep a bot facehugger's body awake until its chestburst (as a hugging player does)
     bool testSleepBody; // test aid: put a hugged body to sleep at the attach (what no client nearby does)
@@ -674,7 +945,11 @@ struct Config
     bool nameTags;  // a bot's character FX carries its row id: name under the crosshair, team for the Smart Gun
     bool heavyWalk; // a bot walks with the Smart Gun, the SADAR or the Minigun, as players must (SpeedMod 0)
     bool travelSwitch; // with nothing around, such a bot takes a light weapon to run, the heavy one back at contact
+    bool lifts;        // bots take lifts (the nav's 'lift' lines): call, wait, ride, get off
     bool springJump;   // Predators take the nav's spring-jump links: a crouch jump onto a ledge (huts, ramps' sides)
+    bool swim;         // bots swim: the nav's swim waypoints and links, surface keeping, the jump out (SwimUpkeep)
+    bool swimDebug;    // SWIMDBG lines: a swimmer's height, speed and keys twice a second
+    bool swimLift;     // a swimming bot goes up and down at the players' speed (0: with the keys only, about 30 units/s)
     float climbCost;   // an alien's wall climb costs this times its length in the path search (2 = before 2026-12-18)
     float predMelee;   // the chance (per target) a cloaked Predator goes in with its blades on a human not facing it
     bool rearmJump;    // a bot's physics jump is allowed again once it stands (the engine's repeat guard: see ArmJump)
@@ -690,6 +965,104 @@ struct Config
     float animWait;    // a tracker set switch that has waited this long is forced (s; 1 before 2026-12-19)
     bool dodgeJump;    // the disc dodge's strafe and jump are applied in the bot's own updates (before: lost, no take-off)
     float dodgeEarly;  // a bot dodges a disc that reaches it within this many seconds (by skill: 0.35; 0.5 at level 6)
+    bool swimClimb;    // an Alien leaps out of the water onto a wall and climbs on (the nav's climbs that begin in the water)
+    bool zoneAround;   // attackers wait round the zone only where an Alien gets to it from (not on a floor under the map)
+    bool wetStart;     // a swimmer's path starts in the water, also while it bobs at the surface (WetNode)
+    bool zoneStand;    // Evac: a bot that stands in the zone, or waits for its group on the way, is not stuck
+    bool lineJump;     // (used by lineback) under a ledge of its way that it can jump up, a Marine or Predator jumps before it looks for a new path
+    bool popAgain;     // a bot that stops short of the same point of its path again and again: a new path from where it stands
+    bool pounceWide;   // a pounce along its path only where its body fits, not its middle alone; one stopped short: a new path (TravelPounce)
+    bool endRoom;      // a walk to a heard place ends where the body has room, not inside the wall beside it (BotMgr_FindPath)
+    bool cornerSlip;   // held by a corner on one side of the body only: a sidestep off it before anything else (StuckJumpUpkeep)
+    bool dropExact;    // a path's drop: the bot goes to the very middle of the landing and stays over it until it falls (DropHold)
+    bool dropCrawl;    // a crouched body that crawled on past the edge of its path's drop is noticed too (FakeDropUpkeep)
+    bool brimLow;      // a Predalien takes no drop over a rail with a ceiling too low behind it (it neither stands nor crawls over)
+    bool footRoom;     // the walk to the foot of a wall climb ends where the body has room (not 4 units inside a ladder's plate)
+    bool bedStart;     // a bot that stands in deep water without swimming (a Predalien) starts its paths in the pool, not on the deck over it
+    bool dropDoor;     // a door shut at load shuts no drop link behind it (DropLands)
+    bool dropClear;    // a drop's landing where the whole body clears the upper floor (DropLanding)
+    bool lineBack;     // a bot held by a wall beside its path's line, or past the point it heads for, finds a new path at once (LineBack)
+    bool skipClear;    // a path's first steps are skipped only where the body gets straight to the next one (BotMgr_FindPath)
+    bool liftMid;      // a rider starts its lift with its whole body over the platform (OverLift)
+    bool touchSide;    // a shut door that a trigger opens from one side only is no way from the other (ShutSides)
+    bool waterStart;   // a bot in deep water that touches ground or the surface starts its path from the water too (StartNode)
+    bool ladderTurn;   // a bot held on a ladder turns back to the end it came from (HatchSideNode)
+    bool roundAlt;     // the second try round a ladder's frame starts along the other axis (LadderRound)
+    bool crawlDrop;    // a tall Alien's drop onto a low landing goes clear of the edge like any other (FindPath, DropLanding)
+    bool springHang;   // a spring jump onto a ledge open underneath starts clear of its lip and from a stand (SpringTakeoff)
+    bool landOpen;     // a drop's landing is looked for as if the breakables on the graph's links were gone (DropLanding)
+    bool npcStill;     // a creature of the map it cannot get at from where it stands is given up after 6 s, not 16 (NoteMapNpc)
+    bool idleDoor;     // a door with the Use key that no link passes, nor the door it moves along, is left alone (DoorIdle)
+    bool raisedWall;   // links that a mover stands in while it is open (a wall a switch raises) are no way (RaisedWalls)
+    bool leapWall;     // an Alien's leap onto a wall goes to the wall's surface where the nav's point lies off it (slanted walls)
+    bool clipWet;      // a glide onto a wall out of the water: in the water or not by where it ends, not by where the body was a frame before
+    bool landBack;     // a drop's landing may be moved back towards the edge when the hole ends right behind it (FindLanding)
+    bool meleeStale;   // a claw, spear or blade action whose target is gone ends after kMeleeStale (hook botmeleestale)
+    bool setFix;       // a bot without an animation set for its pose (it cannot move) has it looked up again (SetFix)
+    bool passFar;      // an enemy passed over (no way to it) is fought again on sight only from where the bot can shoot it
+    bool stuckFar;     // STUCK only for a bot that stayed within kStuckFar of its place for the 6 s, roaming without an enemy
+    bool wallFlag;     // wall runs and leaps onto walls only where the map lets an Alien climb (SURF_NOWALLWALK)
+    bool pointHeld;    // a bot held a few units short of its point by the width of its body has reached it (BotMgr_PointHeld)
+    bool dropTurn;     // off a ledge, a bot turns back under it only once it has fallen below it (DropTurnHold)
+    bool wideBody;     // the graph's room for an Alien's body: 'nw', 'pw', 'we' lines (BotNav::UseRoom, SetAgentWidth)
+    bool roamCheck;    // roam destinations are checked with a directed search (BotMgr_RoamPick)
+    bool faceEdge;     // facemove: not where the strafe leads over an edge that the way itself keeps clear of
+    bool acidOut;      // ways out of the liquids that hurt (CorrosiveFluid) for bots that fell in ('an' / 'al' lines of the .nav)
+    bool trapSwim;     // trapout for swimmers too, in every mode (a basin with no way out for the class)
+    bool lowLand;      // the landing of a drop under 40 is where the body has room, not in the wall across (LowLanding)
+    bool roamOut;      // a bot that roams in a small place it leaves by a drop only goes on to the rest of the map (BotMgr_RoamPick)
+    bool liftLeave;    // off a lift as soon as it has arrived, before it goes back, also in a fight (LiftLeave)
+    bool dropBar;      // no path goes to a ledge whose only way on is a drop that is none (BarDropLedge)
+    bool pullWater;    // stuck in water that pulls down (no way out in the graph): taken out at the first report
+    bool npcCage;      // the map's own characters that no waypoint near them has a clear line to are no targets (NpcCaged)
+    bool npcImmune;    // the map's own characters that cannot be hurt (CanDamage off) are no targets at all
+    bool cornerStart;  // a path does not start from a corner cut off for the class when a waypoint beside it is not
+    bool goalReach;    // a gunfight heard, a health or armour pickup: only where the bot gets to
+    bool cornerStep;   // a body held by a corner it overlaps by a few units steps aside past it (CornerStep)
+    bool wallUp;       // a bot stuck before a door the graph does not know (a wall that has come up) leaves all links through it
+    bool offWall;      // offedge, too, for a bot whose waypoints near by are all behind a wall
+    bool itemWall;     // an item behind a wall from every waypoint near it is no goal
+    bool liftGate;     // a bot waits for a lift's doors that open some time after it stops, or only once it is there
+    bool volumeHurt;   // a volume that hurts only players (lava, an electric fence, the ground under a map) hurts bots, too
+    bool ladderGraph;  // a bot on a long ladder is not off the waypoint graph (it was taken out of the match half way)
+    bool offFight;     // a bot off the waypoint graph is not taken out of the match while it fights an enemy in sight
+    bool noWayFast;    // unreach: a target no link at all leads to is given up at once by shooters too
+    bool unreach;      // a target no path leads to: shot at from a place that sees it, else passed over for 10 s
+    bool linkBar;      // a climb, drop or jump link that stuck two bots is a last resort for all, for the map
+    bool learnKeep;    // no spot is blocked for the map (LEARNBLOCK) that cuts start points from the main area or the evac zone
+    bool trapOut;      // a bot in a small part of the map that leads nowhere respawns after 10 s (not Evac/Overrun/Survivor)
+    int voidTrace;     // diagnostics: 1 a bot's track in the air before a death in a void (AIR), 2 every fall over 100 units too (AIRLAND), 3 every frame
+    bool crawlSide;    // the places of a crouched way are moved to where the crouched cube has room (a doorway hardly wider than it)
+    bool climbMerge;   // climbs one after the other on the same wall (a shaft's openings one above the other) are one, without the glides into the openings between
+    bool climbChase;   // half way up a wall a new path of a chasing Alien begins at the end of that climb nearer to its target
+    bool glideRoom;    // (1) an Alien's way up or down a wall runs where its body has room, up to 16 to the side
+    bool glideHold;    // an Alien holds on to the wall its glide ends at (hook glidehold)
+    bool headRays;     // ... looked for at four heights of its upper body, not only at its top
+    bool headLearn;    // a Predalien held at the head by a doorway crouches through it from then on (LowWayLearn)
+    bool floorSnap;    // a bot that changes its size on a wall or in the air stays there (hook floorsnap)
+    bool ladderLet;    // on a ladder the graph does not know: up it when the way goes on right above, else off it
+    bool liftFoot;     // a bot is on a lift where the platform is under its feet, not anywhere in the platform's box (LiftUnder)
+    bool startRail;    // the straight way to the first waypoint of a path is looked at at every height of the body (StartNode)
+    bool endWall;      // a path ends at a waypoint with a straight way to the place itself (EndNode)
+    bool leafStep;     // a bot waits a step clear of a leaf that slides across its way (LeafHold)
+    bool itemLock;     // an item seen only through a shut and locked door is no goal (ItemLockedIn)
+    bool liftWait;     // a bot that waits for a lift stops where it waits, clear of the shaft (LiftHold)
+    bool slantBox;     // a ladder that goes straight up where the bot climbs is no leaning one (BotMgr_LadderSlant)
+    bool slideHop;     // a body that slides on a bank too steep to walk up jumps (SlideHop)
+    bool overPath;     // a body that landed on a floor over its path takes a new path (OverPath)
+    bool wedgeFree;    // a body caught inside a solid (falls, faster and faster, without moving) is put beside it (WedgeUpkeep)
+    bool wallStart;    // an Alien at the foot of its climb takes the wall's side as soon as it touches the wall
+    bool wallTurn;     // an Alien turned to something that is not solid (a ladder's volume) is turned back to its wall
+    bool wallHold;     // an Alien lets go of a wall after 0.2 s without it under its feet, as a player (hook wallhold)
+    bool wallGuard;    // an Alien that the movement brought through a wall in one frame is put back before it (BotVoid.inl)
+    bool jumpArc;      // a bot's jump flies its arc, every frame, and onto a ledge over its edge (BotVoid.inl)
+    bool glideStop;    // a bot's jump or climb glide ends without the speed of its last step (hooks jumpstop, clipstop)
+    bool airSteer;     // in the air towards a void a bot steers to a floor, as a player does with his keys (BotVoid.inl)
+    bool edgeBrake;    // a bot slows down or stops before an edge its speed would carry it over into a void (BotVoid.inl)
+    bool pounceVoid;   // no pounce whose flight, if it missed, would end in a void (BotVoid.inl)
+    int wallSpeed;     // an alien keeps to its top speed on a wall between its updates too: 1 before the wall's end, 2 always (BotVoid.inl)
+    bool airAccel;     // off an edge a bot no longer accelerates as on the floor until its next update (BotVoid.inl)
+    bool offEdge;      // a bot standing on something the graph does not have walks straight off it
     bool stuckPush;    // a bot pushing in place with its speed gone jumps too, then leaves that link (any goal)
     bool reachLevel;   // a bot's waypoint well above it is not reached from under it (hook reachlevel)
     bool dodgeHeavy;   // Smart Gun, SADAR and Minigun bots dodge discs too (walking and a lower jump, as players)
@@ -724,6 +1097,13 @@ struct Config
     bool preFire;     // a Marine bot with a rocket or grenade launcher fires at where a tracker contact will come out
     bool wallRun;     // a Runner bot runs along a wall beside its way instead of the floor
     bool hearShots;   // bots hear gunfire within each weapon's sound radius, as players do
+    float meet;       // sparse maps: the share of a bot's roaming trips that lead to where an enemy is about (0 = off)
+    float meetQuiet;  // ... also in Hunt, and for Survivor's mutants, once nobody has died for this many seconds (0 = off)
+    bool meetWalk;    // ... the enemy nearest on foot is meant, and a place on the way to it, not behind a wall
+    float meetCalm;   // on any map: a bot without an enemy for this many seconds makes such a trip (0 = sparse maps only)
+    float meetSpan;   // ... a map is sparse when its characters, spread evenly, would stand this far from each other
+    float meetSpawn;  // ... and a start point this far from everybody is far enough (0 = the farthest one, the game's rule)
+    int meetDummy;    // test aid: the others' rule takes the first bot for a player; it only roams (1), or stands still (2)
     float stunAim;  // aim error multiplier while stunned (the players' wobbly view; my choice)
     float stunTurn; // turn rate multiplier while stunned (the players' mouse sensitivity while stunned: 0.25)
     bool pounceCry; // a bot's pounce plays the pounce cry other players hear from a pouncing player
@@ -735,6 +1115,7 @@ struct Config
     bool nestedCreate; // engine fix: an object created while another is being created no longer loses its property list
     bool emptySounds;  // engine fix: no fire-and-forget server sound while no client is connected (the engine kept them)
     bool orphanBlasts; // the rocket or grenade of a bot killed before it landed still explodes (hook botorphanblast)
+    bool ghostKills;   // the kill of a bot that is dead itself (a traded blow, a shot in the air, fire) is its own, as a player's
     bool predRange;  // Predator bots fight from the players' ranges (lock range, projectile speeds), not the single-player AI's
     bool netPlay;    // Predator bots count their nets, net on purpose from up to 600 units and run up to a netted target
     bool hotbomb;    // Striker and Stalker bots carry the class's remote bombs: thrown at a target, set off by hand
@@ -752,6 +1133,23 @@ struct Config
     bool travelPounce; // alien bots pounce ahead along their path to cross open ground, as players do
     bool stance;       // a Predalien bot in sight of a gun switches between crouching and standing as it closes in
     bool ladderFire;   // Marine and Predator bots fire from a ladder, as players do
+    bool ladderHatch;  // ladder links through a hatch ('lx' lines with a door): the bot opens it from the ladder and waits
+    bool ladderSlide; // ... and goes round a corner of a ladder's frame, one axis at a time
+    bool spawnPlaces;  // team games: a bot whose start point is cut off takes one of its own race's places
+    bool leaveStart;   // a bot in a start area with a way out only roams to the main area ('playarea' line)
+    bool doorButton;   // buttons that are Doors for the game, not Switches ('press' lines)
+    bool ladderSlant;  // ladders that lean are climbed along their slope (hook 'ladderslant')
+    bool windGo;       // no stop for a blip in a wind that carries people off (BotMgr_TrackerBid)
+    bool doorWake;     // keep every moving door of the map awake, as near a player (UpdateDoors)
+    bool breakLong;    // a bot goes on breaking what still takes its damage after kBreakWait
+    bool breakWays;    // links through what players break ('bx' lines): the bot breaks it and goes on
+    bool ladderStand; // ... and lets the crouch key go before it climbs
+    bool pickupBan;   // health and armor a bot stands at and cannot touch is left alone for a minute (BotMgr_PickupGoal)
+    bool ladderRound;   // a bot behind the panel of a ladder goes round it (LadderRound)
+    bool ladderStraight;   // a bot goes to its ladder's spot in a straight line, and round its panel when it gets no nearer
+    bool ladderUpright;   // a ladder whose exit is far from it, but does not lean, is climbed upright (BotMgr_LadderSlant)
+    bool ladderJump;  // a ladder that starts or ends above the floor: jumped onto, let go of at its lower end
+    bool ladderExits;  // ladder links found by the generator's wider rules ('lx' lines, side 1)
     bool airTail;      // an alien bot whose pounce missed strikes with an uncharged tail (a stun) as it passes
     bool pounceAway;   // a badly hurt Predalien bot whose pounce missed a gunner facing it leaves, pouncing
     bool longPounce;   // a Predalien bot's travel pounces may cut the corners of its route
@@ -779,6 +1177,13 @@ struct Config
 };
 
 BotNav g_nav;
+}
+bool StuckLinkOf(const Bot& b, CAI* ai, int* from, int* to, float* pDist = 0);
+const Bot::LiftStop* LiftStopOf(const Bot& b, CAI* ai, const LTVector& vDest);
+void AvoidStart(Bot& b, LTFLOAT now);
+void LogPushWhy(const Bot& b, CAI* ai, const char* what);   // debug
+namespace
+{
 bool g_navLoaded = false;
 std::vector<Bot> g_bots;
 Config g_cfg;
@@ -815,8 +1220,469 @@ struct DoorInfo
     LTSmartLink hDoor;
     LTFLOAT nextTry;
     LTFLOAT checkAt;   // after an activation: when to see whether it opened (0 = nothing pending)
+    std::vector<LTSmartLink> buttons;   // the switches that open it (none: a door with the Use key)
+    int lastState;     // debug log only
+    int fails;         // presses in a row that did not open it (its switch was still moving, or it is locked)
+    bool hatch;        // a hatch on a ladder's way ('lx', 'hx' lines): left shut when bots.cfg ladderhatch is 0
+    LTFLOAT shutAt;    // when a bot last shut it to pass (PushesDoor)
+    int lid = -1;      // a hatch bots also walk over (bots.cfg hatchlid): its number in g_nav.LadderDoors()
+    std::vector<std::pair<int, int> > ways;   // the graph's links through it (bots.cfg doordeaf; DoorWays, once it is seen shut)
+    bool waysDone = false, quiet = false;
+    std::vector<LTVector> starts;   // where each of these ways comes to the door, at eye height
+    std::vector<std::pair<int, int> > blind;   // the ways that come to it from the side without a switch (bots.cfg doorside; DoorBlind)
+    bool blindDone = false, shut = false;
+    LTFLOAT blindAt = -100.0f;
+    DoorInfo() : nextTry(0.0f), checkAt(0.0f), lastState(-1), fails(0), hatch(false), shutAt(-100.0f) {}
 };
 std::vector<DoorInfo> g_doors;
+// Doors that open by a trigger players walk into ('touchdoor' lines)
+struct TouchDoor
+{
+    LTSmartLink hDoor, hTrigger;
+    std::vector<std::pair<int, int> > shut;   // the graph's links through it from a side none of its triggers reaches (ShutSides)
+    bool shutDone = false;
+};
+std::vector<TouchDoor> g_touchDoors;
+const int kSpushLoops = 6;   // links left in a row at one spot before the bot is removed (LeaveStuckLink)
+const int kDoorTries = 7;    // presses a second apart on a door that does not answer (bots.cfg doorretry); my choice
+const LTFLOAT kTouchWait = 12.0f;  // a bot waits this long in a trigger for its door (PushesDoor)
+const LTFLOAT kHatchWait = 8.0f;   // a bot on a ladder waits this long for its hatch (BotMgr_LadderHold)
+
+// bots.cfg doordeaf: a door that has shut answers to nobody for its CloseWaitTime (Door::TriggerHandler). Bots pressed Use on
+// it in vain, took it for a locked one, and left link after link of the same doorway (dm_pdtemple: open for 2 s, deaf
+// for 10; one UMP3 map in eight has such doors). They know when it listens again, as a player who has met it does: from a
+// path that crosses it meanwhile they turn to another way when that is shorter than the wait, else they stand at the door
+// and press the moment it answers; a door that shuts in their face is pressed at once (it turns back, as for a player),
+// and one that will be deaf for long is not opened by a bot that only walks past.
+void Log(const char* fmt, ...);
+std::string ObjectLabel(HOBJECT h);
+const LTFLOAT kDeafLong = 3.0f;       // a CloseWaitTime from which all that counts; my choice
+const float kDeafSpeed = 450.0f;      // units a second on a path, about a running Marine's
+std::vector<LTVector> g_upright;    // the exits of ladders climbed upright (BotMgr_LadderSlant); per map
+int g_deafHolds = 0, g_deafDetours = 0, g_deafTurned = 0, g_ladRounds = 0;   // DEAFSTAT line
+int g_sidePress = 0, g_sideRounds = 0;
+struct DoorWait : public Door
+{
+    static LTVector Way(Door* d) { return d->*(&DoorWait::m_vMoveDir); }
+    static LTFLOAT Wait(Door* d) { return d->*(&DoorWait::m_fCloseWaitTime); }
+    static HOBJECT Link(Door* d) { return d->*(&DoorWait::m_hDoorLink); }
+    static LTFLOAT Hears(Door* d) { return d->*(&DoorWait::m_fDoorStopTime) + d->*(&DoorWait::m_fCloseWaitTime); }
+};
+
+// a door with the Use key that is deaf for long each time it has shut
+Door* DeafDoor(const DoorInfo& d)
+{
+    HOBJECT hd = g_cfg.doorDeaf && d.buttons.empty() && !d.hatch && d.lid < 0 ? d.hDoor.GetHOBJECT() : LTNULL;
+    Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
+    return door && DoorWait::Wait(door) >= kDeafLong ? door : LTNULL;
+}
+
+// where the segment from 'a' to 'b' enters a box widened by 'r' (a fraction of its length), < 0: nowhere
+float SegmentIntoBox(const LTVector& a, const LTVector& b, const LTVector& c, const LTVector& d, float r)
+{
+    float t0 = 0.0f, t1 = 1.0f;
+    const float p[3] = {a.x - c.x, a.y - c.y, a.z - c.z}, v[3] = {b.x - a.x, b.y - a.y, b.z - a.z}, h[3] = {d.x + r, d.y + r, d.z + r};
+    for (int i = 0; i < 3; ++i)
+    {
+        if (fabsf(v[i]) < 0.001f)
+        {
+            if (fabsf(p[i]) > h[i])
+                return -1.0f;
+            continue;
+        }
+        float u = (-h[i] - p[i]) / v[i], w = (h[i] - p[i]) / v[i];
+        if (u > w)
+            std::swap(u, w);
+        t0 = u > t0 ? u : t0;
+        t1 = w < t1 ? w : t1;
+        if (t0 > t1)
+            return -1.0f;
+    }
+    return t0;
+}
+
+// the links whose way (at half a body's height) goes through the shut door
+void DoorWays(DoorInfo& d, HOBJECT hd, float height = 54.0f, float margin = 4.0f)
+{
+    if (d.waysDone)
+        return;
+    d.waysDone = true;
+    LTVector c, dims;
+    g_pLTServer->GetObjectPos(hd, &c);
+    g_pLTServer->GetObjectDims(hd, &dims);
+    const LTVector up(0.0f, height, 0.0f);
+    for (int i = 0; i < g_nav.NodeCount(); ++i)
+    {
+        const avp2bots::NavNode& n = g_nav.Node(i);
+        for (size_t k = 0; k < n.links.size(); ++k)
+        {
+            const avp2bots::NavLink& l = n.links[k];
+            Vec3 pts[4];
+            int m = 0;
+            pts[m++] = n.pos;
+            if (l.hasEnds)
+            {
+                pts[m++] = l.enter;
+                pts[m++] = l.exit;
+            }
+            else
+                pts[m++] = l.portal;
+            pts[m++] = g_nav.Node(l.to).pos;
+            for (int j = 0; j + 1 < m; ++j)
+            {
+                const LTVector from = LTVector(pts[j].x, pts[j].y, pts[j].z) + up, step = LTVector(pts[j + 1].x, pts[j + 1].y, pts[j + 1].z) + up - from;
+                const float at = SegmentIntoBox(from, from + step, c, dims, margin);
+                if (at >= 0.0f)
+                {
+                    const float len = step.Mag(), back = at * len > 24.0f ? at - 24.0f / len : 0.0f;
+                    d.ways.push_back(std::make_pair(i, l.to));
+                    d.starts.push_back(from + step * back + LTVector(0.0f, 30.0f, 0.0f));
+                    break;
+                }
+            }
+        }
+    }
+    if (g_cfg.debug && !d.quiet)
+        Log("DOORWAYS %s %d links", ObjectLabel(hd).c_str(), (int)d.ways.size());
+}
+
+// bots.cfg touchside: a door that opens by a trigger on one side of it only (UMP3 dm_inferno_beta5: three leaves 512 wide, the trigger
+// behind them) is a wall from the other side while it is shut. Bots pushed against it, and left link after link of the same
+// doorway. Its links from that side are out of the searches as long as it is shut and something else leads there, as the
+// barred ones (bots.cfg linkbar). Adds them to 'out'.
+void RaisedWalls(std::vector<std::pair<int, int> >& out);   // below
+void AddBlind(std::vector<std::pair<int, int> >& avoid);
+
+void ShutSides(std::vector<std::pair<int, int> >& out)
+{
+    RaisedWalls(out);
+    AddBlind(out);
+    if (!g_cfg.touchSide)
+        return;
+    for (size_t k = 0; k < g_touchDoors.size(); ++k)
+    {
+        TouchDoor& t = g_touchDoors[k];
+        HOBJECT hd = t.hDoor.GetHOBJECT();
+        Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
+        if (!door || (door->GetState() != DOORSTATE_CLOSED && (!t.shutDone || door->GetState() != DOORSTATE_CLOSING)))
+            continue;
+        if (!t.shutDone)
+        {
+            t.shutDone = true;
+            LTVector c, d;
+            g_pLTServer->GetObjectPos(hd, &c);
+            g_pLTServer->GetObjectDims(hd, &d);
+            const bool alongX = d.x < d.z;   // the way through it
+            const float thick = alongX ? d.x : d.z;
+            bool side[2] = {false, false}, first = true;
+            for (size_t j = 0; j < g_touchDoors.size(); ++j)
+            {
+                HOBJECT ht = g_touchDoors[j].hDoor.GetHOBJECT() == hd ? g_touchDoors[j].hTrigger.GetHOBJECT() : LTNULL;
+                if (!ht)
+                    continue;
+                first = first && j >= k;
+                LTVector tp, td;
+                g_pLTServer->GetObjectPos(ht, &tp);
+                g_pLTServer->GetObjectDims(ht, &td);
+                const float at = alongX ? tp.x - c.x : tp.z - c.z, r = alongX ? td.x : td.z;
+                side[0] = side[0] || at - r < -thick - 2.0f;
+                side[1] = side[1] || at + r > thick + 2.0f;
+            }
+            // (a slab in a floor, or as thick as wide: which way through it is not clear)
+            if (!first || side[0] == side[1] || d.y < 24.0f || thick > 0.7f * max(d.x, d.z))
+                continue;
+            DoorInfo ways;
+            DoorWays(ways, hd);
+            for (size_t i = 0; i < ways.ways.size(); ++i)
+            {
+                const Vec3 &a = g_nav.Node(ways.ways[i].first).pos, &b = g_nav.Node(ways.ways[i].second).pos;
+                const float from = alongX ? a.x - c.x : a.z - c.z, to = alongX ? b.x - c.x : b.z - c.z;
+                if (from * to < 0.0f && !side[from > 0.0f ? 1 : 0])
+                    t.shut.push_back(ways.ways[i]);
+            }
+            Log("SHUTSIDE %s opens from its %s side only: %d of %d links", ObjectLabel(hd).c_str(),
+                alongX ? (side[1] ? "+x" : "-x") : (side[1] ? "+z" : "-z"), (int)t.shut.size(), (int)ways.ways.size());
+        }
+        out.insert(out.end(), t.shut.begin(), t.shut.end());
+    }
+}
+
+// bots.cfg doorside: a door opened by a switch is pressed from up to 64 units, and the graph crosses it both ways. With all its switches on
+// one side (47 doors on 28 UMP3 maps) bots on the other side worked them through the shut door, which no player can. A switch is of
+// use from 'eye' unless the shut leaf stands between them: it is on the other side, and nothing leads past the leaf to it.
+bool ButtonServes(HOBJECT hd, HOBJECT hs, const LTVector& eye)
+{
+    LTVector c, h, b, bh;
+    g_pLTServer->GetObjectPos(hd, &c);
+    g_pLTServer->GetObjectDims(hd, &h);
+    g_pLTServer->GetObjectPos(hs, &b);
+    g_pLTServer->GetObjectDims(hs, &bh);
+    const bool z = h.z < h.x;
+    const float thick = z ? h.z : h.x, wide = z ? h.x : h.z;
+    if (thick * 2.0f > wide || thick > h.y)
+        return true;   // no upright leaf: it has no two sides
+    const float db = z ? b.z - c.z : b.x - c.x, hb = z ? bh.z : bh.x, de = z ? eye.z - c.z : eye.x - c.x;
+    if (fabsf(db) - hb < thick || (db > 0.0f) == (de > 0.0f))
+        return true;
+    IntersectQuery q;
+    IntersectInfo info;
+    q.m_From = eye;
+    q.m_To = b;
+    q.m_Flags = IGNORE_NONSOLID;
+    return !g_pLTServer->IntersectSegment(&q, &info) || info.m_hObject == hs;
+}
+
+// the ways through a shut door on whose side it has no switch
+void DoorBlind(DoorInfo& d, HOBJECT hd)
+{
+    if (d.blindDone)
+        return;
+    d.blindDone = true;
+    DoorWays(d, hd);
+    LTVector c, h;
+    g_pLTServer->GetObjectPos(hd, &c);
+    g_pLTServer->GetObjectDims(hd, &h);
+    for (size_t i = 0; i < d.ways.size(); ++i)
+    {
+        // (a waypoint in the doorway: the ways from it to its own side do not go through the leaf)
+        const Vec3 &a = g_nav.Node(d.ways[i].first).pos, &b = g_nav.Node(d.ways[i].second).pos;
+        const float da = h.z < h.x ? a.z - c.z : a.x - c.x, db = h.z < h.x ? b.z - c.z : b.x - c.x;
+        if (da * db > 0.0f || da == 0.0f)
+            continue;
+        bool serves = false;
+        for (size_t s = 0; s < d.buttons.size() && !serves; ++s)
+            serves = !d.buttons[s].GetHOBJECT() || ButtonServes(hd, d.buttons[s].GetHOBJECT(), d.starts[i]);
+        if (!serves)
+            d.blind.push_back(d.ways[i]);
+    }
+    if (!d.blind.empty())
+        Log("DOORSIDE %s: no switch on one side, %d of its %d ways", ObjectLabel(hd).c_str(), (int)d.blind.size(), (int)d.ways.size());
+}
+
+// these ways, as long as the doors are shut
+void AddBlind(std::vector<std::pair<int, int> >& avoid)
+{
+    if (!g_cfg.doorSide)
+        return;
+    for (size_t k = 0; k < g_doors.size(); ++k)
+        if (g_doors[k].shut && !g_doors[k].blind.empty())
+            avoid.insert(avoid.end(), g_doors[k].blind.begin(), g_doors[k].blind.end());
+}
+
+// the bot's path goes through this door (or it has none: then who knows)
+bool PathThroughDoor(const Bot& b, const DoorInfo& d)
+{
+    if (b.pathNodes.empty() || !d.waysDone)
+        return true;
+    int f = b.pathStart;
+    for (size_t i = 0; i < b.pathNodes.size(); ++i)
+    {
+        for (size_t k = 0; k < d.ways.size(); ++k)
+            if (d.ways[k].first == f && d.ways[k].second == b.pathNodes[i])
+                return true;
+        f = b.pathNodes[i];
+    }
+    return false;
+}
+
+// The path a -> nodes crosses doors that will still be deaf when the bot gets there: the time lost before the worst of them,
+// and all these doors' links
+float DeafWait(int a, const std::vector<int>& nodes, LTFLOAT now, std::vector<std::pair<int, int> >* shut, float* length)
+{
+    float worst = 0.0f, len = 0.0f;
+    int f = a;
+    std::vector<char> seen(g_doors.size(), 0);
+    for (size_t i = 0; i < nodes.size(); ++i)
+    {
+        for (size_t k = 0; k < g_doors.size(); ++k)
+        {
+            const DoorInfo& d = g_doors[k];
+            if (seen[k] || d.ways.empty() || std::find(d.ways.begin(), d.ways.end(), std::make_pair(f, nodes[i])) == d.ways.end())
+                continue;
+            seen[k] = 1;
+            Door* door = DeafDoor(d);
+            if (!door || door->GetState() != DOORSTATE_CLOSED)
+                continue;
+            const LTFLOAT hears = d.nextTry > now + 3.0f && d.nextTry > DoorWait::Hears(door) ? d.nextTry : DoorWait::Hears(door);
+            const float wait = (float)(hears - now) - len / kDeafSpeed;
+            if (wait <= 0.5f)
+                continue;
+            worst = wait > worst ? wait : worst;
+            if (shut)
+                shut->insert(shut->end(), d.ways.begin(), d.ways.end());
+        }
+        len += avp2bots::Dist(g_nav.Node(f).pos, g_nav.Node(nodes[i]).pos);
+        f = nodes[i];
+    }
+    if (length)
+        *length = len;
+    return worst;
+}
+
+// A bot in front of a deaf door on its way stands still until the door listens (from BotMgr_LiftHold: the move waits)
+bool DoorHold(Bot& b, CAI* ai, const LTVector& vDest)
+{
+    if (!g_cfg.doorDeaf || g_doors.empty() || ai->GetUp().y <= 0.9f)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const LTVector& p = ai->GetPosition();
+    const LTVector way(vDest.x - p.x, 0.0f, vDest.z - p.z);
+    const float far_ = way.Mag();
+    if (far_ < 1.0f)
+        return false;
+    for (size_t k = 0; k < g_doors.size(); ++k)
+    {
+        Door* door = DeafDoor(g_doors[k]);
+        if (!door || door->GetState() != DOORSTATE_CLOSED)
+            continue;
+        const LTFLOAT hears = DoorWait::Hears(door);
+        if (now >= hears)
+            continue;
+        LTVector c, d;
+        HOBJECT hd = g_doors[k].hDoor.GetHOBJECT();
+        g_pLTServer->GetObjectPos(hd, &c);
+        g_pLTServer->GetObjectDims(hd, &d);
+        const float t = SegmentIntoBox(p, p + way, c, d, 2.0f);
+        if (t < 0.0f || t * far_ > ai->GetDims().x + 20.0f)
+            continue;
+        if (b.deafHears != hears)
+        {
+            // once for each time it shuts: is another way shorter than the wait? (DeafWait, BotMgr_FindPath)
+            b.deafHears = hears;
+            ++g_deafHolds;
+            if (g_cfg.debug)
+                Log("DOORDEAF %s waits %.1f s at %s", b.name.c_str(), (float)(hears - now), ObjectLabel(hd).c_str());
+            if (hears - now > 1.0f)
+            {
+                b.pathNodes.clear();
+                b.repathNow = b.fightRepath = true;
+                b.blockedAt = now;
+                return false;
+            }
+        }
+        b.liftHoldAt = now;   // (stands still on purpose: no STUCK, no stuck jump)
+        if (ai->CanDoNewAction() && dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        {
+            ai->Stop();
+            ai->SetNextAction(CAI::ACTION_IDLE);
+        }
+        return true;
+    }
+    return false;
+}
+
+// A bot at a door of the graph that is still moving (or was just pressed) waits for it: that is no stuck link.
+bool WaitsForDoor(const LTVector& p)
+{
+    for (size_t k = 0; k < g_doors.size(); ++k)
+    {
+        HOBJECT hd = g_doors[k].hDoor.GetHOBJECT();
+        Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
+        if (!door || door->GetState() == DOORSTATE_OPEN || (g_doors[k].hatch && !g_cfg.ladderHatch))
+            continue;
+        if (door->GetState() == DOORSTATE_CLOSED && g_doors[k].nextTry > g_pLTServer->GetTime() + 3.0f)
+            continue;   // it did not open: a real obstacle
+        LTVector dp, dd;
+        g_pLTServer->GetObjectPos(hd, &dp);
+        g_pLTServer->GetObjectDims(hd, &dd);
+        // the door's own way, not only where it is now: a sinking door leaves its doorway
+        if (fabsf(p.x - dp.x) < dd.x + 48.0f && fabsf(p.z - dp.z) < dd.z + 48.0f && fabsf(p.y - dp.y) < 3.0f * dd.y + 48.0f)
+            return true;
+    }
+    return false;
+}
+
+// The lifts of the graph (bots.cfg lifts; BotNav's Lifts()): a Door that travels up or down with riders on it. At rest at
+// the bottom or top it is CLOSED (level 0, where the map has it) or OPEN (level 1).
+struct LiftRun
+{
+    LTSmartLink hDoor;
+    std::vector<LTSmartLink> buttons;
+    float base;          // where riders stand, above the door object's position
+    bool known;          // base is set (the lift was seen at rest)
+    LTFLOAT nextPress;
+    LiftRun() : base(0.0f), known(false), nextPress(0.0f) {}
+};
+std::vector<LiftRun> g_lifts;
+int g_liftCalls = 0, g_liftRides = 0, g_liftDone = 0, g_liftFails = 0;
+
+Door* LiftDoor(int k)
+{
+    HOBJECT h = k >= 0 && k < (int)g_lifts.size() ? g_lifts[k].hDoor.GetHOBJECT() : LTNULL;
+    return h ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(h)) : LTNULL;
+}
+
+// (characters stand on lifts and beside them)
+LTBOOL LiftRayFilter(HOBJECT hObj, void*)
+{
+    LPBASECLASS p = hObj ? g_pLTServer->HandleToObject(hObj) : 0;
+    return p && (dynamic_cast<CCharacter*>(p) || dynamic_cast<CCharacterHitBox*>(p) || dynamic_cast<BodyProp*>(p)) ? LTFALSE : LTTRUE;
+}
+
+// at rest at this level (0, 1)
+bool LiftIsAt(Door* door, int level)
+{
+    return door->GetState() == (uint32)(level ? DOORSTATE_OPEN : DOORSTATE_CLOSED);
+}
+
+// bots.cfg liftfoot: the corners of a round platform's box are the floor round its shaft (sw_deathstar_v2 Door2, a disc 382 wide with a
+// railing): bots there "stood on the lift", every path began with a walk to its middle and they pushed against the railing until they
+// were removed. True when the lift is what lies under the feet, or nothing does.
+bool OnPlatform(const Vec3& feet, HOBJECT hLift, float top)
+{
+    bool other = false;
+    for (int k = 0; k < 5; ++k)
+    {
+        const float dx = k == 4 ? 0.0f : (k & 1) ? 12.0f : -12.0f, dz = k == 4 ? 0.0f : (k & 2) ? 12.0f : -12.0f;
+        IntersectQuery q;
+        IntersectInfo info;
+        q.m_From = LTVector(feet.x + dx, (feet.y > top ? feet.y : top) + 20.0f, feet.z + dz);
+        q.m_To = LTVector(feet.x + dx, top - 24.0f, feet.z + dz);
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        q.m_FilterFn = LiftRayFilter;
+        q.m_pUserData = 0;
+        if (!g_pLTServer->IntersectSegment(&q, &info))
+            continue;
+        if (info.m_hObject == hLift)
+            return true;
+        other = true;
+    }
+    return !other;
+}
+
+// the lift a body with its feet there rides or stands on (-1: none); pTop: the platform's height
+int LiftUnder(const Vec3& feet, float* pTop)
+{
+    const std::vector<avp2bots::LiftInfo>& info = g_nav.Lifts();
+    for (size_t k = 0; k < g_lifts.size() && k < info.size(); ++k)
+    {
+        const avp2bots::LiftInfo& l = info[k];
+        if (!g_lifts[k].known || feet.x < l.x0 - 8.0f || feet.x > l.x1 + 8.0f || feet.z < l.z0 - 8.0f || feet.z > l.z1 + 8.0f)
+            continue;
+        HOBJECT h = g_lifts[k].hDoor.GetHOBJECT();
+        if (!h)
+            continue;
+        LTVector dp;
+        g_pLTServer->GetObjectPos(h, &dp);
+        const float top = dp.y + g_lifts[k].base;
+        if (fabsf(feet.y - top) > 28.0f || (g_cfg.liftFoot && !OnPlatform(feet, h, top)))
+            continue;
+        if (pTop)
+            *pTop = top;
+        return (int)k;
+    }
+    return -1;
+}
+
+// bots a teleporter moved in this frame: their AI is told in the next update (UpdateTeleported)
+struct TeleportedBot
+{
+    LTSmartLink hBot;
+    LTVector from;
+    Vec3 end;
+    LTFLOAT at;
+};
+std::vector<TeleportedBot> g_teleported;
 
 // Health and armor pickups (Marine bots take them like players, see hook 'botpickup', and go for them
 // when hurt and not fighting).
@@ -824,6 +1690,7 @@ struct PickupInfo
 {
     LTSmartLink hPickup;
     bool health;  // else armor
+    LTFLOAT bannedUntil = 0.0f;   // a bot stood on its spot and did not touch it (bots.cfg pickupban)
 };
 std::vector<PickupInfo> g_pickups;
 // Weapon pickups (bots.cfg weaponpickups): they exist only when the server runs without class weapons
@@ -854,6 +1721,23 @@ std::string g_map;
 
 void Log(const char* fmt, ...);
 struct Bot;
+void NoteStuckLink(const Bot& b, int from, int to, int points);
+void NoWayTick(Bot& b, CAI* ai, LTFLOAT now);
+void AcidTick(Bot& b, CAI* ai, LTFLOAT now);
+void NoWayUpkeep(Bot& b, CAI* ai, LTFLOAT now);
+void VoidDeath(Bot& b, LTFLOAT now, HOBJECT killer);   // (BotVoid.inl)
+void AirWatch(Bot& b, CAI* ai, LTFLOAT now);
+void JumpDrive(CAI* ai, LTFLOAT now);
+bool LowWayLearn(Bot& b, CAI* ai, int from, int to);
+bool StandsAt(const avp2bots::Vec3& floor, const LTVector& dims);
+bool CrouchesAt(const avp2bots::Vec3& from, const avp2bots::Vec3& at, float half);
+int g_lowJumps = 0;   // bots.cfg lowjump: jumps made crouched
+std::map<std::pair<int, int>, char> g_cubeRoom;   // bots.cfg lowduck 1: low links the wall walker's cube has room on (1) or not (0)
+void LogVoidStats();
+bool FlightLands(CAI* ai, const LTVector& from, const LTVector& vel, float topY);
+extern int g_pounceVoid, g_pounceOff;
+std::string LearnBlock(const Vec3& mn, const Vec3& mx, int* waypoints, int* links);
+bool CabinWait(const Bot& b, LTFLOAT now);
 int SurvivorRace(bool mutant);      // Species value, or -1
 int HuntRace(int role);             // Species value of hunters (0) or prey (1), or -1
 int EvacRace(int role);             // Species value of the Evac defenders (0) or attackers (1), or -1
@@ -863,17 +1747,28 @@ bool TMMode();                      // Evac or Overrun: two races, lives, rounds
 int HuntJoinRole();                 // role a new bot takes in Hunt (the players' join rule)
 bool LifecycleOn();                 // the server's lifecycle option applies to bots now
 void LifecycleBurst(Bot& b, const LTVector& pos, const LTRotation& rot, int hostSet, bool fallback = false);
+int SpeciesOf(const CCharacter* c);  // a character's race (enum Species), -1 = none
 int RaceSpecies(int race);          // BotSpecies for a Species value, or -1
 void ScoreRowAdd(Bot& b);
 void ScoreRowRemove(Bot& b);
+void MeetDeath();                   // somebody died (BotMgr_MeetDest)
+void MeetStart();                   // how far apart the characters are on this map (BotMgr_MeetDest)
 void BuildAmbushData();             // wall ambush spots and busy routes of the map (BotMgr_AmbushPick)
 void TrafficTick(LTFLOAT now);
 void LogAmbushStats();
+void BotMgr_SwimDeath(Bot& b, LTFLOAT now, int deathType);   // bots.cfg swim (SwimUpkeep)
+void LogSwimStats();
 std::string ObjectLabel(HOBJECT h);
 void LogPounceReach();
 void HugHunt(Bot& b, CAI* ai, LTFLOAT now);
 bool HugAvoid(const Bot& b, CAI* ai, const CCharacter* victim);
 } // namespace
+
+// (bots.cfg firereact, aimreturn, cloakstill: defined with BotMgr_OnFire and CloakZone below)
+static void ReactUpkeep(Bot& b, CAI* ai, LTFLOAT now, bool inView);
+static bool ReactReady(Bot& b, CAI* ai, LTFLOAT now, bool inView, LTFLOAT ahead = 0.0f);
+static void LogCloakLooks();
+static bool Burning(HOBJECT h);
 
 void BotMgr_Log(const char* fmt, ...)
 {
@@ -896,7 +1791,9 @@ void BotMgr_Log(const char* fmt, ...)
     }
 }
 
+bool SpawnOnIsland(const LTVector& vPos, BotNav::SpawnKind kind);
 namespace {
+int GameTypeNow();
 
 void Log(const char* fmt, ...)
 {
@@ -925,14 +1822,14 @@ void ApplySkill(const std::set<std::string>& written)
         return;
     // dodge: the chance to try a disc dodge (5 = always, as before skill levels had it); react: bots.cfg dodgereact
     // early: bots.cfg dodgeearly (level 6: a player asked for disc dodges "50 % better")
-    struct Level { float accuracy, see, cloakNear, cloakFar, cloakAim, cloakAimBlind, alert, jump, dodge, react, hop, nearHit, early; };
+    struct Level { float accuracy, see, cloakNear, cloakFar, cloakAim, cloakAimBlind, alert, jump, dodge, react, hop, nearHit, early, react2, farErr, ret, still; };
     static const Level kLevels[6] = {
-        {0.25f, 0.6f, 250.0f, 600.0f, 2.5f, 4.0f, 3.0f, 0.05f, 0.20f, 0.25f, 0.10f, 0.30f, 0.35f},     // 1
-        {0.40f, 0.8f, 300.0f, 700.0f, 2.2f, 3.5f, 4.0f, 0.10f, 0.35f, 0.25f, 0.20f, 0.45f, 0.35f},     // 2
-        {0.50f, 1.0f, 300.0f, 800.0f, 2.0f, 3.0f, 5.0f, 0.15f, 0.50f, 0.25f, 0.30f, 0.60f, 0.35f},     // 3 = the defaults
-        {0.70f, 1.4f, 400.0f, 1100.0f, 1.6f, 2.2f, 7.0f, 0.25f, 0.75f, 0.25f, 0.45f, 0.75f, 0.35f},    // 4
-        {0.90f, 2.0f, 500.0f, 1500.0f, 1.25f, 1.5f, 10.0f, 0.35f, 1.00f, 0.25f, 0.60f, 0.90f, 0.35f},  // 5
-        {0.95f, 2.5f, 700.0f, 2500.0f, 1.1f, 1.3f, 12.0f, 0.40f, 1.00f, 0.15f, 0.70f, 1.00f, 0.50f},   // 6
+        {0.25f, 0.6f, 250.0f, 600.0f, 2.5f, 4.0f, 3.0f, 0.05f, 0.20f, 0.25f, 0.10f, 0.30f, 0.35f, 0.60f, 3.0f, 3.0f, 0.50f},     // 1
+        {0.40f, 0.8f, 300.0f, 700.0f, 2.2f, 3.5f, 4.0f, 0.10f, 0.35f, 0.25f, 0.20f, 0.45f, 0.35f, 0.50f, 2.4f, 2.5f, 0.55f},     // 2
+        {0.50f, 1.0f, 300.0f, 800.0f, 2.0f, 3.0f, 5.0f, 0.15f, 0.50f, 0.25f, 0.30f, 0.60f, 0.35f, 0.40f, 2.0f, 2.5f, 0.60f},     // 3 = the defaults
+        {0.70f, 1.4f, 400.0f, 1100.0f, 1.6f, 2.2f, 7.0f, 0.25f, 0.75f, 0.25f, 0.45f, 0.75f, 0.35f, 0.35f, 1.8f, 2.0f, 0.65f},    // 4
+        {0.90f, 2.0f, 500.0f, 1500.0f, 1.25f, 1.5f, 10.0f, 0.35f, 1.00f, 0.25f, 0.60f, 0.90f, 0.35f, 0.30f, 1.6f, 1.75f, 0.65f},  // 5
+        {0.95f, 2.5f, 700.0f, 2500.0f, 1.1f, 1.3f, 12.0f, 0.40f, 1.00f, 0.15f, 0.70f, 1.00f, 0.50f, 0.30f, 1.5f, 1.5f, 0.70f},   // 6
     };
     const Level& l = kLevels[g_cfg.skillLevel - 1];
     if (!written.count("accuracy"))
@@ -961,6 +1858,14 @@ void ApplySkill(const std::set<std::string>& written)
         g_cfg.nearMiss = l.nearHit;
     if (!written.count("dodgeearly"))
         g_cfg.dodgeEarly = l.early;
+    if (!written.count("firereact"))
+        g_cfg.fireReact = l.react2;
+    if (!written.count("aimfarerr"))
+        g_cfg.aimFarErr = l.farErr;
+    if (!written.count("aimreturn"))
+        g_cfg.aimReturn = l.ret;
+    if (!written.count("cloakstill"))
+        g_cfg.cloakStill = l.still;
 }
 
 // A bots.cfg key naming a class ("sniper", "snipers", "Smartgunner"; "marauder" and "berserker" for the game's
@@ -986,8 +1891,11 @@ int ClassIndexByKey(const char* key)
     return -1;
 }
 
+bool g_cfgLoaded = false;   // bots.cfg (or the defaults) read once: the factors on players' rules wait for it
+
 void LoadConfig()
 {
+    g_cfgLoaded = true;
     g_cfg.count[BOT_MARINE] = 2;
     g_cfg.count[BOT_ALIEN] = 2;
     g_cfg.count[BOT_PREDATOR] = 2;
@@ -1019,6 +1927,13 @@ void LoadConfig()
     g_cfg.splashProps = true;
     g_cfg.pipePrimary = true;
     g_cfg.crawl = true;
+    g_cfg.crawlEarly = true;
+    g_cfg.crawlReach = true;
+    g_cfg.lowWays = true;
+    g_cfg.alienLadder = false;
+    g_cfg.doorSide = true;
+    g_cfg.hatchLid = g_cfg.touchDoor = g_cfg.crawlMerge = g_cfg.mateNoise = g_cfg.climbKeep = g_cfg.doorRetry = g_cfg.doorDeaf = g_cfg.ladderUpright = g_cfg.ladderRound = g_cfg.pickupBan = g_cfg.dropWatch = g_cfg.bigMapSpread = g_cfg.breakFloor = g_cfg.propGo = g_cfg.floorGone = g_cfg.smallStep = g_cfg.trapRoom = g_cfg.ladderStraight = true;
+    g_cfg.lowTest = false;
     g_cfg.preferDrops = true;
     g_cfg.headroom = true;
     g_cfg.survHunt = true;
@@ -1032,6 +1947,8 @@ void LoadConfig()
     g_cfg.dm = true;
     g_cfg.teamdm = true;
     g_cfg.score = true;
+    g_cfg.bigMapFill = 0;
+    g_cfg.fillCalm = 33.0f;
     g_cfg.fill = 0;
     g_cfg.scoreboard = false;
     g_cfg.listbots = false;
@@ -1040,11 +1957,27 @@ void LoadConfig()
     g_cfg.evac = true;
     g_cfg.overrun = false;
     g_cfg.evacAttackers = 0.5f;
+    g_cfg.evacBalance = true;
+    g_cfg.evacGate = true;
+    g_cfg.gateAgain = true;
+    g_cfg.evacTask = true;
+    g_cfg.overSearch = true;
+    g_cfg.liftCabin = true;
+    g_cfg.doorCrush = true;
+    g_cfg.crawlClimb = true;
     g_cfg.evacGuards = 0.0f;  // 0.4 measured: defenders won 69 % vs 52 % without (gd_on/gd_off): split hunters lose
     // players: "they see cloak"; stricter values measured with no change in bot-vs-bot K/D (sl_cloak vs sl_base, DM bal9 x 3)
     g_cfg.cloakNear = 300.0f;
     g_cfg.cloakFar = 800.0f;
     g_cfg.cloakSpeed = 250.0f;
+    g_cfg.cloakStill = 0.6f;
+    g_cfg.fireReact = 0.4f;
+    g_cfg.fireReactBots = false;
+    g_cfg.aimFar = 1750.0f;
+    g_cfg.aimFarErr = 2.0f;
+    g_cfg.aimReturn = 2.5f;
+    g_cfg.discSpeedFree = 1.0f;
+    g_cfg.cloakCost = 1.0f;
     g_cfg.evacGroup = false;  // measured: no better (eg_on vs eg_off: defenders 42 vs 43 %)
     g_cfg.lifecycle = true;
     g_cfg.hugBody = true;
@@ -1070,6 +2003,10 @@ void LoadConfig()
     g_cfg.heavyWalk = true;
     g_cfg.travelSwitch = true;
     g_cfg.springJump = true;
+    g_cfg.swim = true;
+    g_cfg.swimLift = true;
+    g_cfg.swimDebug = false;
+    g_cfg.lifts = true;
     g_cfg.climbCost = 2.0f;
     g_cfg.predMelee = 0.5f;
     g_cfg.rearmJump = true;
@@ -1086,6 +2023,79 @@ void LoadConfig()
     g_cfg.dodgeJump = true;
     g_cfg.dodgeEarly = 0.35f;
     g_cfg.stuckPush = true;
+    g_cfg.meleeStale = g_cfg.setFix = g_cfg.passFar = true;
+    g_cfg.stuckFar = g_cfg.wallFlag = true;
+    g_cfg.dropClear = true;
+    g_cfg.lineBack = g_cfg.skipClear = g_cfg.liftMid = g_cfg.dropTurn = g_cfg.pointHeld = g_cfg.touchSide = g_cfg.waterStart = g_cfg.ladderTurn = g_cfg.roundAlt = g_cfg.crawlDrop = g_cfg.springHang = g_cfg.landBack = g_cfg.clipWet = g_cfg.leapWall = g_cfg.landOpen = g_cfg.npcStill = g_cfg.raisedWall = g_cfg.idleDoor = true;
+    g_cfg.dropDoor = true;
+    g_cfg.swimClimb = true;
+    g_cfg.bedStart = true;
+    g_cfg.zoneAround = g_cfg.footRoom = g_cfg.brimLow = g_cfg.dropCrawl = g_cfg.wetStart = g_cfg.dropExact = g_cfg.endRoom = g_cfg.pounceWide = g_cfg.zoneStand = g_cfg.popAgain = g_cfg.lineJump = true;
+    g_cfg.cornerSlip = false;   // cornerstep does it earlier, and only where the body has room
+    g_cfg.wideBody = true;
+    g_cfg.roamCheck = true;
+    g_cfg.goalReach = true;
+    g_cfg.wallUp = false;   // (raisedwall does it better: dm_abrechnung_1.2 66 blocks with this one, 19 with that, 39 with both)
+    g_cfg.cornerStep = true;
+    g_cfg.offWall = true;
+    g_cfg.itemWall = true;
+    g_cfg.liftGate = true;
+    g_cfg.volumeHurt = true;
+    g_cfg.ladderGraph = true;
+    g_cfg.offFight = true;
+    g_cfg.cornerStart = true;
+    g_cfg.npcImmune = true;
+    g_cfg.npcCage = true;
+    g_cfg.dropBar = true;
+    g_cfg.liftLeave = true;
+    g_cfg.roamOut = true;
+    g_cfg.lowLand = true;
+    g_cfg.pullWater = true;
+    g_cfg.trapSwim = true;
+    g_cfg.acidOut = g_cfg.faceEdge = true;
+    g_cfg.noWayFast = true;
+    g_cfg.unreach = true;
+    g_cfg.linkBar = true;
+    g_cfg.learnKeep = true;
+    g_cfg.trapOut = true;
+    g_cfg.offEdge = true;
+    g_cfg.voidTrace = 0;
+    g_cfg.airAccel = true;
+    g_cfg.wallSpeed = 1;
+    g_cfg.airSteer = true;
+    g_cfg.edgeBrake = true;
+    g_cfg.pounceVoid = true;
+    g_cfg.glideStop = true;
+    g_cfg.jumpArc = true;
+    g_cfg.wallGuard = true;
+    g_cfg.wallHold = true;
+    g_cfg.wallTurn = true;
+    g_cfg.wallStart = true;
+    g_cfg.wedgeFree = true;
+    g_cfg.slideHop = true;
+    g_cfg.slantBox = true;
+    g_cfg.liftWait = true;
+    g_cfg.itemLock = true;
+    g_cfg.overPath = true;
+    g_cfg.leafStep = true;
+    g_cfg.endWall = true;
+    g_cfg.startRail = true;
+    g_cfg.liftFoot = true;
+    g_cfg.ladderLet = true;
+    g_cfg.floorSnap = true;
+    g_cfg.headLearn = true;
+    g_cfg.headRays = true;
+    g_cfg.crawlRoom = true;
+    g_cfg.lowJump = true;
+    g_cfg.lowDuck = 2;
+    g_cfg.ambushLeap = true;
+    g_cfg.liftFree = true;
+    g_cfg.glideHold = true;
+    g_cfg.glideRoom = true;
+    g_cfg.climbChase = true;
+    g_cfg.climbMerge = true;
+    g_cfg.crawlSide = true;
+    g_pushGuard = true;
     g_cfg.reachLevel = true;
     g_cfg.dodgeHeavy = true;
     g_cfg.jumpStand = true;
@@ -1119,6 +2129,13 @@ void LoadConfig()
     g_cfg.wallRun = true;    // on: package e (A/B, all keys on: no species out of line)
     g_cfg.wallRunMax = 1;
     g_cfg.hearShots = true;   // on: package e (A/B: no species out of line)
+    g_cfg.meet = 0.8f;
+    g_cfg.meetSpan = 1450.0f;
+    g_cfg.meetQuiet = 40.0f;
+    g_cfg.meetWalk = true;
+    g_cfg.meetCalm = 12.0f;
+    g_cfg.meetSpawn = 2000.0f;
+    g_cfg.meetDummy = 0;
     g_cfg.stunAim = 3.0f;
     g_cfg.stunTurn = 0.25f;
     g_cfg.pounceCry = true;
@@ -1145,6 +2162,7 @@ void LoadConfig()
     g_cfg.nestedCreate = true;
     g_cfg.emptySounds = true;
     g_cfg.orphanBlasts = true;
+    g_cfg.ghostKills = true;
     g_cfg.predRange = true;
     g_cfg.netPlay = true;
     g_cfg.hotbomb = true;
@@ -1160,6 +2178,19 @@ void LoadConfig()
     g_cfg.travelPounce = true;  // on: package e (A/B, all keys on: no species out of line)
     g_cfg.stance = true;        // on: package e (A/B, all keys on: no species out of line)
     g_cfg.ladderFire = true;
+    g_cfg.ladderHatch = true;
+    g_cfg.ladderSlide = true;
+    g_cfg.ladderStand = true;
+    g_cfg.ladderJump = true;
+    g_cfg.ladderExits = true;
+    g_cfg.breakWays = true;
+    g_cfg.spawnPlaces = true;
+    g_cfg.doorButton = true;
+    g_cfg.leaveStart = true;
+    g_cfg.windGo = true;
+    g_cfg.doorWake = true;
+    g_cfg.breakLong = true;
+    g_cfg.ladderSlant = true;
     g_cfg.airTail = true;
     g_cfg.pounceAway = false;   // off: 2026-12-10 tests, 5 retreats, none pounced (the travel pounce rarely fits), one ran toward the gun
     g_cfg.longPounce = true;
@@ -1189,7 +2220,11 @@ void LoadConfig()
         else if (!_stricmp(key, "cloakaimblind")) g_cfg.cloakAimBlind = Clamp(value, 1.0f, 5.0f);
         else if (!_stricmp(key, "recloakquick")) g_cfg.recloakQuick = value != 0.0f;
         else if (!_stricmp(key, "travelswitch")) g_cfg.travelSwitch = value != 0.0f;
+        else if (!_stricmp(key, "lifts")) g_cfg.lifts = value != 0.0f;
         else if (!_stricmp(key, "springjump")) g_cfg.springJump = value != 0.0f;
+        else if (!_stricmp(key, "swim")) g_cfg.swim = value != 0.0f;
+        else if (!_stricmp(key, "swimlift")) g_cfg.swimLift = value != 0.0f;
+        else if (!_stricmp(key, "swimdebug")) g_cfg.swimDebug = value != 0.0f;
         else if (!_stricmp(key, "climbcost")) g_cfg.climbCost = value < 0.5f ? 0.5f : (value > 4.0f ? 4.0f : value);
         else if (!_stricmp(key, "rearmjump")) g_cfg.rearmJump = value != 0.0f;
         else if (!_stricmp(key, "nearmiss")) g_cfg.nearMiss = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
@@ -1205,7 +2240,99 @@ void LoadConfig()
         else if (!_stricmp(key, "animwait")) g_cfg.animWait = value < 0.1f ? 0.1f : (value > 5.0f ? 5.0f : value);
         else if (!_stricmp(key, "dodgejump")) g_cfg.dodgeJump = value != 0.0f;
         else if (!_stricmp(key, "dodgeearly")) g_cfg.dodgeEarly = value < 0.15f ? 0.15f : (value > 1.0f ? 1.0f : value);
+        else if (!_stricmp(key, "dropdoor")) g_cfg.dropDoor = value != 0.0f;
+        else if (!_stricmp(key, "swimclimb")) g_cfg.swimClimb = value != 0.0f;
+        else if (!_stricmp(key, "bedstart")) g_cfg.bedStart = value != 0.0f;
+        else if (!_stricmp(key, "zonearound")) g_cfg.zoneAround = value != 0.0f;
+        else if (!_stricmp(key, "footroom")) g_cfg.footRoom = value != 0.0f;
+        else if (!_stricmp(key, "brimlow")) g_cfg.brimLow = value != 0.0f;
+        else if (!_stricmp(key, "dropcrawl")) g_cfg.dropCrawl = value != 0.0f;
+        else if (!_stricmp(key, "dropexact")) g_cfg.dropExact = value != 0.0f;
+        else if (!_stricmp(key, "zonestand")) g_cfg.zoneStand = value != 0.0f;
+        else if (!_stricmp(key, "linejump")) g_cfg.lineJump = value != 0.0f;
+        else if (!_stricmp(key, "popagain")) g_cfg.popAgain = value != 0.0f;
+        else if (!_stricmp(key, "pouncewide")) g_cfg.pounceWide = value != 0.0f;
+        else if (!_stricmp(key, "endroom")) g_cfg.endRoom = value != 0.0f;
+        else if (!_stricmp(key, "cornerslip")) g_cfg.cornerSlip = value != 0.0f;
+        else if (!_stricmp(key, "wetstart")) g_cfg.wetStart = value != 0.0f;
+        else if (!_stricmp(key, "dropclear")) g_cfg.dropClear = value != 0.0f;
+        else if (!_stricmp(key, "lineback")) g_cfg.lineBack = value != 0.0f;
+        else if (!_stricmp(key, "skipclear")) g_cfg.skipClear = value != 0.0f;
+        else if (!_stricmp(key, "liftmid")) g_cfg.liftMid = value != 0.0f;
+        else if (!_stricmp(key, "meleestale")) g_cfg.meleeStale = value != 0.0f;
+        else if (!_stricmp(key, "setfix")) g_cfg.setFix = value != 0.0f;
+        else if (!_stricmp(key, "passfar")) g_cfg.passFar = value != 0.0f;
+        else if (!_stricmp(key, "stuckfar")) g_cfg.stuckFar = value != 0.0f;
+        else if (!_stricmp(key, "wallflag")) g_cfg.wallFlag = value != 0.0f;
+        // (a new chain, as below: C1061)
+        if (!_stricmp(key, "pointheld")) g_cfg.pointHeld = value != 0.0f;
+        else if (!_stricmp(key, "touchside")) g_cfg.touchSide = value != 0.0f;
+        else if (!_stricmp(key, "waterstart")) g_cfg.waterStart = value != 0.0f;
+        else if (!_stricmp(key, "ladderturn")) g_cfg.ladderTurn = value != 0.0f;
+        else if (!_stricmp(key, "roundalt")) g_cfg.roundAlt = value != 0.0f;
+        else if (!_stricmp(key, "crawldrop")) g_cfg.crawlDrop = value != 0.0f;
+        else if (!_stricmp(key, "springhang")) g_cfg.springHang = value != 0.0f;
+        else if (!_stricmp(key, "landopen")) g_cfg.landOpen = value != 0.0f;
+        else if (!_stricmp(key, "npcstill")) g_cfg.npcStill = value != 0.0f;
+        else if (!_stricmp(key, "raisedwall")) g_cfg.raisedWall = value != 0.0f;
+        else if (!_stricmp(key, "idledoor")) g_cfg.idleDoor = value != 0.0f;
+        else if (!_stricmp(key, "leapwall")) g_cfg.leapWall = value != 0.0f;
+        else if (!_stricmp(key, "clipwet")) g_cfg.clipWet = value != 0.0f;
+        else if (!_stricmp(key, "landback")) g_cfg.landBack = value != 0.0f;
+        else if (!_stricmp(key, "dropturn")) g_cfg.dropTurn = value != 0.0f;
+        else if (!_stricmp(key, "widebody")) g_cfg.wideBody = value != 0.0f;
         else if (!_stricmp(key, "stuckpush")) g_cfg.stuckPush = value != 0.0f;
+        else if (!_stricmp(key, "roamcheck")) g_cfg.roamCheck = value != 0.0f;
+        else if (!_stricmp(key, "goalreach")) g_cfg.goalReach = value != 0.0f;
+        else if (!_stricmp(key, "cornerstart")) g_cfg.cornerStart = value != 0.0f;
+        else if (!_stricmp(key, "lowland")) g_cfg.lowLand = value != 0.0f;
+        else if (!_stricmp(key, "roamout")) g_cfg.roamOut = value != 0.0f;
+        else if (!_stricmp(key, "liftleave")) g_cfg.liftLeave = value != 0.0f;
+        else if (!_stricmp(key, "dropbar")) g_cfg.dropBar = value != 0.0f;
+        else if (!_stricmp(key, "pullwater")) g_cfg.pullWater = value != 0.0f;
+        else if (!_stricmp(key, "npccage")) g_cfg.npcCage = value != 0.0f;
+        else if (!_stricmp(key, "npcimmune")) g_cfg.npcImmune = value != 0.0f;
+        else if (!_stricmp(key, "trapswim")) g_cfg.trapSwim = value != 0.0f;
+        else if (!_stricmp(key, "acidout")) g_cfg.acidOut = value != 0.0f;
+        else if (!_stricmp(key, "faceedge")) g_cfg.faceEdge = value != 0.0f;
+        else if (!_stricmp(key, "nowayfast")) g_cfg.noWayFast = value != 0.0f;
+        else if (!_stricmp(key, "unreach")) g_cfg.unreach = value != 0.0f;
+        else if (!_stricmp(key, "linkbar")) g_cfg.linkBar = value != 0.0f;
+        else if (!_stricmp(key, "learnkeep")) g_cfg.learnKeep = value != 0.0f;
+        else if (!_stricmp(key, "trapout")) g_cfg.trapOut = value != 0.0f;
+        else if (!_stricmp(key, "offedge")) g_cfg.offEdge = value != 0.0f;
+        else if (!_stricmp(key, "voidtrace")) g_cfg.voidTrace = (int)value;
+        else if (!_stricmp(key, "crawlside")) g_cfg.crawlSide = value != 0.0f;
+        else if (!_stricmp(key, "climbmerge")) g_cfg.climbMerge = value != 0.0f;
+        else if (!_stricmp(key, "climbchase")) g_cfg.climbChase = value != 0.0f;
+        else if (!_stricmp(key, "glideroom")) g_cfg.glideRoom = value != 0.0f;
+        else if (!_stricmp(key, "glidehold")) g_cfg.glideHold = value != 0.0f;
+        else if (!_stricmp(key, "headlearn")) g_cfg.headLearn = value != 0.0f;
+        else if (!_stricmp(key, "headrays")) g_cfg.headRays = value != 0.0f;
+        else if (!_stricmp(key, "floorsnap")) g_cfg.floorSnap = value != 0.0f;
+        else if (!_stricmp(key, "ladderlet")) g_cfg.ladderLet = value != 0.0f;
+        else if (!_stricmp(key, "wallhold")) g_cfg.wallHold = value != 0.0f;
+        else if (!_stricmp(key, "liftfoot")) g_cfg.liftFoot = value != 0.0f;
+        else if (!_stricmp(key, "startrail")) g_cfg.startRail = value != 0.0f;
+        else if (!_stricmp(key, "endwall")) g_cfg.endWall = value != 0.0f;
+        else if (!_stricmp(key, "leafstep")) g_cfg.leafStep = value != 0.0f;
+        else if (!_stricmp(key, "itemlock")) g_cfg.itemLock = value != 0.0f;
+        else if (!_stricmp(key, "liftwait")) g_cfg.liftWait = value != 0.0f;
+        else if (!_stricmp(key, "slantbox")) g_cfg.slantBox = value != 0.0f;
+        else if (!_stricmp(key, "slidehop")) g_cfg.slideHop = value != 0.0f;
+        else if (!_stricmp(key, "overpath")) g_cfg.overPath = value != 0.0f;
+        else if (!_stricmp(key, "wedgefree")) g_cfg.wedgeFree = value != 0.0f;
+        else if (!_stricmp(key, "wallstart")) g_cfg.wallStart = value != 0.0f;
+        else if (!_stricmp(key, "wallturn")) g_cfg.wallTurn = value != 0.0f;
+        else if (!_stricmp(key, "wallguard")) g_cfg.wallGuard = value != 0.0f;
+        else if (!_stricmp(key, "jumparc")) g_cfg.jumpArc = value != 0.0f;
+        else if (!_stricmp(key, "glidestop")) g_cfg.glideStop = value != 0.0f;
+        else if (!_stricmp(key, "pushguard")) g_pushGuard = value != 0.0f;
+        else if (!_stricmp(key, "airaccel")) g_cfg.airAccel = value != 0.0f;
+        else if (!_stricmp(key, "wallspeed")) g_cfg.wallSpeed = (int)value;
+        else if (!_stricmp(key, "airsteer")) g_cfg.airSteer = value != 0.0f;
+        else if (!_stricmp(key, "edgebrake")) g_cfg.edgeBrake = value != 0.0f;
+        else if (!_stricmp(key, "pouncevoid")) g_cfg.pounceVoid = value != 0.0f;
         else if (!_stricmp(key, "reachlevel")) g_cfg.reachLevel = value != 0.0f;
         else if (!_stricmp(key, "dodgeheavy")) g_cfg.dodgeHeavy = value != 0.0f;
         else if (!_stricmp(key, "jumpstand")) g_cfg.jumpStand = value != 0.0f;
@@ -1247,6 +2374,25 @@ void LoadConfig()
         else if (!_stricmp(key, "facemove")) g_cfg.faceMove = value != 0.0f;
         else if (!_stricmp(key, "splashprops")) g_cfg.splashProps = value != 0.0f;
         else if (!_stricmp(key, "pipeprimary")) g_cfg.pipePrimary = value != 0.0f;
+        else if (!_stricmp(key, "crawlclimb")) g_cfg.crawlClimb = value != 0.0f;
+        else if (!_stricmp(key, "doorcrush")) g_cfg.doorCrush = value != 0.0f;
+        else if (!_stricmp(key, "crawlreach")) g_cfg.crawlReach = value != 0.0f;
+        else if (!_stricmp(key, "alienladder")) g_cfg.alienLadder = value != 0.0f;
+        else if (!_stricmp(key, "hatchlid")) g_cfg.hatchLid = value != 0.0f;
+        else if (!_stricmp(key, "touchdoor")) g_cfg.touchDoor = value != 0.0f;
+        else if (!_stricmp(key, "crawlmerge")) g_cfg.crawlMerge = value != 0.0f;
+        else if (!_stricmp(key, "matenoise")) g_cfg.mateNoise = value != 0.0f;
+        else if (!_stricmp(key, "doorretry")) g_cfg.doorRetry = value != 0.0f;
+        else if (!_stricmp(key, "doorside")) g_cfg.doorSide = value != 0.0f;
+        else if (!_stricmp(key, "doordeaf")) g_cfg.doorDeaf = value != 0.0f;
+        else if (!_stricmp(key, "breakfloor")) g_cfg.breakFloor = value != 0.0f;
+        else if (!_stricmp(key, "floorgone")) g_cfg.floorGone = value != 0.0f;
+        else if (!_stricmp(key, "smallstep")) g_cfg.smallStep = value != 0.0f;
+        else if (!_stricmp(key, "traproom")) g_cfg.trapRoom = value != 0.0f;
+        else if (!_stricmp(key, "propgo")) g_cfg.propGo = value != 0.0f;
+        else if (!_stricmp(key, "climbkeep")) g_cfg.climbKeep = value != 0.0f;
+        else if (!_stricmp(key, "lowways")) { g_cfg.lowWays = value != 0.0f; g_cfg.lowTest = value >= 2.0f; }
+        else if (!_stricmp(key, "crawlearly")) g_cfg.crawlEarly = value != 0.0f;
         else if (!_stricmp(key, "crawl")) g_cfg.crawl = value != 0.0f;
         else if (!_stricmp(key, "preferdrops")) g_cfg.preferDrops = value != 0.0f;
         else if (!_stricmp(key, "headroom")) g_cfg.headroom = value != 0.0f;
@@ -1270,6 +2416,24 @@ void LoadConfig()
         else if (!_stricmp(key, "cloaknear")) g_cfg.cloakNear = value;
         else if (!_stricmp(key, "cloakfar")) g_cfg.cloakFar = value;
         else if (!_stricmp(key, "cloakspeed")) g_cfg.cloakSpeed = value;
+        else if (!_stricmp(key, "cloakstill")) g_cfg.cloakStill = Clamp(value, 0.0f, 1.0f);
+        else if (!_stricmp(key, "firereact") || !_stricmp(key, "awareness_fire_reaction_time"))
+        {
+            g_cfg.fireReact = Clamp(value, 0.0f, 2.0f);
+            written.insert("firereact");
+        }
+        else if (!_stricmp(key, "firereactbots")) g_cfg.fireReactBots = value != 0.0f;
+        else if (!_stricmp(key, "aimfar")) g_cfg.aimFar = value < 0.0f ? 0.0f : value;
+        else if (!_stricmp(key, "aimfarerr")) g_cfg.aimFarErr = Clamp(value, 0.0f, 10.0f);
+        else if (!_stricmp(key, "aimreturn")) g_cfg.aimReturn = Clamp(value, 0.0f, 10.0f);
+        else if (!_stricmp(key, "discspeedfree")) g_cfg.discSpeedFree = Clamp(value, 0.5f, 3.0f);
+        else if (!_stricmp(key, "cloakcost")) g_cfg.cloakCost = Clamp(value, 0.0f, 5.0f);
+        else if (!_stricmp(key, "evacbalance")) g_cfg.evacBalance = value != 0.0f;
+        else if (!_stricmp(key, "liftcabin")) g_cfg.liftCabin = value != 0.0f;
+        else if (!_stricmp(key, "evacgate")) g_cfg.evacGate = value != 0.0f;
+        else if (!_stricmp(key, "gateagain")) g_cfg.gateAgain = value != 0.0f;
+        else if (!_stricmp(key, "evactask")) g_cfg.evacTask = value != 0.0f;
+        else if (!_stricmp(key, "oversearch")) g_cfg.overSearch = value != 0.0f;
         else if (!_stricmp(key, "evacguards")) g_cfg.evacGuards = value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
         else if (!_stricmp(key, "evacgroup")) g_cfg.evacGroup = value != 0.0f;
         else if (!_stricmp(key, "evacattackers")) g_cfg.evacAttackers = value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
@@ -1295,6 +2459,19 @@ void LoadConfig()
         else if (!_stricmp(key, "heavywalk")) g_cfg.heavyWalk = value != 0.0f;
         // a new chain: MSVC refuses more than 128 nested blocks (C1061), and every key is distinct
         if (!_stricmp(key, "stunfire")) g_cfg.stunFire = value != 0.0f;
+        else if (!_stricmp(key, "crawlroom")) g_cfg.crawlRoom = value != 0.0f;
+        else if (!_stricmp(key, "cornerstep")) g_cfg.cornerStep = value != 0.0f;
+        else if (!_stricmp(key, "lowjump")) g_cfg.lowJump = value != 0.0f;
+        else if (!_stricmp(key, "lowduck")) g_cfg.lowDuck = (int)value;
+        else if (!_stricmp(key, "liftfree")) g_cfg.liftFree = value != 0.0f;
+        else if (!_stricmp(key, "ambushleap")) g_cfg.ambushLeap = value != 0.0f;
+        else if (!_stricmp(key, "wallup")) g_cfg.wallUp = value != 0.0f;
+        else if (!_stricmp(key, "offwall")) g_cfg.offWall = value != 0.0f;
+        else if (!_stricmp(key, "itemwall")) g_cfg.itemWall = value != 0.0f;
+        else if (!_stricmp(key, "liftgate")) g_cfg.liftGate = value != 0.0f;
+        else if (!_stricmp(key, "volumehurt")) g_cfg.volumeHurt = value != 0.0f;
+        else if (!_stricmp(key, "laddergraph")) g_cfg.ladderGraph = value != 0.0f;
+        else if (!_stricmp(key, "offfight")) g_cfg.offFight = value != 0.0f;
         else if (!_stricmp(key, "stunlike")) g_cfg.stunLike = value != 0.0f;
         else if (!_stricmp(key, "cloakfire")) g_cfg.cloakFire = value != 0.0f;
         else if (!_stricmp(key, "hearbreak")) g_cfg.hearBreak = value != 0.0f;
@@ -1319,6 +2496,13 @@ void LoadConfig()
             g_cfg.wallRunMax = value >= 2.0f ? (int)value : 1;   // 2+: that many stretches of one path
         }
         else if (!_stricmp(key, "hearshots")) g_cfg.hearShots = value != 0.0f;
+        else if (!_stricmp(key, "meet")) g_cfg.meet = Clamp(value, 0.0f, 1.0f);
+        else if (!_stricmp(key, "meetquiet")) g_cfg.meetQuiet = value < 0.0f ? 0.0f : value;
+        else if (!_stricmp(key, "meetwalk")) g_cfg.meetWalk = value != 0.0f;
+        else if (!_stricmp(key, "meetcalm")) g_cfg.meetCalm = value < 0.0f ? 0.0f : value;
+        else if (!_stricmp(key, "meetspan")) g_cfg.meetSpan = value < 0.0f ? 0.0f : value;
+        else if (!_stricmp(key, "meetspawn")) g_cfg.meetSpawn = value < 0.0f ? 0.0f : value;
+        else if (!_stricmp(key, "meetdummy")) g_cfg.meetDummy = (int)value;
         else if (!_stricmp(key, "stunaim")) g_cfg.stunAim = value < 1.0f ? 1.0f : value;
         else if (!_stricmp(key, "stunturn")) g_cfg.stunTurn = value < 0.05f ? 0.05f : (value > 1.0f ? 1.0f : value);
         else if (!_stricmp(key, "pouncecry")) g_cfg.pounceCry = value != 0.0f;
@@ -1339,6 +2523,7 @@ void LoadConfig()
         else if (!_stricmp(key, "nestedcreate")) g_cfg.nestedCreate = value != 0.0f;
         else if (!_stricmp(key, "emptysounds")) g_cfg.emptySounds = value != 0.0f;
         else if (!_stricmp(key, "orphanblasts")) g_cfg.orphanBlasts = value != 0.0f;
+        else if (!_stricmp(key, "ghostkills")) g_cfg.ghostKills = value != 0.0f;
         else if (!_stricmp(key, "predrange")) g_cfg.predRange = value != 0.0f;
         else if (!_stricmp(key, "netplay")) g_cfg.netPlay = value != 0.0f;
         else if (!_stricmp(key, "hotbomb")) g_cfg.hotbomb = value != 0.0f;
@@ -1353,6 +2538,26 @@ void LoadConfig()
         else if (!_stricmp(key, "travelpounce")) g_cfg.travelPounce = value != 0.0f;
         else if (!_stricmp(key, "stance")) g_cfg.stance = value != 0.0f;
         else if (!_stricmp(key, "ladderfire")) g_cfg.ladderFire = value != 0.0f;
+        else if (!_stricmp(key, "ladderhatch")) g_cfg.ladderHatch = value != 0.0f;
+        else if (!_stricmp(key, "ladderslide")) g_cfg.ladderSlide = value != 0.0f;
+        else if (!_stricmp(key, "ladderstand")) g_cfg.ladderStand = value != 0.0f;
+        else if (!_stricmp(key, "ladderjump")) g_cfg.ladderJump = value != 0.0f;
+        else if (!_stricmp(key, "pickupban")) g_cfg.pickupBan = value != 0.0f;
+        else if (!_stricmp(key, "ladderround")) g_cfg.ladderRound = value != 0.0f;
+        else if (!_stricmp(key, "ladderupright")) g_cfg.ladderUpright = value != 0.0f;
+        else if (!_stricmp(key, "dropwatch")) g_cfg.dropWatch = value != 0.0f;
+        else if (!_stricmp(key, "fillcalm")) g_cfg.fillCalm = value < 0.0f ? 0.0f : (value > 100.0f ? 100.0f : value);
+        else if (!_stricmp(key, "ladderstraight")) g_cfg.ladderStraight = value != 0.0f;
+        else if (!_stricmp(key, "bigmapspread")) g_cfg.bigMapSpread = value != 0.0f;
+        else if (!_stricmp(key, "ladderexits")) g_cfg.ladderExits = value != 0.0f;
+        else if (!_stricmp(key, "breakways")) g_cfg.breakWays = value != 0.0f;
+        else if (!_stricmp(key, "spawnplaces")) g_cfg.spawnPlaces = value != 0.0f;
+        else if (!_stricmp(key, "leavestart")) g_cfg.leaveStart = value != 0.0f;
+        else if (!_stricmp(key, "doorbutton")) g_cfg.doorButton = value != 0.0f;
+        else if (!_stricmp(key, "ladderslant")) g_cfg.ladderSlant = value != 0.0f;
+        else if (!_stricmp(key, "windgo")) g_cfg.windGo = value != 0.0f;
+        else if (!_stricmp(key, "doorwake")) g_cfg.doorWake = value != 0.0f;
+        else if (!_stricmp(key, "breaklong")) g_cfg.breakLong = value != 0.0f;
         else if (!_stricmp(key, "airtail")) g_cfg.airTail = value != 0.0f;
         else if (!_stricmp(key, "pounceaway")) g_cfg.pounceAway = value != 0.0f;
         else if (!_stricmp(key, "longpounce")) g_cfg.longPounce = value != 0.0f;
@@ -1360,6 +2565,7 @@ void LoadConfig()
         else if (!_stricmp(key, "wallambush")) g_cfg.wallAmbush = value != 0.0f;
         else if (!_stricmp(key, "wallapproach")) g_cfg.wallApproach = value != 0.0f;
         else if (!_stricmp(key, "cbhide")) g_cfg.cbHide = value != 0.0f;
+        else if (!_stricmp(key, "bigmapfill")) g_cfg.bigMapFill = value < 0.0f ? 0 : (value > 16.0f ? 16 : (int)value);
         else if (!_stricmp(key, "fill")) g_cfg.fill = value < 0.0f ? 0 : (value > 16.0f ? 16 : (int)value);
         else if (!_stricmp(key, "combatmove")) g_cfg.combatMove = value != 0.0f;
         else if (!_stricmp(key, "zigzag")) g_cfg.zigzag = value != 0.0f;
@@ -1443,6 +2649,7 @@ struct PathFail
     int streak;   // consecutive failures from the same waypoint on an island (any success clears the entry)
     LTFLOAT lastLog;  // PATHFAIL lines: at most one per AI every 5 s outside debug
     int quiet;        // failures not logged since
+    LTFLOAT lastRetry; // when the searches with relaxed rules were last tried in vain (at most once a second)
 };
 std::map<HOBJECT, PathFail> g_pathFails;
 std::map<HOBJECT, LTFLOAT> g_lastCannon;  // time of each bot's last shoulder cannon shot
@@ -1456,6 +2663,30 @@ struct StuckSpot
     bool blocked;
 };
 std::vector<StuckSpot> g_stuckSpots;
+// bots.cfg linkbar: the climb, drop and jump links bots got stuck on in this map. Two bots and kLinkBarPoints (a STUCK
+// report 2, a STUCKPUSH 1) bar a link for every bot; FindPath takes a barred one only when nothing else leads there.
+struct StuckLink
+{
+    std::pair<int, int> link;
+    std::string bot, bot2;   // the first bot; 'others' once a second one got stuck there
+    bool others, barred;
+    int points;
+};
+const int kLinkBarPoints = 3;
+std::vector<StuckLink> g_stuckLinks;
+std::vector<std::pair<int, int> > g_barredLinks;
+// Drops whose low place lies behind the edge they start at (a stair's banister under the next flight: UMP3 evac_end_of_days). A tall
+// Alien crawls through low passages, but it lets go of an edge only standing: it pushed against the banister with its head at the
+// flight above. (bots.cfg brimlow; the nav's 'he' lines, generator rule dropway)
+struct LowBrim
+{
+    std::pair<int, int> link;
+    float head;
+};
+std::vector<LowBrim> g_lowBrims;
+void FindLowBrims();
+std::map<int, int> g_trapStarts;   // bots.cfg trapout: how often bots that started in a closed part were taken out of it, by part
+LTFLOAT g_passUntil = 0.0f;        // the last time any bot passes over an enemy (a quick test)
 // A bot's aim error drifts like a person's instead of being drawn anew for each shot: two values per bot
 // (side and up, in units of its current error size) that follow a smooth random walk (BotMgr_AimError).
 struct AimDrift
@@ -1468,9 +2699,114 @@ std::map<HOBJECT, AimDrift> g_aimDrift;
 // Time of each character's last shot (players and bots), for the cloaked Predator rule.
 std::map<HOBJECT, LTFLOAT> g_lastShot;
 
+// The AI's movement is updated twice a tick, each with the whole frame time, so a volume's Current pushed a bot twice as
+// hard as a player: up into the sky where a map lowers the gravity (Current 1530 to 1600 against 2000: dm_trax, ufo_2007).
+std::map<HOBJECT, LTFLOAT> g_currentAt;
+
+// Characters the map itself holds (queens on show, caged drones, statues), which bots fight like anyone else. Some
+// cannot be hurt or reached, and bots spent whole matches on them: once 16 s of bot time on one took no health off
+// it, bots pass over it for two minutes.
+struct MapNpc
+{
+    float hp;
+    float spent;
+    LTFLOAT ignoreUntil;
+};
+std::map<HOBJECT, MapNpc> g_mapNpcs;
+bool GraphOpens(HOBJECT h);   // below
+
+// bots.cfg npcimmune: one that cannot be hurt at all (the map's CanDamage off: UMP3 dm_onestepcloser, 14 aliens on show on ledges and
+// behind glass) cost every such character its 16 s, and most of the map's failed searches
+bool MapNpcImmune(HOBJECT h)
+{
+    if (!g_cfg.npcImmune || !h || BotMgr_IsBot(h) || IsPlayer(h))
+        return false;
+    CCharacter* c = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(h));
+    return c && !c->IsDead() && c->GetDestructible() && !c->GetDestructible()->GetCanDamage();
+}
+
+// bots.cfg npccage: one on show behind a pane or in a cage (UMP3 dm_wy_complex's four 'guinea pigs'; 38 of 376 maps have such) is in
+// sight but nobody gets at it, with claws or guns: each cost the bots 16 s in front of its window, again every two minutes. It is no
+// target while no waypoint near it has a clear line to it. Doors the graph opens and what the graph breaks are no walls here. Looked at
+// again every 20 s and once it has moved: the map may let it out.
+struct NpcCage
+{
+    LTVector pos;
+    LTFLOAT next;
+    bool caged;
+};
+std::map<HOBJECT, NpcCage> g_npcCages;
+const float kCageNear = 1200.0f;   // my choices
+const size_t kCageLook = 160;
+
+LTBOOL CageRayFilter(HOBJECT hObj, void* pUser)
+{
+    if (!hObj || hObj == (HOBJECT)pUser)
+        return LTFALSE;
+    LPBASECLASS p = g_pLTServer->HandleToObject(hObj);
+    if (p && (dynamic_cast<CCharacter*>(p) || dynamic_cast<CCharacterHitBox*>(p) || dynamic_cast<BodyProp*>(p) || dynamic_cast<Prop*>(p)))
+        return LTFALSE;
+    return !GraphOpens(hObj);
+}
+
+bool NpcCaged(HOBJECT h)
+{
+    if (!g_cfg.npcCage || !g_navLoaded || !h || BotMgr_IsBot(h) || IsPlayer(h))
+        return false;
+    CCharacter* c = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(h));
+    if (!c || c->IsDead())
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    LTVector at;
+    g_pLTServer->GetObjectPos(h, &at);
+    const std::map<HOBJECT, NpcCage>::const_iterator known = g_npcCages.find(h);
+    if (known != g_npcCages.end() && now < known->second.next && (at - known->second.pos).MagSqr() < 64.0f * 64.0f)
+        return known->second.caged;
+    std::vector<std::pair<float, int> > ways;
+    for (int i = 0; i < g_nav.PlaceCount(); ++i)
+    {
+        const avp2bots::Vec3& n = g_nav.Node(i).pos;
+        const LTVector d(n.x - at.x, n.y + 50.0f - at.y, n.z - at.z);
+        if (d.MagSqr() < kCageNear * kCageNear)
+            ways.push_back(std::make_pair(d.MagSqr(), i));
+    }
+    std::sort(ways.begin(), ways.end());
+    bool caged = !ways.empty();
+    for (size_t i = 0; i < ways.size() && i < kCageLook && caged; ++i)
+    {
+        const avp2bots::Vec3& n = g_nav.Node(ways[i].second).pos;
+        IntersectQuery q;
+        IntersectInfo info;
+        q.m_From = LTVector(n.x, n.y + 50.0f, n.z);
+        q.m_To = at;
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        q.m_FilterFn = CageRayFilter;
+        q.m_pUserData = h;
+        caged = g_pLTServer->IntersectSegment(&q, &info) != LTFALSE;
+    }
+    if (known == g_npcCages.end() || known->second.caged != caged)
+        Log("NPCCAGE %s at %.0f %.0f %.0f %s (%d waypoints near)", ObjectLabel(h).c_str(), at.x, at.y, at.z, caged ? "cannot be got at" : "can be got at", (int)ways.size());
+    const NpcCage n = { at, now + 20.0f, caged };
+    g_npcCages[h] = n;
+    return caged;
+}
+
+bool MapNpcIgnored(HOBJECT h)
+{
+    if (MapNpcImmune(h) || NpcCaged(h))
+        return true;
+    if (g_mapNpcs.empty())
+        return false;
+    std::map<HOBJECT, MapNpc>::const_iterator it = g_mapNpcs.find(h);
+    return it != g_mapNpcs.end() && g_pLTServer->GetTime() < it->second.ignoreUntil;
+}
+
 // Object handles are reused: forget what the per-bot tables hold for a handle a new bot gets.
 void ForgetHandle(HOBJECT h)
 {
+    g_mapNpcs.erase(h);
+    g_npcCages.erase(h);
+    g_currentAt.erase(h);
     g_pathFails.erase(h);
     g_lastCannon.erase(h);
     g_aimDrift.erase(h);
@@ -1902,7 +3238,7 @@ float EnergyUnit()
 }
 
 float CloakVar(CVarTrack& v, float def) { return v.IsInitted() ? v.GetFloat() : def; }
-float CloakInitialCost() { return CloakVar(g_cvarCloakInitialCost, 5.0f); }
+float CloakInitialCost() { return BotMgr_CloakCost(CloakVar(g_cvarCloakInitialCost, 5.0f)); }
 float CloakCostPerSec() { return CloakVar(g_cvarCloakCostPerSecond, 0.1f); }
 float CloakDelay() { return CloakVar(g_cvarCloakDelayTime, 5.0f); }
 
@@ -2171,6 +3507,11 @@ void HearUpkeep(Bot& b, CAI* ai)
 {
     // debug: a new target, and whether this bot heard it in the last 3 s (did hearing lead to the fight?)
     const HOBJECT t = ai->HasTarget() ? ai->GetTarget().GetObject().GetHOBJECT() : LTNULL;
+    if (t || b.meetCalmFrom <= 0.0f)
+    {
+        b.meetCalmFrom = g_pLTServer->GetTime();   // (bots.cfg meetcalm)
+        b.calmTurned = false;
+    }
     if (t == b.lastTarget)
         return;
     // A Marine or Predator bot that loses sight of a live enemy keeps watching where it went for a while (the
@@ -2611,6 +3952,40 @@ bool ClearLine(const LTVector& a, const LTVector& b)
     return !g_pLTServer->IntersectSegment(&q, &info);
 }
 
+// bots.cfg crawlroom: how far before a low passage's portal a tall alien crouches: 60 units (crawlearly), less where the point
+// lies beyond the waypoint before it, in a wall or under a lower ceiling (UMP3 trinity_of_secrets: 12 units into the wall behind
+// the waypoint, or down a slope whose ceiling is too low to stand: Predaliens pushed on until the link was avoided, twice as
+// many STUCKPUSH as any other class over the pack). 0: no such place, it crouches where it stands. u: from the portal
+// to the waypoint before it, dl their distance.
+float CrawlBack(const Vec3& prev, float ux, float uz, float dl, float standH)
+{
+    for (float back = 60.0f; back >= 40.0f; back -= 5.0f)
+    {
+        const float over = back - dl;
+        if (back <= dl)
+        {
+            // (on the way there: a ceiling 120 high, UMP3 lc_space-pods 2152 -4274 -7008: it never came to that place)
+            if (StandsAt(Vec3(prev.x + ux * over, prev.y, prev.z + uz * over), LTVector(24.0f, standH * 0.5f, 24.0f)))
+                return back;
+            continue;
+        }
+        bool clear = true;
+        for (int s = -1; s <= 1 && clear; ++s)
+        {
+            // its box there: 24 wide standing, 35 crouched
+            const LTVector from(prev.x + uz * 22.0f * s, prev.y, prev.z - ux * 22.0f * s);
+            const LTVector at = from + LTVector(ux * over, 0.0f, uz * over), edge = at + LTVector(ux * 24.0f, 0.0f, uz * 24.0f);
+            clear = ClearLine(from + LTVector(0.0f, 28.0f, 0.0f), at + LTVector(ux * 37.0f, 28.0f, uz * 37.0f)) &&
+                    ClearLine(from + LTVector(0.0f, 64.0f, 0.0f), at + LTVector(ux * 37.0f, 64.0f, uz * 37.0f)) &&
+                    ClearLine(at + LTVector(0.0f, 28.0f, 0.0f), at + LTVector(0.0f, standH, 0.0f)) &&
+                    ClearLine(edge + LTVector(0.0f, 28.0f, 0.0f), edge + LTVector(0.0f, standH, 0.0f));
+        }
+        if (clear)
+            return back;
+    }
+    return 0.0f;
+}
+
 // bots.cfg prefire: a Marine player whose tracker shows an enemy coming round a corner fires a rocket or a grenade
 // where it will come out (player: "I suggest making them pre fire with explosives when they expect someone to appear
 // around the corner according to the tracker, either to the ground where the enemy would appear or time it to hit the
@@ -2716,8 +4091,40 @@ bool HeadShown(CCharacter* c)
 // acid from an alien bot, it's counted as a kill for the alien, while in vanilla it's a suicide").
 const LTFLOAT kCreditWindow = 10.0f;
 
-HOBJECT CreditedKiller(const Bot& b, HOBJECT hKiller, int deathType)
+// A bot known by an id that outlives its object: its uid and the race it had when it fired or struck (a respawn can
+// change it: Hunt, Survivor, fill). 0 = no bot.
+uint32 OwnerId(const Bot& b, const CCharacter* c)
 {
+    const int race = SpeciesOf(c);
+    return race < 0 ? 0 : (b.uid << 3) | (uint32)race;
+}
+
+Bot* OwnerBot(uint32 id)
+{
+    for (size_t i = 0; id && i < g_bots.size(); ++i)
+        if (g_bots[i].uid == id >> 3)
+            return &g_bots[i];
+    return 0;
+}
+
+// its name in the life it struck in (a bot gets a new object name at each spawn)
+const char* OwnerName(uint32 id, LTFLOAT at)
+{
+    const Bot* b = OwnerBot(id);
+    return !b ? "gone" : (b->alive && b->spawnTime > at && !b->lastName.empty() ? b->lastName.c_str() : b->name.c_str());
+}
+
+uint32 g_shotOwner = 0;          // whose shot does its damage now, when the shooter's object is gone (BotShotOwner)
+// the damage being dealt now (BotMgr_OnDamage): its victim, and the gone bot it comes from (0 = none)
+HOBJECT g_hitVictim = LTNULL;
+uint32 g_hitOwner = 0;
+// what a bot last did to each player: his burns go on after the bot's death, with no damager left
+struct PlayerHurt { uint32 id; int type; LTFLOAT at; };
+std::map<HOBJECT, PlayerHurt> g_playerHurt;
+
+HOBJECT CreditedKiller(const Bot& b, HOBJECT hKiller, int deathType, uint32* pGhost)
+{
+    *pGhost = 0;
     if (deathType == DT_ACID)
         return hKiller;
     // (the bot's object may be gone already when its death is seen: then both handles are null, which is no suicide;
@@ -2726,6 +4133,19 @@ HOBJECT CreditedKiller(const Bot& b, HOBJECT hKiller, int deathType)
     if ((self && hKiller == self) || (hKiller && dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller))))
         return hKiller;
     const HOBJECT foe = b.lastFoe.GetHOBJECT();
+    // the bot that hurt it last is dead too (two bots that kill each other, a shot that landed after its owner's death):
+    // for a player's victim that is his kill, not a suicide. Its own shot from an earlier life stays one.
+    if (!foe && g_cfg.ghostKills && b.lastFoeId && g_pLTServer->GetTime() - b.lastFoeAt <= kCreditWindow)
+    {
+        const Bot* kb = OwnerBot(b.lastFoeId);
+        if (kb && kb != &b)
+        {
+            *pGhost = b.lastFoeId;
+            Log("CREDIT %s death by %s goes to %s, dead itself (hit %.1f s before)", b.name.c_str(), ObjectLabel(hKiller).c_str(),
+                OwnerName(b.lastFoeId, b.lastFoeAt), (float)(g_pLTServer->GetTime() - b.lastFoeAt));
+        }
+        return hKiller;
+    }
     if (!foe || foe == self || g_pLTServer->GetTime() - b.lastFoeAt > kCreditWindow)
         return hKiller;
     Log("CREDIT %s death by %s goes to %s (hit %.1f s before)", b.name.c_str(), ObjectLabel(hKiller).c_str(),
@@ -3322,6 +4742,117 @@ const BotClass* ReservedClass(BotSpecies sp)
     return 0;
 }
 
+
+// Distance from pos to the nearest living character (nobody in: a random large number, so that any place wins)
+float NearestCharacter(const LTVector& pos)
+{
+    float nearest = 100000.0f + GetRandom(0.0f, 1.0f);
+    for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters(); ++it)
+    {
+        if (!*it || (*it)->IsDead())
+            continue;
+        LTVector cp;
+        g_pLTServer->GetObjectPos((*it)->m_hObject, &cp);
+        const float d = (cp - pos).Mag();
+        if (d < nearest)
+            nearest = d;
+    }
+    return nearest;
+}
+
+// Every start point of the bot's race is cut off (community maps: spectator stands, rooms with a way out only players
+// can take): the usable one of any race that is farthest from the nearest character. Not in Evac and Overrun, where the
+// start points belong to a side. 0: none.
+GameStartPoint* UsableStartOfAnyRace(BotNav::SpawnKind kind)
+{
+    if (GameTypeNow() == MP_EVAC || GameTypeNow() == MP_OVERRUN)
+        return 0;
+    ObjArray<HOBJECT, 100> starts;
+    g_pLTServer->FindNamedObjects("GameStartPoint", starts);
+    GameStartPoint* best = 0;
+    float bestDist = -1.0f;
+    for (int i = 0; i < (int)starts.NumObjects(); ++i)
+    {
+        GameStartPoint* sp = dynamic_cast<GameStartPoint*>(g_pLTServer->HandleToObject(starts.GetObject(i)));
+        if (!sp || (sp->GetAllowFlags() & STARTPOINT_ALLOW_EXOSUITS))
+            continue;
+        LTVector pos;
+        g_pLTServer->GetObjectPos(sp->m_hObject, &pos);
+        if (g_nav.IsBadSpawn(Vec3(pos.x, pos.y, pos.z), kind) || SpawnOnIsland(pos, kind))
+            continue;
+        const float nearest = NearestCharacter(pos);
+        if (nearest > bestDist)
+        {
+            bestDist = nearest;
+            best = sp;
+        }
+    }
+    return best;
+}
+
+char RaceLetter(BotSpecies s)
+{
+    return s == BOT_ALIEN ? 'A' : s == BOT_PREDATOR ? 'P' : s == BOT_CORPORATE ? 'C' : 'M';
+}
+
+// the generator found places for this race ('spawnpt' with letters)
+bool RacePlaceFor(BotSpecies s)
+{
+    const std::vector<BotNav::RacePlace>& pts = g_nav.RacePlaces();
+    for (size_t i = 0; i < pts.size(); ++i)
+        if (strchr(pts[i].races, RaceLetter(s)))
+            return true;
+    return false;
+}
+
+// Team games, when the game's choice is cut off: the start point of its own race it can leave, or the generator's place for
+// its race (BotNav::RacePlaces: in the play area, nearest to the race's own start points, away from the other teams'),
+// whichever is farthest from the nearest character. Before UsableStartOfAnyRace, which sent every team with nothing usable
+// to the same spot (UMP3 toxic feud, tdm_vendetta). false: neither
+bool OwnRacePlace(BotSpecies species, BotNav::SpawnKind kind, GameStartPoint** start, LTVector* pos)
+{
+    const int t = GameTypeNow();
+    if (!g_cfg.spawnPlaces || t == MP_DM || t == MP_EVAC || t == MP_OVERRUN)
+        return false;
+    const char letter = RaceLetter(species);
+    const uint32 flag = species == BOT_ALIEN ? STARTPOINT_ALLOW_ALIENS : species == BOT_PREDATOR ? STARTPOINT_ALLOW_PREDATORS
+                      : species == BOT_CORPORATE ? STARTPOINT_ALLOW_CORPORATES : STARTPOINT_ALLOW_MARINES;
+    float best = -1.0f;
+    ObjArray<HOBJECT, 100> starts;
+    g_pLTServer->FindNamedObjects("GameStartPoint", starts);
+    for (int i = 0; i < (int)starts.NumObjects(); ++i)
+    {
+        GameStartPoint* sp = dynamic_cast<GameStartPoint*>(g_pLTServer->HandleToObject(starts.GetObject(i)));
+        if (!sp || !(sp->GetAllowFlags() & flag) || (sp->GetAllowFlags() & STARTPOINT_ALLOW_EXOSUITS))
+            continue;
+        LTVector p;
+        g_pLTServer->GetObjectPos(sp->m_hObject, &p);
+        if (g_nav.IsBadSpawn(Vec3(p.x, p.y, p.z), kind) || SpawnOnIsland(p, kind))
+            continue;
+        const float d = NearestCharacter(p);
+        if (d > best)
+        {
+            best = d;
+            *pos = p;
+            *start = sp;
+        }
+    }
+    const std::vector<BotNav::RacePlace>& pts = g_nav.RacePlaces();
+    for (size_t i = 0; i < pts.size(); ++i)
+    {
+        if (!strchr(pts[i].races, letter))
+            continue;
+        const LTVector p(pts[i].pos.x, pts[i].pos.y + 72.0f, pts[i].pos.z);
+        const float d = NearestCharacter(p);
+        if (d > best)
+        {
+            best = d;
+            *pos = p;
+        }
+    }
+    return best >= 0.0f;
+}
+
 bool Spawn(Bot& b)
 {
     ++g_spawnsTotal;
@@ -3363,7 +4894,7 @@ bool Spawn(Bot& b)
         g_pLTServer->GetObjectPos(sp2->m_hObject, &p2);
         start = sp2;
         pos = p2;
-        bool bad = g_nav.IsBadSpawn(Vec3(p2.x, p2.y, p2.z), b.species == BOT_ALIEN);
+        bool bad = g_nav.IsBadSpawn(Vec3(p2.x, p2.y, p2.z), SpawnKindOf(b.species));
         if (!bad && tall)
         {
             g_nav.SetAgentHeight(140.0f);
@@ -3373,6 +4904,35 @@ bool Spawn(Bot& b)
         }
         if (!bad)
             break;
+    }
+    if (start && !b.placeAt)
+    {
+        const BotNav::SpawnKind kind = SpawnKindOf(b.species);
+        const bool cut = g_nav.IsBadSpawn(Vec3(pos.x, pos.y, pos.z), kind) || SpawnOnIsland(pos, kind);
+        if ((cut || RacePlaceFor(b.species)) && OwnRacePlace(b.species, kind, &start, &pos))
+            ;   // (also when one or two of its many start points are usable: not all at those)
+        else if (cut)
+            if (GameStartPoint* other = UsableStartOfAnyRace(kind))
+            {
+                start = other;
+                g_pLTServer->GetObjectPos(other->m_hObject, &pos);
+            }
+            else if (GameTypeNow() != MP_EVAC && GameTypeNow() != MP_OVERRUN)
+            {
+                // no usable start point at all: the generator's places in the play area, the farthest from everybody
+                const std::vector<Vec3>& pts = g_nav.SpawnPoints();
+                float bestDist = -1.0f;
+                for (size_t i = 0; i < pts.size(); ++i)
+                {
+                    const LTVector p2(pts[i].x, pts[i].y + 72.0f, pts[i].z);
+                    const float d = NearestCharacter(p2);
+                    if (d > bestDist)
+                    {
+                        bestDist = d;
+                        pos = p2;
+                    }
+                }
+            }
     }
     if (start && !b.placeAt)
         g_pLTServer->GetObjectRotation(start->m_hObject, &rot);
@@ -3458,12 +5018,15 @@ bool Spawn(Bot& b)
         return false;
     }
 
+    b.lastName = b.name;
     b.name = name;
     ForgetHandle(ai->m_hObject);
     b.hObj = LTSmartLink(ai->m_hObject);
     b.alive = true;
     b.goalsSent = false;
     b.spawnTime = g_pLTServer->GetTime();
+    b.leftStart = false;
+    b.stillPos.Init();
     b.checkPos = pos;
     b.checkTime = b.spawnTime;
     b.stuckCount = 0;
@@ -3555,8 +5118,10 @@ bool Spawn(Bot& b)
     b.smartTarget = LTNULL;
     b.lockAt = 0.0f;
     b.lockSeen = 0.0f;
+    b.react.Reset();
     b.lastFoe = (HOBJECT)LTNULL;
     b.lastFoeAt = 0.0f;
+    b.lastFoeId = 0;
     b.netSince = b.netCutAt = 0.0f;
     b.netCuts = 0;
     b.sfxId = 0;
@@ -3590,6 +5155,8 @@ bool Spawn(Bot& b)
     b.spAirSeen = false;
     b.spCrouchUntil = b.spJumpUntil = b.spNext = b.spStart = 0.0f;
     b.spAir = false;
+    b.swimOuts.clear();
+    b.sw.Reset();
     b.rushTarget = LTNULL;
     b.rushRoll = false;
     b.pipePredTarget = LTNULL;
@@ -3606,14 +5173,33 @@ bool Spawn(Bot& b)
     b.fmWhy = 0;
     b.roamAt = b.smAt = 0.0f;
     b.roamBr = 0;
+    b.cabWant = b.cabRide = -1;
+    b.taskItems = b.taskTry = 0;
+    b.taskAt = -1;
+    b.taskUntil = b.taskHit = b.taskCodeUntil = 0.0f;
+    b.taskCode.clear();
+    b.cabSince = 0.0f;
     b.repathNow = false;
+    b.liftStops.clear();
+    b.liftAt = -1;
+    b.liftSince = b.liftHoldAt = 0.0f;
+    b.liftDoneAt = b.gateSince = b.gateUntil = b.gateNot = 0.0f;
+    b.gateLift = b.gateLevel = -1;
+    b.heldLift = -1;
+    b.breakLegs.clear();
+    b.brkWay = -1;
+    b.brkStrikes = 0;
+    b.brkSince = b.brkSeen = b.brkNext = b.brkReload = b.brkTick = 0.0f;
+    b.liftRide = false;
     b.fightRepath = false;
     b.blockedAt = b.feedWalkAt = 0.0f;
     b.pathNodes.clear();
     b.poseWas.clear();
     b.poseSince = 0.0f;
     b.avoidLinks.clear();
+    b.upLinks.clear();
     b.avoidUntil.clear();
+    b.nw.Reset();
     b.dropWatch = -1;
     b.dropCheckAt = 0.0f;
     b.stanceLow = false;
@@ -3621,21 +5207,42 @@ bool Spawn(Bot& b)
     b.cjJumpUntil = 0.0f;
     b.cjNext = b.cjStandAt = 0.0f;
     b.sjPos = LTVector(0.0f, 0.0f, 0.0f);
-    b.sjSince = b.sjJumpUntil = b.sjNext = 0.0f;
+    b.sjSince = b.sjJumpUntil = b.sjNext = b.csUntil = b.llUntil = 0.0f;
+    b.llRode = -1;
     b.spushPos = LTVector(0.0f, 0.0f, 0.0f);
     b.spushJumps = 0;
+    b.touchWaitAt = -100.0f;
+    b.loopPos = LTVector(0.0f, 0.0f, 0.0f);
+    b.loopAt = -100.0f;
+    b.loops = 0;
     b.rlDest = LTVector(0.0f, 0.0f, 0.0f);
     b.rlSince = b.rlLast = 0.0f;
     b.rlGiven = false;
     b.prefireNext = 0.0f;
     b.ladBurst = b.ladShots = 0;
     b.ladAiming = false;
+    b.lxRef = b.hatchFailRef = -1;
+    b.lsPos.Init();
+    b.lsAt = b.lsSeen = b.lsUntil = 0.0f;
+    b.lhPos.Init();
+    b.lsAxis = 0;
+    b.lxUp = false;
+    b.ljStart = b.ljHold = b.ljNext = b.ljFree = 0.0f;
+    b.ljTries = 0;
+    b.ljOn = false;
+    b.moveBreak = b.fellAt = b.lhSince = b.lhSeen = b.lxStart = b.lxSeen = b.hatchSince = b.hatchUsedAt = b.hatchFailUntil = 0.0f;
     b.ladLast = 0.0f;
     b.airTailAt = 0.0f;
     b.retreatUntil = b.retreatPounce = 0.0f;
     b.retreatFrom = LTVector(0.0f, 0.0f, 0.0f);
     b.shotDest = LTVector(0.0f, 0.0f, 0.0f);
+    b.roamRule = 0;
     b.shotUntil = b.shotNext = 0.0f;
+    b.meetOf = LTNULL;
+    b.meetDest.Init();
+    b.meetCheck = 0.0f;
+    b.meetCalmFrom = 0.0f;
+    b.calmTurned = false;
     b.rowResend = false;
     b.weaponReadyAt = 0.0f;
     b.handWeapon.clear();   // a new life starts with its weapon in hand
@@ -3905,11 +5512,57 @@ void ObjectCensus()
     Log("CENSUS objects=%d classes=%d spawns=%ld:%s", total, (int)count.size(), g_spawnsTotal, s.c_str());
 }
 
+// every status round (2 s): what the bot's fight with one of the map's own characters brought (MapNpc)
+void NoteMapNpc(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!ai->HasTarget())
+        return;
+    HOBJECT h = ai->GetTarget().GetObject().GetHOBJECT();
+    CCharacter* c = h ? dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(h)) : 0;
+    if (!c || c->IsDead() || BotMgr_IsBot(h) || IsPlayer(h))
+        return;
+    if (MapNpcImmune(h) || NpcCaged(h))   // (it hurt the bot, or was heard)
+    {
+        ai->Target(LTNULL);
+        return;
+    }
+    const float hp = c->GetHitPoints() + c->GetDestructible()->GetArmorPoints();
+    std::map<HOBJECT, MapNpc>::iterator it = g_mapNpcs.find(h);
+    if (it == g_mapNpcs.end() || hp < it->second.hp - 0.5f)
+    {
+        MapNpc n = { hp, 0.0f, 0.0f };
+        g_mapNpcs[h] = n;
+        return;
+    }
+    MapNpc& n = it->second;
+    if (now >= n.ignoreUntil)
+    {
+        // (bots.cfg npcstill: held at one place all that time it will not get there either: dm_bw.lead infection's drones over the
+        // ceiling and behind a wall, two Predators stood pushing under them for 14 s)
+        const LTVector p = ai->GetPosition();
+        const bool still = g_cfg.npcStill && (p - b.npcFrom).MagSqr() < 4.0f;
+        b.npcFrom = p;
+        n.spent += still ? 6.0f : 2.0f;
+        if (n.spent < 16.0f)
+            return;
+        n.spent = 0.0f;
+        n.ignoreUntil = now + 120.0f;
+        Log("NPCIGNORE %s for 120 s (hp %.0f, no damage in %s)", ObjectLabel(h).c_str(), hp, still ? "6 s from one place" : "16 s");
+    }
+    ai->Target(LTNULL);
+}
+
+const float kStuckFar = 96.0f;   // stuckfar (my choice: the test itself is 48 between the two ends)
+int g_meleeStales = 0, g_setFixes = 0;               // STILLSTAT line
+int g_stuckFalse = 0, g_wallForbid = 0;   // NAVSTAT line
+
 void LogStatus(Bot& b, LTFLOAT now)
 {
     CAI* ai = BotAI(b);
     if (!ai)
         return;
+    NoteMapNpc(b, ai, now);
+    NoWayTick(b, ai, now);
     LTVector pos;
     g_pLTServer->GetObjectPos(ai->m_hObject, &pos);
     std::string goal = ai->GetCurrentSlotName();
@@ -4042,9 +5695,25 @@ void LogStatus(Bot& b, LTFLOAT now)
     {
         const LTVector& dims = ai->GetDims();
         const Vec3 feet(pos.x, pos.y - dims.y, pos.z);
-        const int n = g_nav.Nearest(feet);
-        const float d = n >= 0 ? avp2bots::Dist(feet, g_nav.Node(n).pos) : 1e9f;
-        if (d > 256.0f && !ai->IsDead())
+        BotLowScope lowScope(ai);
+        const int wet = BotMgr_AcidNode(ai);
+        const int n = wet >= 0 ? wet : g_nav.Nearest(feet);
+        const float d = n < 0 ? 1e9f : wet >= 0 ? avp2bots::DistXZ(feet, g_nav.Node(n).pos) : avp2bots::Dist(feet, g_nav.Node(n).pos);
+        // (half way up a long wall climb of its path it is far from every waypoint: evac_aquaducts, 2000 units)
+        bool climbing = false;
+        for (size_t k = 0; d > 256.0f && IsAlien(ai) && k < b.pathNodes.size() && !climbing; ++k)
+        {
+            const std::vector<avp2bots::NavLink>& ls = g_nav.Node(b.pathNodes[k]).links;
+            for (size_t j = 0; j < ls.size() && !climbing; ++j)
+                climbing = (ls[j].kind == avp2bots::NAV_CLIMB || ls[j].kind == avp2bots::NAV_CLIMBDOWN) &&
+                           avp2bots::DistXZ(ls[j].portal, Vec3(pos.x, pos.y, pos.z)) < 96.0f &&
+                           (pos.y - ls[j].enter.y) * (pos.y - ls[j].exit.y) < 0.0f;
+        }
+        // (nor on a ladder link: UMP3 dm_lavafields, dm_amarok, tds_over_pod, 1700 units and more at 290 a second. One that hangs
+        // there: LadderHangs, STUCK)
+        if (g_cfg.ladderGraph && b.lxRef >= 0 && g_pLTServer->GetTime() - b.lxSeen <= 0.5f)
+            climbing = true;
+        if (d > 256.0f && !climbing && !ai->IsDead() && LiftUnder(feet, 0) < 0)
         {
             b.offGraph++;
             Log("OFFGRAPH %s pos=%.0f %.0f %.0f nearest=%d at %.0f count=%d", b.name.c_str(), pos.x, pos.y, pos.z, n, d,
@@ -4058,7 +5727,19 @@ void LogStatus(Bot& b, LTFLOAT now)
     // the round is over or about to start and a bot may stand still)
     // (nor in the end-of-level scoreboard or Evac's round pause, where bots stand still on purpose: BotMgr_EndPause;
     // 2/3 of the Evac STUCK reports in a farm run were bots waiting for the next round)
-    if (now - b.checkTime >= 6.0f && (SurvivorPause() || BotMgr_EndPause()))
+    // (nor while it lies in wait or holds a place: the 6 seconds begin when that ends, else a bot that had just left its wall was
+    // called stuck and its next link avoided for a minute)
+    if (b.amb.state == AMB_WAITING || now < b.survHoldUntil)
+    {
+        b.checkTime = now;
+        b.checkPos = pos;
+    }
+    // (Evac, bots.cfg zonestand: in the zone, where the defenders stand until the round is won, and where one waits for the rest of its
+    // group: a fifth of the UMP3 Evac STUCK reports; the link into the zone was avoided for a minute by them all)
+    // (nor while it waits on a ladder for its hatch to open: BotMgr_LadderHold)
+    if (now - b.checkTime >= 6.0f && (SurvivorPause() || BotMgr_EndPause() || (b.liftHoldAt > 0.0f && now - b.liftHoldAt < 6.0f) ||
+                                      (b.hatchSince > 0.0f && now - b.hatchSince < kHatchWait + 2.0f) ||
+                                      (b.touchWaitAt > 0.0f && now >= b.touchWaitAt && now - b.touchWaitAt < kTouchWait)))
     {
         b.checkTime = now;
         b.checkPos = pos;
@@ -4074,7 +5755,9 @@ void LogStatus(Bot& b, LTFLOAT now)
             // feeding on a body stands still on purpose
             // (and so does one waiting in a wall ambush)
             // (and so does a chestburster hiding or biting back until it grows)
-            if ((!_stricmp(goal.c_str(), "BotRoam") && !b.feeding && b.amb.state != AMB_WAITING && now >= b.survHoldUntil &&
+            if (CabinWait(b, now))
+                stuck = false;   // in a lift, or waiting for it
+            else if ((!_stricmp(goal.c_str(), "BotRoam") && !b.feeding && b.amb.state != AMB_WAITING && now >= b.survHoldUntil &&
                  b.cbh.state != CBH_HIDDEN && b.cbh.state != CBH_FIGHT) || onLadder)
                 stuck = true;
             else if (IsAlien(ai) && ai->HasTarget())
@@ -4089,9 +5772,21 @@ void LogStatus(Bot& b, LTFLOAT now)
                 }
             }
         }
+        // bots.cfg stuckfar: the two ends of the 6 seconds lie close together for a bot that went somewhere and came back past its place,
+        // and for one that has just left a fight it stood in (UMP3, 100 maps: 6 STUCK in 7): its sound link was avoided for a minute
+        if (stuck && !onLadder && g_cfg.stuckFar && (b.farMax >= kStuckFar || now - b.calmFrom < 5.0f))
+        {
+            ++g_stuckFalse;
+            if (g_cfg.debug)
+                Log("STUCKNOT %s pos=%.0f %.0f %.0f goal=%s: %.0f away meanwhile, %.1f s without an enemy", b.name.c_str(), pos.x, pos.y, pos.z,
+                    goal.c_str(), b.farMax, now - b.calmFrom);
+            stuck = false;
+        }
         if (stuck)
         {
             b.stuckCount++;
+            if (g_cfg.debug)
+                LogPushWhy(b, ai, "stuck");
             Log("STUCK %s pos=%.0f %.0f %.0f goal=%s%s count=%d", b.name.c_str(), pos.x, pos.y, pos.z, goal.c_str(),
                 onLadder ? " ladder" : "", b.stuckCount);
             // re-route now rather than push on for 18 s until UNSTICK: a bot that fell off its path (an alien through
@@ -4100,25 +5795,19 @@ void LogStatus(Bot& b, LTFLOAT now)
             if (g_cfg.stuckRepath && !onLadder)
             {
                 const Vec3 feet(pos.x, pos.y - ai->GetDims().y, pos.z);
-                int j = -1;
-                float best = 96.0f;
-                for (size_t k = 0; k < b.pathNodes.size(); ++k)
+                int from, to;
+                if (StuckLinkOf(b, ai, &from, &to))
                 {
-                    const float d = avp2bots::Dist(feet, g_nav.Node(b.pathNodes[k]).pos);
-                    if (d < best)
-                    {
-                        best = d;
-                        j = (int)k;
-                    }
-                }
-                if (j >= 0 && j + 1 < (int)b.pathNodes.size())
-                {
-                    b.avoidLinks.push_back(std::make_pair(b.pathNodes[j], b.pathNodes[j + 1]));
+                    b.avoidLinks.push_back(std::make_pair(from, to));
                     b.avoidUntil.push_back(now + 60.0f);
-                    Log("STUCKAVOID %s link %d -> %d for 60 s", b.name.c_str(), b.pathNodes[j], b.pathNodes[j + 1]);
+                    NoteStuckLink(b, from, to, 2);
+                    Log("STUCKAVOID %s link %d -> %d for 60 s", b.name.c_str(), from, to);
                 }
                 else
+                {
+                    AvoidStart(b, now);
                     Log("STUCKREPATH %s (off its path)", b.name.c_str());
+                }
                 b.pathNodes.clear();
                 b.repathNow = true;
                 b.fightRepath = true;
@@ -4190,19 +5879,366 @@ void ScanObstacles()
     Log("OBSTACLES %d solid models, %d waypoints blocked", objects, nodes);
 }
 
+// --- ladders through a hatch, ladder links in use (bots.cfg 'ladderhatch', 'ladderexits') -------------------------
+// The generator opens for the graph the hatches players open from a ladder (a slab across its shaft, with the Use
+// key, a touch trigger or a switch beside it) and writes the ladder's link on an 'lx' line with the door's name. Each
+// frame of a bot's LadderTo (hook 'ladderhold', AIActionLadderTo::Update) BotMgr_LadderHold finds the ladder link the
+// bot is on. When that link has a hatch that is not open and still ahead of the bot, the bot presses Use within a
+// player's reach of it (ActivateDistance 150 in CharacterButes.txt), holds still clear of it while it moves (its own
+// width away from one that swings) and climbs on once it is open. A hatch still shut kHatchWait seconds after the bot
+// got there (locked by a script, blocked): the climb ends, the link is avoided for a minute and the bot finds another
+// way (a path from a ladder starts by climbing off it: LADDERRESUME). The other links through the hatch's hole (a
+// drop, a jump, an alien's wall climb: 'hx' lines) have the hatch opened as any door bots use, by the bot that comes
+// within 64 units of it (UpdateDoors).
+// LADDERUSE / LADDEREND lines: every ladder link taken, its kind (plain, side = found by the generator's wider rules,
+// hatch) and how the climb ended: ok (off at the end it went for), fail (off elsewhere), dead, turned (a new path
+// while on the ladder).
+struct LadderRef
+{
+    int a, b;                 // foot and top waypoints
+    Vec3 portal, foot, top;
+    int door;                 // index in g_doors, -1 = none
+    bool side;
+    bool hop;                 // its lower end is above a player's head (LadderJump)
+    bool fall;                // ... and too high to jump onto: down only
+};
+std::vector<LadderRef> g_ladderRefs;
+const float kHatchReach = 150.0f;
+
+void FindLadderRefs(const std::vector<int>& doorIndex)
+{
+    g_ladderRefs.clear();
+    for (int n = 0; n < g_nav.NodeCount(); ++n)
+    {
+        const std::vector<avp2bots::NavLink>& ls = g_nav.Node(n).links;
+        for (size_t k = 0; k < ls.size(); ++k)
+        {
+            const avp2bots::NavLink& l = ls[k];
+            // each ladder once: its upward link (enter = the foot)
+            if (l.kind != avp2bots::NAV_LADDER || !l.hasEnds || (l.enter.y > l.exit.y && !l.fall))
+                continue;
+            LadderRef r;
+            r.a = l.fall ? l.to : n;
+            r.b = l.fall ? n : l.to;
+            r.portal = l.portal;
+            r.foot = l.fall ? l.exit : l.enter;
+            r.top = l.fall ? l.enter : l.exit;
+            r.hop = l.hop;
+            r.fall = l.fall;
+            r.door = l.door >= 0 && l.door < (int)doorIndex.size() ? doorIndex[l.door] : -1;
+            r.side = l.side;
+            g_ladderRefs.push_back(r);
+        }
+    }
+}
+
+static const char* LadderKind(const LadderRef& r)
+{
+    return r.door >= 0 ? "hatch" : r.fall ? "fall" : r.hop ? "hop" : r.side ? "side" : "plain";
+}
+
+// 0 = climb on, 1 = hold still this frame, 2 = the climb is over (given up)
+int LadderHold(CAI* pAI, const LTVector& vLadderDest)
+{
+    Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
+    if (!b || g_ladderRefs.empty())
+        return 0;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const LTVector& p = pAI->GetPosition();
+    const LTVector& dims = pAI->GetDims();
+    const Vec3 feet(p.x, p.y - dims.y, p.z);
+    // the action climbs the link's line (the portal's x and z) to the floor height of the end it leaves at, raised
+    // by the character's half height (and by 16 going up: BotMgr_FindPath)
+    const Vec3 dest(vLadderDest.x, vLadderDest.y - dims.y, vLadderDest.z);
+    if (b->lxRef < 0 || b->lxRef >= (int)g_ladderRefs.size() || now - b->lxSeen > 0.5f ||
+        avp2bots::DistXZ(g_ladderRefs[b->lxRef].portal, dest) > 4.0f ||
+        fabsf(dest.y - (b->lxUp ? g_ladderRefs[b->lxRef].top.y : g_ladderRefs[b->lxRef].foot.y)) > 24.0f)
+    {
+        // a new climb: the ladder link with this line and this end (several feet can share a top: the nearest one).
+        // A LadderTo that only steps off a ladder (LADDERRESUME) has no such link.
+        if (b->lxRef >= 0 && b->lxRef < (int)g_ladderRefs.size() && now - b->lxSeen <= 0.5f)
+        {
+            // (the climb before it was given a new path on the ladder)
+            const LadderRef& was = g_ladderRefs[b->lxRef];
+            Log("LADDEREND %s link %d-%d kind=%s %s at=ladder turned t=%.1f pos=%.0f %.0f %.0f", b->name.c_str(), was.a, was.b,
+                LadderKind(was), b->lxUp ? "up" : "down", now - b->lxStart, feet.x, feet.y, feet.z);
+        }
+        int best = -1;
+        float bestD = 1e9f;
+        bool bestUp = true;
+        for (size_t i = 0; i < g_ladderRefs.size(); ++i)
+        {
+            const LadderRef& r = g_ladderRefs[i];
+            if (avp2bots::DistXZ(r.portal, dest) > 4.0f)
+                continue;
+            const bool up = fabsf(dest.y - r.top.y) <= 24.0f, down = fabsf(dest.y - r.foot.y) <= 24.0f;
+            if (!up && !down)
+                continue;
+            const float d = avp2bots::Dist(up ? r.foot : r.top, feet);
+            if (d < bestD)
+            {
+                bestD = d;
+                best = (int)i;
+                bestUp = up;
+            }
+        }
+        b->lxRef = best;
+        b->hatchSince = b->hatchUsedAt = 0.0f;
+        if (best >= 0)
+        {
+            const LadderRef& r = g_ladderRefs[best];
+            b->lxUp = bestUp;
+            b->lxStart = now;
+            Log("LADDERUSE %s link %d-%d kind=%s %s at %.0f %.0f %.0f", b->name.c_str(), r.a, r.b, LadderKind(r),
+                b->lxUp ? "up" : "down", feet.x, feet.y, feet.z);
+        }
+    }
+    b->lxSeen = now;
+    if (b->lxRef < 0)
+        return 0;
+    const LadderRef& r = g_ladderRefs[b->lxRef];
+    if (!g_cfg.ladderHatch || r.door < 0 || r.door >= (int)g_doors.size() ||
+        (b->hatchFailRef == b->lxRef && now < b->hatchFailUntil))
+        return 0;
+    DoorInfo& d = g_doors[r.door];
+    HOBJECT hd = d.hDoor.GetHOBJECT();
+    Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
+    if (!door)
+        return 0;
+    const uint32 st = door->GetState();
+    if (st == DOORSTATE_OPEN)
+    {
+        if (b->hatchSince > 0.0f)
+            Log("HATCHOPEN %s %s after %.1f s", b->name.c_str(), ObjectLabel(hd).c_str(), now - b->hatchSince);
+        b->hatchSince = b->hatchUsedAt = 0.0f;
+        return 0;
+    }
+    // the gap between the bot's box and the door's; only a door still ahead matters (over the head going up, under
+    // the feet going down): a bot in its hole or past it moves on
+    LTVector dpos, ddims;
+    g_pLTServer->GetObjectPos(hd, &dpos);
+    g_pLTServer->GetObjectDims(hd, &ddims);
+    float gx = fabsf(p.x - dpos.x) - ddims.x - dims.x, gz = fabsf(p.z - dpos.z) - ddims.z - dims.z;
+    gx = gx > 0.0f ? gx : 0.0f;
+    gz = gz > 0.0f ? gz : 0.0f;
+    const float below = (dpos.y - ddims.y) - (p.y + dims.y), above = (p.y - dims.y) - (dpos.y + ddims.y);
+    const float gy = b->lxUp ? below : above;
+    if (gy < -16.0f)
+        return 0;
+    const float gap = sqrtf(gx * gx + gz * gz + (gy > 0.0f ? gy * gy : 0.0f));
+    if (gap > kHatchReach)
+        return 0;
+    if (b->hatchSince <= 0.0f)
+        b->hatchSince = now;
+    if (st == DOORSTATE_CLOSED && now >= d.nextTry)
+    {
+        // Use on the door, or on its switch on the bot's side
+        HOBJECT hUse = hd;
+        float nearest = 1e9f;
+        for (size_t s = 0; s < d.buttons.size(); ++s)
+        {
+            HOBJECT hs = d.buttons[s].GetHOBJECT();
+            LTVector sp;
+            if (!hs)
+                continue;
+            g_pLTServer->GetObjectPos(hs, &sp);
+            if ((sp - p).Mag() < nearest)
+            {
+                nearest = (sp - p).Mag();
+                hUse = hs;
+            }
+        }
+        SendTriggerMsgToObject(pAI, hUse, "ACTIVATE");
+        d.nextTry = now + 1.5f;
+        for (size_t o = 0; o < g_doors.size(); ++o)   // one press moves every leaf of the switch (as in UpdateDoors)
+            for (size_t s = 0; &g_doors[o] != &d && s < g_doors[o].buttons.size(); ++s)
+                if (g_doors[o].buttons[s].GetHOBJECT() == hUse && g_doors[o].nextTry < now + 2.0f)
+                    g_doors[o].nextTry = now + 2.0f;
+        if (b->hatchUsedAt <= 0.0f)
+            b->hatchUsedAt = now;
+        Log("HATCH %s uses %s gap=%.0f %s", b->name.c_str(), ObjectLabel(hUse).c_str(), gap, b->lxUp ? "up" : "down");
+    }
+    if (now - b->hatchSince > kHatchWait)
+    {
+        Log("HATCHFAIL %s %s state=%u after %.1f s: ladder link %d-%d avoided for 60 s", b->name.c_str(),
+            ObjectLabel(hd).c_str(), (unsigned)st, now - b->hatchSince, r.a, r.b);
+        b->avoidLinks.push_back(std::make_pair(r.a, r.b));
+        b->avoidUntil.push_back(now + 60.0f);
+        b->avoidLinks.push_back(std::make_pair(r.b, r.a));
+        b->avoidUntil.push_back(now + 60.0f);
+        b->pathNodes.clear();
+        b->repathNow = true;
+        b->fightRepath = true;
+        b->blockedAt = now;
+        b->hatchSince = b->hatchUsedAt = 0.0f;
+        b->hatchFailRef = b->lxRef;
+        b->hatchFailUntil = now + 60.0f;
+        return 2;
+    }
+    // a door that does not answer Use (a touch trigger opens it): no hold, the bot goes on into its trigger
+    if (st == DOORSTATE_CLOSED && b->hatchUsedAt > 0.0f && now - b->hatchUsedAt > 0.6f && d.buttons.empty())
+        return 0;
+    float hold = 24.0f;
+    if (dynamic_cast<RotatingDoor*>(door))
+    {
+        hold = 2.0f * (ddims.x > ddims.z ? ddims.x : ddims.z) + 8.0f;
+        hold = hold < 140.0f ? hold : 140.0f;
+    }
+    return gap < hold ? 1 : 0;
+}
+
+// A bot that gave up on a shut hatch and is still on that ladder: the waypoint on its side of the hatch (its paths
+// start there) and the ladder's end on that side (where it climbs off). Without this BotNav::Nearest gave the top
+// waypoint to a bot right under the hatch: its new path began by climbing up, and it pushed against the door until
+// its stuck checks removed it (17 s; test build where no hatch opens, 9thcmd_evac_the_rock). -1 = no such case.
+int HatchSideNode(CAI* pAI, Vec3* pEnd)
+{
+    const Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
+    // bots.cfg ladderturn: held on its ladder (LadderHangs) by what it cannot pass, it goes back to the end it came from and
+    // looks for another way there. Its new path began at the end nearest to it, so on through the same thing: dm_bw.lab4, a ladder
+    // in a lift's shaft, a Marine coming down on the head of an Alien on the lift, neither of them moving for 10 s.
+    if (g_cfg.ladderTurn && b && b->lhRef >= 0 && b->lhRef < (int)g_ladderRefs.size() && g_pLTServer->GetTime() < b->lhTurn &&
+        pAI->GetMovement()->GetMovementState() == CMS_CLIMBING)
+    {
+        const LadderRef& r = g_ladderRefs[b->lhRef];
+        const LTVector& p = pAI->GetPosition();
+        if (avp2bots::DistXZ(Vec3(b->lhPos.x, 0.0f, b->lhPos.z), Vec3(p.x, 0.0f, p.z)) < 96.0f && (b->lhUp || !r.fall))
+        {
+            if (pEnd)
+                *pEnd = b->lhUp ? r.foot : r.top;
+            return b->lhUp ? r.a : r.b;
+        }
+    }
+    if (!b || b->hatchFailRef < 0 || b->hatchFailRef >= (int)g_ladderRefs.size() ||
+        g_pLTServer->GetTime() >= b->hatchFailUntil || pAI->GetMovement()->GetMovementState() != CMS_CLIMBING)
+        return -1;
+    const LadderRef& r = g_ladderRefs[b->hatchFailRef];
+    const LTVector& p = pAI->GetPosition();
+    if (r.door < 0 || r.door >= (int)g_doors.size() || avp2bots::DistXZ(r.portal, Vec3(p.x, p.y, p.z)) > 64.0f)
+        return -1;
+    HOBJECT hd = g_doors[r.door].hDoor.GetHOBJECT();
+    Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
+    if (!door || door->GetState() == DOORSTATE_OPEN)
+        return -1;
+    LTVector dpos;
+    g_pLTServer->GetObjectPos(hd, &dpos);
+    const bool below = p.y < dpos.y;
+    if (pEnd)
+        *pEnd = below ? r.foot : r.top;
+    return below ? r.a : r.b;
+}
+
+// the ladder links whose LadderTo ended (every 0.25 s)
+void UpdateLadderUse(LTFLOAT now)
+{
+    for (size_t i = 0; i < g_bots.size(); ++i)
+    {
+        Bot& b = g_bots[i];
+        if (b.lxRef < 0)
+            continue;
+        if (b.lxRef >= (int)g_ladderRefs.size())
+        {
+            b.lxRef = -1;
+            continue;
+        }
+        CAI* ai = b.alive ? BotAI(b) : LTNULL;
+        if (ai && !ai->IsDead() && now - b.lxSeen <= 0.3f)
+            continue;
+        const LadderRef& r = g_ladderRefs[b.lxRef];
+        const char* at = "dead";
+        Vec3 feet(0.0f, 0.0f, 0.0f);
+        if (ai && !ai->IsDead())
+        {
+            const LTVector& p = ai->GetPosition();
+            feet = Vec3(p.x, p.y - ai->GetDims().y, p.z);
+            const bool top = avp2bots::DistXZ(r.top, feet) < 96.0f && fabsf(feet.y - r.top.y) < 48.0f;
+            const bool foot = avp2bots::DistXZ(r.foot, feet) < 96.0f && fabsf(feet.y - r.foot.y) < 48.0f;
+            at = (top && (b.lxUp || !foot)) ? "top" : foot ? "foot" : "off";
+        }
+        const bool ok = !strcmp(at, b.lxUp ? "top" : "foot");
+        Log("LADDEREND %s link %d-%d kind=%s %s at=%s %s t=%.1f pos=%.0f %.0f %.0f", b.name.c_str(), r.a, r.b, LadderKind(r),
+            b.lxUp ? "up" : "down", at, ok ? "ok" : !strcmp(at, "dead") ? "dead" : "fail", now - b.lxStart, feet.x, feet.y, feet.z);
+        b.lxRef = -1;
+        b.hatchSince = b.hatchUsedAt = 0.0f;
+    }
+}
+
+// Every Door of the map. One with no human near sleeps, and a door set off through its DoorLink is not woken
+// (Door::TriggerLink is a plain call): toxic feud's Marines stood before the grate behind Door1, whose second leaf had
+// stopped in mid-way. (pitchblack's Door14 too.) Near a player none sleeps.
+std::vector<LTSmartLink> g_allDoors;
+LTFLOAT g_doorWakeAt = 0.0f;
+
+void WakeDoors(LTFLOAT now)
+{
+    if (!g_cfg.doorWake || (now < g_doorWakeAt && now > g_doorWakeAt - 1.0f))
+        return;
+    g_doorWakeAt = now + 0.2f;
+    for (size_t i = 0; i < g_allDoors.size(); ++i)
+    {
+        HOBJECT h = g_allDoors[i].GetHOBJECT();
+        Door* door = h ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(h)) : LTNULL;
+        if (door && door->GetState() != DOORSTATE_CLOSED && door->GetState() != DOORSTATE_OPEN)
+            g_pLTServer->SetObjectState(h, OBJSTATE_ACTIVE);
+    }
+}
+
 void FindDoors()
 {
     g_doors.clear();
+    g_upright.clear();
     g_pickups.clear();
+    g_teleported.clear();
+    g_touchDoors.clear();
+    g_allDoors.clear();
+    const std::vector<BotNav::PressDoor>& tdoors = g_nav.TouchDoors();
+    for (size_t i = 0; i < tdoors.size(); ++i)
+    {
+        ObjArray<HOBJECT, 4> doors, trigs;
+        g_pLTServer->FindNamedObjects(const_cast<char*>(tdoors[i].door.c_str()), doors);
+        g_pLTServer->FindNamedObjects(const_cast<char*>(tdoors[i].button.c_str()), trigs);
+        if (!doors.NumObjects() || !trigs.NumObjects() ||
+            !dynamic_cast<Door*>(g_pLTServer->HandleToObject(doors.GetObject(0))))
+            continue;
+        TouchDoor t;
+        t.hDoor = LTSmartLink(doors.GetObject(0));
+        t.hTrigger = LTSmartLink(trigs.GetObject(0));
+        g_touchDoors.push_back(t);
+    }
+    const std::vector<BotNav::PressDoor>& press = g_nav.PressDoors();
+    for (size_t i = 0; i < press.size(); ++i)
+    {
+        ObjArray<HOBJECT, 4> doors, buttons;
+        g_pLTServer->FindNamedObjects(const_cast<char*>(press[i].door.c_str()), doors);
+        g_pLTServer->FindNamedObjects(const_cast<char*>(press[i].button.c_str()), buttons);
+        if (!doors.NumObjects() || !buttons.NumObjects() ||
+            !dynamic_cast<Door*>(g_pLTServer->HandleToObject(doors.GetObject(0))) ||
+            !(dynamic_cast<Switch*>(g_pLTServer->HandleToObject(buttons.GetObject(0))) ||
+              (g_cfg.doorButton && dynamic_cast<Door*>(g_pLTServer->HandleToObject(buttons.GetObject(0))))))
+            continue;
+        size_t k = 0;
+        while (k < g_doors.size() && g_doors[k].hDoor.GetHOBJECT() != doors.GetObject(0))
+            ++k;
+        if (k == g_doors.size())
+        {
+            DoorInfo d;
+            d.hDoor = LTSmartLink(doors.GetObject(0));
+            d.nextTry = 0.0f;
+            d.checkAt = 0.0f;
+            g_doors.push_back(d);
+        }
+        g_doors[k].buttons.push_back(LTSmartLink(buttons.GetObject(0)));
+    }
     for (int pass = 0; pass < 2; ++pass)
     {
         HOBJECT h = LTNULL;
         while ((h = pass == 0 ? g_pLTServer->GetNextObject(h) : g_pLTServer->GetNextInactiveObject(h)) != LTNULL)
         {
             BaseClass* obj = g_pLTServer->HandleToObject(h);
+            if (dynamic_cast<Door*>(obj))
+                g_allDoors.push_back(LTSmartLink(h));
             if (!dynamic_cast<Door*>(obj) || dynamic_cast<Switch*>(obj) || dynamic_cast<Breakable*>(obj) ||
-                dynamic_cast<HackableWorldmodel*>(obj) || dynamic_cast<WorldModelDebris*>(obj) ||
-                dynamic_cast<AlienTearDoor*>(obj))
+                dynamic_cast<HackableWorldmodel*>(obj) || dynamic_cast<AlienTearDoor*>(obj))   // (fu_overkill's Use doors are WorldModelDebris)
                 continue;
             // only the doors the waypoint graph goes through (not vehicles, effects or blockers that are
             // Door objects too: pressing Use on those would change the map for everyone)
@@ -4217,26 +6253,939 @@ void FindDoors()
             g_doors.push_back(d);
         }
     }
-    Log("DOORS %d", (int)g_doors.size());
+    // hatches on a ladder's way ('lx' lines of the .nav)
+    std::vector<int> ladderDoor(g_nav.LadderDoors().size(), -1);
+    for (size_t i = 0; i < g_nav.LadderDoors().size(); ++i)
+    {
+        const BotNav::LadderDoor& ld = g_nav.LadderDoors()[i];
+        ObjArray<HOBJECT, 4> doors;
+        g_pLTServer->FindNamedObjects(const_cast<char*>(ld.door.c_str()), doors);
+        BaseClass* obj = doors.NumObjects() ? g_pLTServer->HandleToObject(doors.GetObject(0)) : LTNULL;
+        if (!dynamic_cast<Door*>(obj) || dynamic_cast<Switch*>(obj) || dynamic_cast<Breakable*>(obj))
+        {
+            Log("HATCHMISSING %s", ld.door.c_str());
+            continue;
+        }
+        DoorInfo d;
+        d.hDoor = LTSmartLink(doors.GetObject(0));
+        d.hatch = true;
+        for (size_t s = 0; s < ld.buttons.size(); ++s)
+        {
+            ObjArray<HOBJECT, 4> buttons;
+            g_pLTServer->FindNamedObjects(const_cast<char*>(ld.buttons[s].c_str()), buttons);
+            if (buttons.NumObjects() && dynamic_cast<Switch*>(g_pLTServer->HandleToObject(buttons.GetObject(0))))
+                d.buttons.push_back(LTSmartLink(buttons.GetObject(0)));
+        }
+        ladderDoor[i] = (int)g_doors.size();
+        if (g_nav.HasLid((int)i))
+            d.lid = (int)i;
+        g_doors.push_back(d);
+    }
+    FindLadderRefs(ladderDoor);
+    Log("DOORS %d (hatches on ladders %d, ladder links %d)", (int)g_doors.size(), (int)ladderDoor.size(), (int)g_ladderRefs.size());
+}
+
+// --- ways through something players break (bots.cfg breakways, 'bx' lines of the .nav) -----------------------------
+// A grille, a window, a vent cover, a locked door with NeverDestroy off and few hit points. The game removes the object
+// when its hit points are gone and never puts it back before the next map (CDestructibleModel, m_bRemoveOnDeath), so such
+// a link is shut for a while and then open for all; a trigger's HIDDEN 1 opens it as well. Any damage type of any species
+// counts, armour only against explosions and fire. An AlienTearDoor falls to one Tear of an Alien (DT_TEAR 100000).
+// The bot whose path takes a shut one does what a player does there (BreakHold): in reach, with the object in plain view
+// and no enemy to deal with, it stops, faces it and strikes it (Aliens their claws or their Tear, Predators their blades,
+// Marines the gun in hand, an explosive one only from outside its blast, else the knife) until it is gone. Without any
+// effect for kBreakStall seconds, or after kBreakWait: the link is left out of this bot's paths for a minute; after
+// kBreakFails such failures of whichever bots, out of everybody's until the next map.
+struct BreakRun
+{
+    std::vector<LTSmartLink> objs;
+    float hurt;            // damage it took so far, since when the last
+    LTFLOAT hurtAt;
+    int fails;
+};
+std::vector<BreakRun> g_breaks;      // as g_nav.Breaks()
+
+// bots.cfg floorgone: a floor that is a brush of its own, over nothing, can go for a while: a map's trigger hides it (UMP3
+// glassdeath: each of its 42 glass tiles falls out when it is shot, for 5 s, over a drop to the death: bots walked on into the
+// holes, a third of all deaths). Players see the hole and go round it on the beams. So the waypoints and links over such a
+// floor are no way while it is not solid, and a bot whose path leads over it looks for another one at once.
+struct GoneFloor
+{
+    LTSmartLink h;
+    std::string name;
+    Vec3 mn, mx;          // the box over it where feet are (not higher: glassdeath's start boxes stand 16 above a tile)
+    bool gone;
+    avp2bots::BlockUndo undo;
+};
+std::vector<GoneFloor> g_goneFloors;
+int g_brkTries = 0, g_brkOk = 0, g_brkFails = 0, g_brkPasses = 0, g_brkPaths = 0;
+const LTFLOAT kBreakStall = 4.0f, kBreakWait = 15.0f;   // my choices
+const LTFLOAT kBreakLong = 120.0f;   // while it takes damage (bots.cfg breaklong: gates of up to 25000 hit points)
+const int kBreakFails = 3;
+
+bool StrongWind(CAI* ai)
+{
+    return ai->GetMovement()->GetCharacterVars()->m_pContainers[CM_CONTAINER_MID].m_vCurrent.MagSqr() > 1000.0f * 1000.0f;
+}
+
+// a door that no damage destroys (its property NeverDestroy)
+struct DoorPeek : public Door
+{
+    static bool Never(Door* d) { return (d->*(&DoorPeek::m_damage)).GetNeverDestroy() != LTFALSE; }
+};
+
+bool NeverBreaks(HOBJECT h)
+{
+    Door* door = h ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(h)) : LTNULL;
+    return door && DoorPeek::Never(door);
+}
+
+// a door the graph goes through, or something it breaks on its way
+bool GraphOpens(HOBJECT h)
+{
+    for (size_t i = 0; i < g_doors.size(); ++i)
+        if (g_doors[i].hDoor.GetHOBJECT() == h)
+            return true;
+    for (size_t i = 0; i < g_touchDoors.size(); ++i)
+        if (g_touchDoors[i].hDoor.GetHOBJECT() == h)
+            return true;
+    for (size_t i = 0; i < g_breaks.size(); ++i)
+        for (size_t k = 0; k < g_breaks[i].objs.size(); ++k)
+            if (g_breaks[i].objs[k].GetHOBJECT() == h)
+                return true;
+    return false;
+}
+
+// the way is a door that opens at the end of something else ('bx' line: its name after that thing's)
+bool OpensDoor(int way)
+{
+    return g_breaks[way].objs.size() > 1 && NeverBreaks(g_breaks[way].objs.back().GetHOBJECT());
+}
+
+// one of the way's objects that still stands in it (0: open)
+HOBJECT BreakShut(int way)
+{
+    for (size_t i = 0; i < g_breaks[way].objs.size(); ++i)
+        if (HOBJECT h = g_breaks[way].objs[i].GetHOBJECT())
+        {
+            // (a door that the end of what stood before it opens: out of the way once it is open)
+            Door* door = i > 0 ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(h)) : LTNULL;
+            if ((g_pLTServer->GetObjectFlags(h) & FLAG_SOLID) && !(door && door->GetState() == DOORSTATE_OPEN))
+                return h;
+        }
+    return LTNULL;
+}
+
+void FindBreaks()
+{
+    g_breaks.clear();
+    g_brkTries = g_brkOk = g_brkFails = g_brkPasses = g_brkPaths = 0;
+    int found = 0;
+    for (size_t k = 0; k < g_nav.Breaks().size(); ++k)
+    {
+        const BotNav::BreakWay& w = g_nav.Breaks()[k];
+        const Vec3& p = g_nav.Node(w.from).pos;
+        const Vec3& q = g_nav.Node(w.to).pos;
+        const LTVector lo(min(w.portal.x, min(p.x, q.x)) - 40.0f, min(w.portal.y, min(p.y, q.y)) - 40.0f, min(w.portal.z, min(p.z, q.z)) - 40.0f);
+        const LTVector hi(max(w.portal.x, max(p.x, q.x)) + 40.0f, max(w.portal.y, max(p.y, q.y)) + 160.0f, max(w.portal.z, max(p.z, q.z)) + 40.0f);
+        BreakRun r;
+        r.hurt = 0.0f;
+        r.hurtAt = 0.0f;
+        r.fails = 0;
+        for (size_t n = 0; n < w.names.size(); ++n)
+        {
+            ObjArray<HOBJECT, MAX_OBJECT_ARRAY_SIZE> objs;
+            g_pLTServer->FindNamedObjects(const_cast<char*>(w.names[n].c_str()), objs);
+            for (int i = 0; i < (int)objs.NumObjects(); ++i)
+            {
+                LTVector at, dims;
+                g_pLTServer->GetObjectPos(objs.GetObject(i), &at);
+                g_pLTServer->GetObjectDims(objs.GetObject(i), &dims);
+                // (one that opens the way from its side, named before the door: anywhere)
+                if ((n + 1 < w.names.size() && objs.NumObjects() == 1) ||
+                    (at.x + dims.x >= lo.x && at.x - dims.x <= hi.x && at.y + dims.y >= lo.y && at.y - dims.y <= hi.y &&
+                     at.z + dims.z >= lo.z && at.z - dims.z <= hi.z))
+                    r.objs.push_back(LTSmartLink(objs.GetObject(i)));
+            }
+        }
+        if (r.objs.empty())
+        {
+            Log("BREAKMISSING %s", w.names[0].c_str());
+            g_nav.SetBreakOpen((int)k, false, true);
+        }
+        else
+            ++found;
+        g_breaks.push_back(r);
+    }
+    if (!g_breaks.empty())
+        Log("BREAKWAYS %d links through breakables, %d with their objects", (int)g_breaks.size(), found);
+}
+
+void NoteBreakHurt(HOBJECT hVictim, float damage)
+{
+    for (size_t k = 0; k < g_breaks.size(); ++k)
+        for (size_t i = 0; i < g_breaks[k].objs.size(); ++i)
+            if (g_breaks[k].objs[i].GetHOBJECT() == hVictim)
+            {
+                g_breaks[k].hurt += damage;
+                g_breaks[k].hurtAt = g_pLTServer->GetTime();
+            }
+}
+
+bool BreakHold(Bot& b, CAI* ai, bool walking);
+
+// A start point over a grate (UMP3 =arc=hadleyshope, a shaft with walls all round): the bot stands on it, off the graph, and
+// no path of its leads through it. A player breaks it there. After kOnBreak seconds on the spot its ways are the bot's too.
+const LTFLOAT kOnBreak = 1.0f;     // my choices
+const float kOnBreakMove = 64.0f;
+
+void StandsOnBreak(Bot& b)
+{
+    CAI* ai = b.alive && b.stage == 0 ? BotAI(b) : LTNULL;
+    CollisionInfo on;
+    on.m_hObject = LTNULL;
+    if (ai)
+        g_pLTServer->GetStandingOn(ai->m_hObject, &on);
+    int way = -1;
+    for (size_t k = 0; on.m_hObject && k < g_breaks.size() && way < 0; ++k)
+        for (size_t i = 0; i < g_breaks[k].objs.size(); ++i)
+            if (g_breaks[k].objs[i].GetHOBJECT() == on.m_hObject && !g_nav.Breaks()[k].dead)
+                way = (int)k;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    // (its jumps on the spot do not start the time again)
+    if (way < 0 && b.onBreakSince > 0.0f && ai && (ai->GetPosition() - b.onBreakPos).Mag() < kOnBreakMove)
+        return;
+    if (way < 0 || b.onBreakSince <= 0.0f || (ai->GetPosition() - b.onBreakPos).Mag() > kOnBreakMove)
+    {
+        b.onBreakSince = way < 0 ? 0.0f : now;
+        if (ai)
+            b.onBreakPos = ai->GetPosition();
+        return;
+    }
+    if (now - b.onBreakSince < kOnBreak || std::find(b.breakLegs.begin(), b.breakLegs.end(), way) != b.breakLegs.end())
+        return;
+    b.breakLegs.push_back(way);
+    if (g_cfg.debug)
+        Log("BREAKFLOOR %s stands on %s", b.name.c_str(), g_nav.Breaks()[way].names[0].c_str());
+}
+
+// one of the breakables that shut links of the graph
+bool OnBreakLink(HOBJECT h)
+{
+    for (size_t k = 0; k < g_breaks.size(); ++k)
+        for (size_t i = 0; i < g_breaks[k].objs.size(); ++i)
+            if (g_breaks[k].objs[i].GetHOBJECT() == h)
+                return !NeverBreaks(h);
+    return false;
+}
+
+void UpdateBreaks()
+{
+    for (size_t k = 0; k < g_breaks.size(); ++k)
+    {
+        const BotNav::BreakWay& w = g_nav.Breaks()[k];
+        const bool open = !g_breaks[k].objs.empty() && !BreakShut((int)k);
+        if (open != w.open)
+        {
+            Log("BREAKWAYOPEN %s link %d -> %d %s", w.names[0].c_str(), w.from, w.to, open ? "open for all" : "shut again");
+            g_nav.SetBreakOpen((int)k, open, open ? false : w.dead);
+        }
+    }
+    if (g_cfg.breakFloor)
+        for (size_t i = 0; i < g_bots.size() && !g_breaks.empty(); ++i)
+            StandsOnBreak(g_bots[i]);
+    // a bot that pushes against it without a walk to hold back: an Alien whose climb down from the opening begins right there
+    // (evac_aquaducts' tunnels: the grates stand at the top of the wall)
+    const LTFLOAT now = g_pLTServer->GetTime();
+    for (size_t i = 0; i < g_bots.size() && !g_breaks.empty(); ++i)
+        if (CAI* ai = g_bots[i].alive && !g_bots[i].breakLegs.empty() ? BotAI(g_bots[i]) : LTNULL)
+            if (now - g_bots[i].brkTick > 0.2f)
+                BreakHold(g_bots[i], ai, false);
+    // who went through
+    for (size_t i = 0; i < g_bots.size() && !g_breaks.empty(); ++i)
+    {
+        Bot& b = g_bots[i];
+        CAI* ai = b.alive && !b.breakLegs.empty() ? BotAI(b) : LTNULL;
+        if (!ai)
+            continue;
+        const LTVector& p = ai->GetPosition();
+        const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z);
+        for (size_t j = 0; j < b.breakLegs.size(); ++j)
+        {
+            const BotNav::BreakWay& w = g_nav.Breaks()[b.breakLegs[j]];
+            if (w.open && fabsf(feet.x - w.portal.x) < 48.0f && fabsf(feet.z - w.portal.z) < 48.0f && fabsf(feet.y - w.portal.y) < 96.0f)
+            {
+                ++g_brkPasses;
+                if (g_cfg.debug)
+                    Log("BREAKPASS %s through %s", b.name.c_str(), w.names[0].c_str());
+                // (one opening is several links)
+                const std::string name = w.names[0];
+                for (size_t n = b.breakLegs.size(); n-- > 0;)
+                    if (g_nav.Breaks()[b.breakLegs[n]].names[0] == name)
+                        b.breakLegs.erase(b.breakLegs.begin() + n);
+                break;
+            }
+        }
+    }
+}
+
+// bots.cfg traproom: a door worked by buttons, all of them outside, that shuts again by itself: whoever walks in stays until
+// somebody else opens (UMP3 toxic feud's exosuit bay: two Predaliens spent 80 and 108 s of a match in it; for players the map
+// turns on an 800-damage field in there). Players learn to keep out: the links into such a room are no way, those out of it
+// stay. Only a small room (kTrapPart of the map at most) that no other way leaves and with no button of the door within
+// kTrapButton of any of its waypoints.
+const float kTrapPart = 0.1f, kTrapButton = 100.0f;   // my choices (the keypads of toxic feud are 149 away, behind the wall)
+
+void FindTrapRooms()
+{
+    if (!g_cfg.trapRoom)
+        return;
+    const size_t most = (size_t)(g_nav.PlaceCount() * kTrapPart);
+    for (size_t d = 0; d < g_doors.size(); ++d)
+    {
+        HOBJECT hd = g_doors[d].hDoor.GetHOBJECT();
+        Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
+        if (!door || g_doors[d].buttons.empty() || g_doors[d].hatch || door->GetState() != DOORSTATE_CLOSED ||
+            (door->BotStateFlags() & (DF_ACTIVATETRIGGER | DF_REMAINSOPEN | DF_TRIGGERCLOSE)))
+            continue;
+        LTVector pos, dims;
+        g_pLTServer->GetObjectPos(hd, &pos);
+        g_pLTServer->GetObjectDims(hd, &dims);
+        avp2bots::BlockUndo undo;
+        g_nav.BlockBox(Vec3(pos.x - dims.x, pos.y - dims.y - 40.0f, pos.z - dims.z), Vec3(pos.x + dims.x, pos.y + dims.y, pos.z + dims.z), 0, 2, &undo);
+        std::set<int> trap, seen;       // waypoints of trap rooms; ends looked at
+        for (size_t i = 0; i < undo.links.size(); ++i)
+        {
+            const int end = undo.links[i].first;
+            if (g_nav.IsBlocked(end) || trap.count(end) || !seen.insert(end).second)
+                continue;
+            std::set<int> area;
+            std::vector<int> todo(1, end);
+            area.insert(end);
+            bool out = false;           // a button, or too large to be such a room
+            for (size_t q = 0; q < todo.size() && !out; ++q)
+            {
+                const avp2bots::NavNode& u = g_nav.Node(todo[q]);
+                for (size_t t = 0; t < g_doors[d].buttons.size() && !out; ++t)
+                {
+                    HOBJECT hb = g_doors[d].buttons[t].GetHOBJECT();
+                    if (!hb)
+                        continue;
+                    LTVector bp, bd;
+                    g_pLTServer->GetObjectPos(hb, &bp);
+                    g_pLTServer->GetObjectDims(hb, &bd);
+                    out = fabsf(u.pos.x - bp.x) <= bd.x + kTrapButton && fabsf(u.pos.y - bp.y) <= bd.y + kTrapButton && fabsf(u.pos.z - bp.z) <= bd.z + kTrapButton;
+                }
+                for (size_t j = 0; j < u.links.size() && !out; ++j)
+                    if (!u.links[j].blocked && !g_nav.IsBlocked(u.links[j].to) && area.insert(u.links[j].to).second)
+                        todo.push_back(u.links[j].to);
+                out = out || area.size() > most;
+            }
+            if (!out)
+                trap.insert(area.begin(), area.end());
+            else
+                seen.insert(area.begin(), area.end());
+        }
+        g_nav.Unblock(undo);
+        if (trap.empty())
+            continue;
+        int ways = 0;
+        for (size_t i = 0; i < undo.links.size(); ++i)
+        {
+            const int from = undo.links[i].first, to = g_nav.Node(from).links[undo.links[i].second].to;
+            bool door2 = false;         // a waypoint in the doorway
+            for (size_t k = 0; k < undo.nodes.size(); ++k)
+                door2 = door2 || undo.nodes[k].first == to;
+            if (trap.count(from) || !(trap.count(to) || door2))
+                continue;
+            g_nav.SetLinkBlocked(from, undo.links[i].second, true);
+            ++ways;
+        }
+        Log("TRAPROOM behind %s: %d waypoints no way leaves but the door, which opens from outside: %d links into it are no way", ObjectLabel(hd).c_str(), (int)trap.size(), ways);
+    }
+}
+
+// the brushes under waypoints with nothing under them (one look when the map starts)
+void FindGoneFloors()
+{
+    g_goneFloors.clear();
+    if (!g_cfg.floorGone)
+        return;
+    std::map<HOBJECT, int> over;    // brush -> its waypoints
+    for (int i = 0; i < g_nav.NodeCount(); ++i)
+    {
+        if (g_nav.IsSwim(i) || g_nav.Node(i).lift >= 0)
+            continue;
+        const Vec3& n = g_nav.Node(i).pos;
+        IntersectQuery q;
+        IntersectInfo hit, under;
+        q.m_From = LTVector(n.x, n.y + 30.0f, n.z);
+        q.m_To = LTVector(n.x, n.y - 24.0f, n.z);
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        if (!g_pLTServer->IntersectSegment(&q, &hit) || !hit.m_hObject || g_pLTServer->GetObjectType(hit.m_hObject) != OT_WORLDMODEL)
+            continue;
+        LPBASECLASS o = g_pLTServer->HandleToObject(hit.m_hObject);
+        if (!o || dynamic_cast<Door*>(o))
+            continue;               // (doors, lifts, hatches: their own rules)
+        LTVector pos, dims;
+        g_pLTServer->GetObjectPos(hit.m_hObject, &pos);
+        g_pLTServer->GetObjectDims(hit.m_hObject, &dims);
+        q.m_From = LTVector(n.x, pos.y - dims.y - 1.0f, n.z);
+        q.m_To = LTVector(n.x, pos.y - dims.y - 80.0f, n.z);
+        if (!g_pLTServer->IntersectSegment(&q, &under))
+            ++over[hit.m_hObject];
+    }
+    int nodes = 0;
+    for (std::map<HOBJECT, int>::const_iterator it = over.begin(); it != over.end(); ++it)
+    {
+        GoneFloor f;
+        char name[64] = "";
+        g_pLTServer->GetObjectName(it->first, name, sizeof(name));
+        bool brk = false;           // one that is broken to get through it: the way down is the point (breakways)
+        for (size_t k = 0; k < g_nav.Breaks().size(); ++k)
+            brk = brk || std::find(g_nav.Breaks()[k].names.begin(), g_nav.Breaks()[k].names.end(), std::string(name)) != g_nav.Breaks()[k].names.end();
+        if (brk)
+            continue;
+        LTVector pos, dims;
+        g_pLTServer->GetObjectPos(it->first, &pos);
+        g_pLTServer->GetObjectDims(it->first, &dims);
+        f.h = it->first;
+        f.name = name;
+        f.mn = Vec3(pos.x - dims.x, pos.y + dims.y - 24.0f, pos.z - dims.z);
+        f.mx = Vec3(pos.x + dims.x, pos.y + dims.y + 8.0f, pos.z + dims.z);
+        f.gone = false;
+        g_goneFloors.push_back(f);
+        nodes += it->second;
+        if (g_cfg.debug)
+            Log("FLOOR %s %d waypoints, %.0f %.0f %.0f to %.0f %.0f %.0f", ObjectLabel(it->first).c_str(), it->second, f.mn.x, f.mn.y, f.mn.z, f.mx.x, f.mx.y, f.mx.z);
+    }
+    if (!g_goneFloors.empty())
+        Log("FLOORS %d brushes over nothing carry %d waypoints (floorgone)", (int)g_goneFloors.size(), nodes);
+}
+
+void GoneUpkeep(LTFLOAT now)
+{
+    for (size_t k = 0; k < g_goneFloors.size(); ++k)
+    {
+        GoneFloor& f = g_goneFloors[k];
+        HOBJECT h = f.h.GetHOBJECT();
+        const bool gone = !h || !(g_pLTServer->GetObjectFlags(h) & FLAG_SOLID);
+        if (gone == f.gone)
+            continue;
+        f.gone = gone;
+        if (!gone)
+        {
+            g_nav.Unblock(f.undo);
+            f.undo = avp2bots::BlockUndo();
+            // links it shared with a neighbour that is still out
+            for (size_t j = 0; j < g_goneFloors.size(); ++j)
+            {
+                GoneFloor& o = g_goneFloors[j];
+                if (o.gone && o.mn.x < f.mx.x + 200.0f && o.mx.x > f.mn.x - 200.0f && o.mn.z < f.mx.z + 200.0f && o.mx.z > f.mn.z - 200.0f)
+                    g_nav.BlockBox(o.mn, o.mx, 0, 2, &o.undo);
+            }
+            if (g_cfg.debug)
+                Log("FLOORBACK %s", f.name.c_str());
+            continue;
+        }
+        int links = 0;
+        const int nodes = g_nav.BlockBox(f.mn, f.mx, &links, 2, &f.undo);
+        int turned = 0;
+        for (size_t i = 0; i < g_bots.size(); ++i)
+        {
+            Bot& b = g_bots[i];
+            if (!b.alive || b.stage != 0)
+                continue;
+            bool on = false;
+            for (size_t n = 0; n < b.pathNodes.size() && !on; ++n)
+                for (size_t j = 0; j < f.undo.nodes.size() && !on; ++j)
+                    on = f.undo.nodes[j].first == b.pathNodes[n];
+            if (!on)
+                continue;
+            b.pathNodes.clear();
+            b.repathNow = b.fightRepath = true;
+            b.moveBreak = now + 0.5f;
+            ++turned;
+        }
+        if (g_cfg.debug)
+            Log("FLOORGONE %s%s: %d waypoints, %d links, %d bots look for another way", f.name.c_str(), h ? "" : " (for good)", nodes, links, turned);
+    }
+}
+
+void LogBreakStats()
+{
+    if (g_breaks.empty())
+        return;
+    int open = 0, dead = 0;
+    for (size_t k = 0; k < g_breaks.size(); ++k)
+    {
+        open += g_nav.Breaks()[k].open;
+        dead += g_nav.Breaks()[k].dead;
+    }
+    Log("BREAKSTAT ways=%d open=%d dead=%d paths=%d tries=%d ok=%d fails=%d passes=%d", (int)g_breaks.size(), open, dead,
+        g_brkPaths, g_brkTries, g_brkOk, g_brkFails, g_brkPasses);
+}
+
+int FillTarget(bool bSpread = true);
+const int kLiftNodesPerBot = 500;   // my choice
+
+void FindLifts()
+{
+    g_lifts.clear();
+    g_liftCalls = g_liftRides = g_liftDone = g_liftFails = 0;
+    const std::vector<avp2bots::LiftInfo>& info = g_nav.Lifts();
+    int found = 0;
+    for (size_t k = 0; k < info.size(); ++k)
+    {
+        LiftRun r;
+        ObjArray<HOBJECT, 4> doors;
+        g_pLTServer->FindNamedObjects(const_cast<char*>(info[k].door.c_str()), doors);
+        if (doors.NumObjects() && dynamic_cast<Door*>(g_pLTServer->HandleToObject(doors.GetObject(0))))
+        {
+            r.hDoor = LTSmartLink(doors.GetObject(0));
+            ++found;
+        }
+        for (size_t i = 0; i < info[k].buttons.size(); ++i)
+        {
+            ObjArray<HOBJECT, 4> buttons;
+            g_pLTServer->FindNamedObjects(const_cast<char*>(info[k].buttons[i].c_str()), buttons);
+            if (buttons.NumObjects() && dynamic_cast<Switch*>(g_pLTServer->HandleToObject(buttons.GetObject(0))))
+                r.buttons.push_back(LTSmartLink(buttons.GetObject(0)));
+        }
+        g_lifts.push_back(r);
+    }
+    if (info.empty())
+        return;
+    // too few bots for all the levels: they start in the area with the most start points (dm_sphere: 11 bots over four
+    // levels killed half as many as on one)
+    int bots = 0;
+    for (int s = 0; s < BOT_SPECIES_COUNT; ++s)
+        bots += g_cfg.count[s];
+    if (g_cfg.fill > 0)
+        bots = FillTarget();
+    const bool close = g_nav.PlaceCount() > kLiftNodesPerBot * (bots > 0 ? bots : 1);
+    g_nav.CloseLiftSpawns(close);
+    Log("LIFTS %d of %d, %d start points beyond them%s", found, (int)info.size(), g_nav.LiftSpawns(), close ? " closed" : "");
+}
+
+void UpdateLifts()
+{
+    const std::vector<avp2bots::LiftInfo>& info = g_nav.Lifts();
+    for (size_t k = 0; k < g_lifts.size(); ++k)
+    {
+        Door* door = LiftDoor((int)k);
+        if (!door)
+            continue;
+        // away from its place it moves or waits to come back: a door with no human near sleeps after 20 s
+        if (door->GetState() != DOORSTATE_CLOSED)
+            g_pLTServer->SetObjectState(door->m_hObject, OBJSTATE_ACTIVE);
+        for (int e = 0; e < 2; ++e)
+            if (LiftIsAt(door, e))
+            {
+                LTVector dp;
+                g_pLTServer->GetObjectPos(door->m_hObject, &dp);
+                g_lifts[k].base = info[k].at[e].y - dp.y;
+                g_lifts[k].known = true;
+            }
+    }
+}
+
+// Send the lift to this level the way a player would: Use on the platform, the nearest switch; a touch trigger does it by
+// itself. One that comes back on its own (no TriggerClose) is waited for: Use would only make it wait longer.
+void LiftRequest(Bot& b, CAI* ai, int k, int level, LTFLOAT now)
+{
+    Door* door = LiftDoor(k);
+    LiftRun& r = g_lifts[k];
+    if (!door || now < r.nextPress || !LiftIsAt(door, 1 - level) || (level == 0 && !(door->BotStateFlags() & DF_TRIGGERCLOSE)))
+        return;
+    HOBJECT hd = door->m_hObject, hPress = LTNULL;
+    const LTVector p = ai->GetPosition();
+    float nearest = 1e9f;
+    for (size_t i = 0; i < r.buttons.size(); ++i)
+    {
+        HOBJECT hs = r.buttons[i].GetHOBJECT();
+        LTVector sp;
+        if (!hs)
+            continue;
+        g_pLTServer->GetObjectPos(hs, &sp);
+        if ((sp - p).Mag() < nearest)
+        {
+            nearest = (sp - p).Mag();
+            hPress = hs;
+        }
+    }
+    if (door->BotStateFlags() & DF_ACTIVATETRIGGER)
+    {
+        // out of a player's reach (the platform is at the other end): only a switch calls it, or somebody up there. A bot
+        // left waiting calls it all the same after 4 s: nobody would ever come down otherwise
+        LTVector dp, dd;
+        g_pLTServer->GetObjectPos(hd, &dp);
+        g_pLTServer->GetObjectDims(hd, &dd);
+        const float far1 = fabsf(p.y - dp.y) - dd.y;
+        if (far1 < 160.0f || (!hPress && now - b.liftSince > 4.0f))
+            hPress = hd;
+    }
+    if (!hPress)
+        return;
+    r.nextPress = now + 2.0f;
+    SendTriggerMsgToObject(ai, hPress, "ACTIVATE");
+    g_pLTServer->SetObjectState(hd, OBJSTATE_ACTIVE);
+    ++g_liftCalls;
+    if (g_cfg.debug)
+        Log("LIFTCALL %s %s to level %d state=%d", b.name.c_str(), ObjectLabel(hd).c_str(), level, (int)door->GetState());
+}
+
+// A teleporter moved the bot's object (GameBase TELEPORT): its AI still walks to the trigger. CAI::Teleport drops its
+// action and path at the landing; it then finds a path from there.
+void UpdateTeleported(LTFLOAT now)
+{
+    for (size_t k = 0; k < g_teleported.size();)
+    {
+        const TeleportedBot t = g_teleported[k];
+        HOBJECT h = t.hBot.GetHOBJECT();
+        CAI* ai = h ? dynamic_cast<CAI*>(g_pLTServer->HandleToObject(h)) : LTNULL;
+        Bot* b = h ? FindBot(h) : 0;
+        LTVector pos;
+        if (h)
+            g_pLTServer->GetObjectPos(h, &pos);
+        const bool there = h && avp2bots::Dist(Vec3(pos.x, pos.y, pos.z), t.end) < 128.0f;
+        if (ai && b && there)
+        {
+            ParseLocation loc;
+            loc.vPosition = pos;
+            loc.hObject = h;   // keep the facing the teleporter gave
+            ai->Teleport(loc);
+            b->pathNodes.clear();
+            b->repathNow = true;
+            b->fightRepath = true;
+            Log("TELEPORT %s from %.0f %.0f %.0f to %.0f %.0f %.0f", b->name.c_str(), t.from.x, t.from.y, t.from.z, pos.x, pos.y, pos.z);
+        }
+        if (!ai || !b || there || now > t.at + 1.0f)
+            g_teleported.erase(g_teleported.begin() + k);
+        else
+            ++k;
+    }
+}
+
+// bots.cfg raisedwall: a mover that stands in the way once it is open: dm_abrechnung_1.2's Door1, a ring of wall 432 across that a switch
+// raises out of the floor for good round the foot of a ladder. The graph takes doors for open ones, and their leaves for out of the
+// way: bots inside pushed against the ring at one waypoint after the other (40 pushes a match). The links that such a door's own
+// surface crosses at half a body's height, and did not cross while it was shut, are out of every search as long as it stands there.
+// (Not lifts, which have rules of their own, nor hinged leaves: a body slides round them.)
+struct RaisedWall
+{
+    std::vector<std::pair<int, int> > shut;
+    LTVector pos, from;      // where it was last looked at (every half a second), and where 'shut' was found
+    LTFLOAT since = -1.0f;
+    bool done = false;
+    std::vector<std::pair<int, int> > closed;   // the links it crosses while it is shut
+    bool item = false;                          // it shuts an item in (HidesItem)
+    bool closedDone = false, passed = false;    // passed: a link passes its shut box at some height of a body
+};
+std::vector<RaisedWall> g_raised;   // as g_allDoors
+std::string g_raisedMap;
+
+LTBOOL OnlyThis(HOBJECT h, void* p)
+{
+    return h == (HOBJECT)p;
+}
+
+// The links that this door's own surface crosses where it stands now, at half a body's height. 'floor': only what is walked of them (a
+// falling body does not follow the straight line of a drop: dm_onestepcloser's floor hatches, open, lay across ten drops beside them).
+// Of a ladder or a climb: the steps to its foot and from its head. Each stretch from both its ends: a ray that starts inside the door
+// misses it (dm_abrechnung_1.2's lowered ring is a step with waypoints on it, 1897 at a ladder's foot: raised, it stands round them,
+// and bots climbed down to it over and over, 6 to 14 LADDERHANG a match)
+void CrossedLinks(HOBJECT hd, std::vector<std::pair<int, int> >& out, bool floor)
+{
+    DoorInfo ways;
+    ways.quiet = true;
+    DoorWays(ways, hd);   // (the links through its box: a ring's holds all inside it)
+    for (size_t i = 0; i < ways.ways.size(); ++i)
+    {
+        const int from = ways.ways[i].first, to = ways.ways[i].second;
+        const std::vector<avp2bots::NavLink>& ls = g_nav.Node(from).links;
+        const Vec3 &a = g_nav.Node(from).pos, &b = g_nav.Node(to).pos;
+        std::vector<Vec3> pts;   // the stretches, two points each
+        for (size_t j = 0; j < ls.size(); ++j)
+        {
+            if (ls[j].to != to || (ls[j].hasEnds && ls[j].kind != avp2bots::NAV_LADDER && ls[j].kind != avp2bots::NAV_CLIMB &&
+                                   ls[j].kind != avp2bots::NAV_CLIMBDOWN && ls[j].kind != avp2bots::NAV_SPRING))
+                continue;
+            const Vec3 &p = ls[j].hasEnds ? ls[j].enter : ls[j].portal, &q = ls[j].hasEnds ? ls[j].exit : ls[j].portal;
+            const bool second = !floor || ls[j].hasEnds || ls[j].kind == avp2bots::NAV_WALK;
+            const Vec3 legs[8] = {a, p, p, a, q, b, b, q};
+            pts.insert(pts.end(), legs, legs + (second ? 8 : 4));
+        }
+        for (size_t j = 0; j + 1 < pts.size(); j += 2)
+        {
+            IntersectQuery q;
+            IntersectInfo info;
+            q.m_From = LTVector(pts[j].x, pts[j].y + 54.0f, pts[j].z);
+            q.m_To = LTVector(pts[j + 1].x, pts[j + 1].y + 54.0f, pts[j + 1].z);
+            q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+            q.m_FilterFn = OnlyThis;
+            q.m_pUserData = hd;
+            if ((q.m_To - q.m_From).MagSqr() > 1.0f && g_pLTServer->IntersectSegment(&q, &info) && info.m_hObject == hd)
+            {
+                out.push_back(ways.ways[i]);
+                break;
+            }
+        }
+    }
+}
+
+void RaisedReset()
+{
+    if (g_raisedMap != g_map || g_raised.size() != g_allDoors.size())
+    {
+        g_raised.assign(g_allDoors.size(), RaisedWall());
+        g_raisedMap = g_map;
+    }
+}
+
+// An item (any pickup, or an ammo box) stands behind this shut door: the straight line to it from one of the four waypoints nearest to it
+// goes through the door's box (a locker, a wall cupboard: no link leads in, a player opens it for what is inside)
+bool HidesItem(HOBJECT hd)
+{
+    LTVector c, dims;
+    g_pLTServer->GetObjectPos(hd, &c);
+    g_pLTServer->GetObjectDims(hd, &dims);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        HOBJECT h = LTNULL;
+        while ((h = pass == 0 ? g_pLTServer->GetNextObject(h) : g_pLTServer->GetNextInactiveObject(h)) != LTNULL)
+        {
+            LTVector q;
+            g_pLTServer->GetObjectPos(h, &q);
+            if (fabsf(q.x - c.x) > dims.x + 160.0f || fabsf(q.y - c.y) > dims.y + 160.0f || fabsf(q.z - c.z) > dims.z + 160.0f)
+                continue;
+            BaseClass* obj = g_pLTServer->HandleToObject(h);
+            if (!dynamic_cast<PickupObject*>(obj) && !dynamic_cast<AmmoBox*>(obj))
+                continue;
+            std::vector<int> close;
+            g_nav.NearestList(avp2bots::Vec3(q.x, q.y, q.z), 4, &close);
+            for (size_t i = 0; i < close.size(); ++i)
+            {
+                const avp2bots::Vec3& n = g_nav.Node(close[i]).pos;
+                if (fabsf(n.x - q.x) > 160.0f || fabsf(n.y - q.y) > 160.0f || fabsf(n.z - q.z) > 160.0f)
+                    continue;
+                for (int j = 0; j < 2; ++j)
+                    if (SegmentIntoBox(LTVector(n.x, n.y + (j ? 88.0f : 54.0f), n.z), q, c, dims, 4.0f) >= 0.0f)
+                        return true;
+            }
+        }
+    }
+    return false;
+}
+
+// what a shut door stands in, looked at once
+void LookAtShut(HOBJECT hd, RaisedWall& r)
+{
+    if (r.closedDone)
+        return;
+    r.closedDone = true;
+    CrossedLinks(hd, r.closed, false);
+    r.passed = !r.closed.empty();
+    static const float kUp[3] = {30.0f, 54.0f, 80.0f};   // (not at the feet: one steps over Door4, 16 high)
+    for (int i = 0; i < 3 && !r.passed; ++i)
+    {
+        DoorInfo ways;
+        ways.quiet = true;
+        DoorWays(ways, hd, kUp[i], 8.0f);
+        r.passed = !ways.ways.empty();
+    }
+    r.item = HidesItem(hd);
+}
+
+// bots.cfg idledoor: a shut door with the Use key in which no link of the graph lies is no way to anywhere, and neither is the one that its
+// DoorLink moves along, and no item behind it: nobody needs it open. Bots pressed any such door within 64 units of them; dm_abrechnung_1.2's Door4, a button at
+// the head of a ladder, raises the ring of wall round the ladder's foot that shuts them in (RaisedWalls).
+bool DoorIdle(HOBJECT hd)
+{
+    if (!g_cfg.idleDoor)
+        return false;
+    RaisedReset();
+    const HOBJECT hFirst = hd;
+    bool first = false;
+    for (int step = 0; hd && step < 4; ++step)
+    {
+        size_t k = 0;
+        while (k < g_allDoors.size() && g_allDoors[k].GetHOBJECT() != hd)
+            ++k;
+        Door* door = dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd));
+        if (k == g_allDoors.size() || !door)
+            return false;
+        RaisedWall& r = g_raised[k];
+        if (!r.closedDone && door->GetState() != DOORSTATE_CLOSED)
+            return false;
+        first = first || !r.closedDone;
+        LookAtShut(hd, r);
+        if (r.item || (step == 0 ? r.passed : !r.closed.empty()))
+            return false;
+        hd = DoorWait::Link(door);
+    }
+    if (first)
+        Log("DOORIDLE %s stands in no link", ObjectLabel(hFirst).c_str());
+    return true;
+}
+
+void RaisedWalls(std::vector<std::pair<int, int> >& out)
+{
+    if (!g_cfg.raisedWall)
+        return;
+    RaisedReset();
+    bool looked = false;
+    for (size_t k = 0; k < g_allDoors.size(); ++k)
+    {
+        HOBJECT hd = g_allDoors[k].GetHOBJECT();
+        Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
+        if (!door)
+            continue;
+        if (door->GetState() == DOORSTATE_CLOSED)
+        {
+            if (!looked && !g_raised[k].closedDone)   // (one door a search: all links are looked at)
+            {
+                looked = true;
+                LookAtShut(hd, g_raised[k]);
+            }
+            continue;
+        }
+        if (!g_raised[k].closedDone)
+            continue;
+        // (nearly at rest, whatever its state says: Door1 (SlowOff) creeps on for the last units, "opening", for half a minute and more)
+        RaisedWall& r = g_raised[k];
+        LTVector at;
+        g_pLTServer->GetObjectPos(hd, &at);
+        const LTFLOAT now = g_pLTServer->GetTime();
+        bool rests = false;
+        if (r.since < 0.0f || now - r.since >= 0.5f)
+        {
+            rests = r.since >= 0.0f && (at - r.pos).Mag() < 8.0f * (now - r.since);
+            r.pos = at;
+            r.since = now;
+        }
+        if (r.done && (at - r.from).MagSqr() > 24.0f * 24.0f)
+        {
+            r.shut.clear();
+            r.done = false;
+        }
+        if (!r.done && !rests)
+            continue;
+        if (!r.done)
+        {
+            r.from = at;
+            r.done = true;
+            bool lift = dynamic_cast<RotatingDoor*>(door) != LTNULL;
+            for (size_t i = 0; i < g_lifts.size() && !lift; ++i)
+                lift = g_lifts[i].hDoor.GetHOBJECT() == hd;
+            char name[128] = "";
+            g_pLTServer->GetObjectName(hd, name, sizeof(name));
+            for (size_t i = 0; i < g_nav.Cabins().size() && !lift; ++i)
+                lift = !_stricmp(name, g_nav.Cabins()[i].door.c_str());
+            if (lift)
+                continue;
+            std::vector<std::pair<int, int> > now;
+            CrossedLinks(hd, now, true);
+            for (size_t i = 0; i < now.size(); ++i)
+                if (std::find(r.closed.begin(), r.closed.end(), now[i]) == r.closed.end())
+                    r.shut.push_back(now[i]);
+            if (!r.shut.empty())
+                Log("RAISEDWALL %s, state %d, stands in %d links", ObjectLabel(hd).c_str(), (int)door->GetState(), (int)r.shut.size());
+        }
+        out.insert(out.end(), r.shut.begin(), r.shut.end());
+    }
+}
+
+// Does the bot's path lead through the hole of this hatch (and not over its lid)?
+bool PathThroughHatch(const Bot& b, int ladderDoor)
+{
+    for (size_t i = 0; i < b.pathNodes.size(); ++i)   // (the first link leads from pathStart, which is not in pathNodes)
+    {
+        const int from = i ? b.pathNodes[i - 1] : b.pathStart, to = b.pathNodes[i];
+        if (from < 0 || from >= g_nav.NodeCount())
+            continue;
+        const std::vector<avp2bots::NavLink>& ls = g_nav.Node(from).links;
+        for (size_t k = 0; k < ls.size(); ++k)
+            if (ls[k].to == to && ls[k].door == ladderDoor)
+                return true;
+    }
+    return false;
 }
 
 void UpdateDoors(LTFLOAT now)
 {
+    WakeDoors(now);
     for (size_t k = 0; k < g_doors.size(); ++k)
     {
         DoorInfo& d = g_doors[k];
         HOBJECT hd = d.hDoor.GetHOBJECT();
         Door* door = hd ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd)) : LTNULL;
-        if (!door)
+        if (!door || (d.hatch && !g_cfg.ladderHatch))
             continue;
+        if (d.lid >= 0)
+            g_nav.SetLidOpen(d.lid, door->GetState() != DOORSTATE_CLOSED);
+        // a leaf set off through another object may sleep half-way and stay there: keep every moving door awake
+        // (dm_bw.alley+4years' second leaf)
+        if (door->GetState() != DOORSTATE_CLOSED && door->GetState() != DOORSTATE_OPEN)
+            g_pLTServer->SetObjectState(hd, OBJSTATE_ACTIVE);
         if (d.checkAt > 0.0f && now >= d.checkAt)
         {
             // still closed: not a door players open with Use (or locked); try again much later
-            if (door->GetState() == DOORSTATE_CLOSED)
+            // (a switch may have been still on its way back from the last press: a few short retries first)
+            if (door->GetState() != DOORSTATE_CLOSED)
+                d.fails = 0;
+            // A door just shut answers to nobody for its CloseWaitTime (Door::Trigger; 2 or 3 s on many maps): the bot that came
+            // then took it for a locked one, and it stayed shut for 30 s with bots pushing against it (UMP3 weyland, Door0)
+            else if ((d.buttons.empty() && !g_cfg.doorRetry) || ++d.fails >= (d.buttons.empty() ? kDoorTries : 4))
+            {
+                d.fails = 0;
                 d.nextTry = now + 30.0f;
+            }
+            else if (d.buttons.empty())
+                d.nextTry = now + 0.5f;
             d.checkAt = 0.0f;
         }
-        if (now < d.nextTry || door->GetState() != DOORSTATE_CLOSED)
+        if (g_cfg.debug && ((int)door->GetState() != d.lastState || (d.lastState != DOORSTATE_CLOSED && fmodf((float)now, 1.0f) < 0.06f)))
+        {
+            d.lastState = (int)door->GetState();
+            LTVector sp;
+            g_pLTServer->GetObjectPos(hd, &sp);
+            Log("DOORSTATE %s %d y=%.0f", ObjectLabel(hd).c_str(), d.lastState, sp.y);
+        }
+        // bots.cfg doorside: a path that comes to it from the side without a switch goes round as soon as it shuts
+        const bool shut = door->GetState() == DOORSTATE_CLOSED || door->GetState() == DOORSTATE_CLOSING;
+        if (!d.buttons.empty() && !d.hatch && d.lid < 0 && door->GetState() == DOORSTATE_CLOSED)
+            DoorBlind(d, hd);
+        if (shut && !d.shut && g_cfg.doorSide && !d.blind.empty())
+            for (size_t i = 0; i < g_bots.size(); ++i)
+            {
+                int f = g_bots[i].pathStart;
+                for (size_t n = 0; g_bots[i].alive && n < g_bots[i].pathNodes.size(); f = g_bots[i].pathNodes[n++])
+                    if (std::find(d.blind.begin(), d.blind.end(), std::make_pair(f, g_bots[i].pathNodes[n])) != d.blind.end())
+                    {
+                        g_bots[i].repathNow = g_bots[i].fightRepath = true;
+                        ++g_sideRounds;
+                        break;
+                    }
+            }
+        d.shut = shut;
+        // bots.cfg doordeaf: not pressed while it is deaf, pressed the moment it listens; only by a bot that goes through it
+        const bool deaf = DeafDoor(d) != LTNULL;
+        if (deaf && door->GetState() == DOORSTATE_CLOSED)
+        {
+            DoorWays(d, hd);
+            if (now < DoorWait::Hears(door))
+            {
+                d.fails = 0;
+                d.checkAt = 0.0f;
+                d.nextTry = DoorWait::Hears(door);
+                continue;
+            }
+        }
+        // a door worked by a switch: one that closes in a bot's face is pressed again (it turns back), as players do
+        const bool closing = (!d.buttons.empty() || deaf) && door->GetState() == DOORSTATE_CLOSING;
+        if (now < d.nextTry || (door->GetState() != DOORSTATE_CLOSED && !closing))
+            continue;
+        if (d.buttons.empty() && !d.hatch && d.lid < 0 && DoorIdle(hd))
             continue;
         LTVector dpos, ddims;
         g_pLTServer->GetObjectPos(hd, &dpos);
@@ -4244,7 +7193,9 @@ void UpdateDoors(LTFLOAT now)
         for (size_t i = 0; i < g_bots.size(); ++i)
         {
             CAI* ai = g_bots[i].alive ? BotAI(g_bots[i]) : LTNULL;
-            if (!ai)
+            if (!ai || (d.lid >= 0 && !PathThroughHatch(g_bots[i], d.lid)))
+                continue;   // (one that walks over the lid does not open it under its own feet)
+            if (deaf && (!PathThroughDoor(g_bots[i], d) || (closing && g_bots[i].pathNodes.empty())))
                 continue;
             const LTVector& p = ai->GetPosition();
             // distance from the bot to the door's box
@@ -4254,7 +7205,60 @@ void UpdateDoors(LTFLOAT now)
             dz = dz > 0 ? dz : 0;
             if (dx * dx + dy * dy + dz * dz < 64.0f * 64.0f)
             {
-                SendTriggerMsgToObject(ai, hd, "ACTIVATE");
+                if (closing && deaf)
+                    ++g_deafTurned;
+                if (d.buttons.empty())
+                    SendTriggerMsgToObject(ai, hd, "ACTIVATE");
+                else
+                {
+                    // the switch on the bot's side: the nearest one
+                    HOBJECT hNear = LTNULL;
+                    float nearest = 1e9f;
+                    bool behind = false;
+                    for (size_t s = 0; s < d.buttons.size(); ++s)
+                    {
+                        HOBJECT hs = d.buttons[s].GetHOBJECT();
+                        LTVector sp;
+                        if (!hs)
+                            continue;
+                        if (!d.hatch && d.lid < 0 && !ButtonServes(hd, hs, p + LTVector(0.0f, 30.0f, 0.0f)))
+                        {
+                            behind = true;
+                            if (g_cfg.doorSide)
+                                continue;
+                        }
+                        // (a button that is a Door has done its work once it is open: a second Use would shut it)
+                        Door* knob = dynamic_cast<Door*>(g_pLTServer->HandleToObject(hs));
+                        if (knob && !dynamic_cast<Switch*>(knob) && knob->GetState() != DOORSTATE_CLOSED)
+                            continue;
+                        g_pLTServer->GetObjectPos(hs, &sp);
+                        if ((sp - p).Mag() < nearest)
+                        {
+                            nearest = (sp - p).Mag();
+                            hNear = hs;
+                        }
+                    }
+                    if (behind && (!hNear || !g_cfg.doorSide) && now >= d.blindAt + 2.0f)
+                    {
+                        d.blindAt = now;   // (with the key off: the presses through the door)
+                        ++g_sidePress;
+                    }
+                    if (behind && !hNear)
+                        continue;
+                    if (hNear)
+                    {
+                        SendTriggerMsgToObject(ai, hNear, "ACTIVATE");
+                        // one press moves every leaf of the switch: a second one for the other leaf shut the first again
+                        // (dm_bw.alley+4years' octagonal double door)
+                        for (size_t o = 0; o < g_doors.size(); ++o)
+                            for (size_t s = 0; o != k && s < g_doors[o].buttons.size(); ++s)
+                                if (g_doors[o].buttons[s].GetHOBJECT() == hNear && g_doors[o].nextTry < now + 2.0f)
+                                    g_doors[o].nextTry = now + 2.0f;
+                    }
+                }
+                // a door with no human near sleeps after 20 s (DOOR_DEFAULT_DEACTIVATION_TIME); a message wakes it, a
+                // switch's DoorLink does not (Door::TriggerLink is a plain call): it stayed "opening" for ever
+                g_pLTServer->SetObjectState(hd, OBJSTATE_ACTIVE);
                 d.nextTry = now + 2.0f;
                 d.checkAt = now + 0.5f;
                 if (g_cfg.debug)
@@ -4305,6 +7309,8 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.species = sp;
     b.slot = NextSlot(sp);
     b.classSlot = b.slot;
+    static uint32 s_uid = 0;
+    b.uid = ++s_uid;
     b.alive = false;
     b.goalsSent = false;
     b.respawnTime = when;
@@ -4390,8 +7396,10 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.smartTarget = LTNULL;
     b.lockAt = 0.0f;
     b.lockSeen = 0.0f;
+    b.react.Reset();
     b.lastFoe = (HOBJECT)LTNULL;
     b.lastFoeAt = 0.0f;
+    b.lastFoeId = 0;
     b.netSince = b.netCutAt = 0.0f;
     b.netCuts = 0;
     b.sfxId = 0;
@@ -4425,6 +7433,8 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.spAirSeen = false;
     b.spCrouchUntil = b.spJumpUntil = b.spNext = b.spStart = 0.0f;
     b.spAir = false;
+    b.swimOuts.clear();
+    b.sw.Reset();
     b.rushTarget = LTNULL;
     b.rushRoll = false;
     b.pipePredTarget = LTNULL;
@@ -4441,14 +7451,33 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.fmWhy = 0;
     b.roamAt = b.smAt = 0.0f;
     b.roamBr = 0;
+    b.cabWant = b.cabRide = -1;
+    b.taskItems = b.taskTry = 0;
+    b.taskAt = -1;
+    b.taskUntil = b.taskHit = b.taskCodeUntil = 0.0f;
+    b.taskCode.clear();
+    b.cabSince = 0.0f;
     b.repathNow = false;
+    b.liftStops.clear();
+    b.liftAt = -1;
+    b.liftSince = b.liftHoldAt = 0.0f;
+    b.liftDoneAt = b.gateSince = b.gateUntil = b.gateNot = 0.0f;
+    b.gateLift = b.gateLevel = -1;
+    b.heldLift = -1;
+    b.breakLegs.clear();
+    b.brkWay = -1;
+    b.brkStrikes = 0;
+    b.brkSince = b.brkSeen = b.brkNext = b.brkReload = b.brkTick = 0.0f;
+    b.liftRide = false;
     b.fightRepath = false;
     b.blockedAt = b.feedWalkAt = 0.0f;
     b.pathNodes.clear();
     b.poseWas.clear();
     b.poseSince = 0.0f;
     b.avoidLinks.clear();
+    b.upLinks.clear();
     b.avoidUntil.clear();
+    b.nw.Reset();
     b.dropWatch = -1;
     b.dropCheckAt = 0.0f;
     b.stanceLow = false;
@@ -4456,21 +7485,42 @@ void AddBot(BotSpecies sp, const BotClass* forced, LTFLOAT when)
     b.cjJumpUntil = 0.0f;
     b.cjNext = b.cjStandAt = 0.0f;
     b.sjPos = LTVector(0.0f, 0.0f, 0.0f);
-    b.sjSince = b.sjJumpUntil = b.sjNext = 0.0f;
+    b.sjSince = b.sjJumpUntil = b.sjNext = b.csUntil = b.llUntil = 0.0f;
+    b.llRode = -1;
     b.spushPos = LTVector(0.0f, 0.0f, 0.0f);
     b.spushJumps = 0;
+    b.touchWaitAt = -100.0f;
+    b.loopPos = LTVector(0.0f, 0.0f, 0.0f);
+    b.loopAt = -100.0f;
+    b.loops = 0;
     b.rlDest = LTVector(0.0f, 0.0f, 0.0f);
     b.rlSince = b.rlLast = 0.0f;
     b.rlGiven = false;
     b.prefireNext = 0.0f;
     b.ladBurst = b.ladShots = 0;
     b.ladAiming = false;
+    b.lxRef = b.hatchFailRef = -1;
+    b.lsPos.Init();
+    b.lsAt = b.lsSeen = b.lsUntil = 0.0f;
+    b.lhPos.Init();
+    b.lsAxis = 0;
+    b.lxUp = false;
+    b.ljStart = b.ljHold = b.ljNext = b.ljFree = 0.0f;
+    b.ljTries = 0;
+    b.ljOn = false;
+    b.moveBreak = b.fellAt = b.lhSince = b.lhSeen = b.lxStart = b.lxSeen = b.hatchSince = b.hatchUsedAt = b.hatchFailUntil = 0.0f;
     b.ladLast = 0.0f;
     b.airTailAt = 0.0f;
     b.retreatUntil = b.retreatPounce = 0.0f;
     b.retreatFrom = LTVector(0.0f, 0.0f, 0.0f);
     b.shotDest = LTVector(0.0f, 0.0f, 0.0f);
+    b.roamRule = 0;
     b.shotUntil = b.shotNext = 0.0f;
+    b.meetOf = LTNULL;
+    b.meetDest.Init();
+    b.meetCheck = 0.0f;
+    b.meetCalmFrom = 0.0f;
+    b.calmTurned = false;
     b.rowResend = false;
     b.weaponReadyAt = 0.0f;
     b.handWeapon.clear();   // a new life starts with its weapon in hand
@@ -4685,6 +7735,34 @@ bool BotMgr_StunFire(HOBJECT hObj)
     return g_cfg.stunFire && FindBot(hObj) != 0;
 }
 
+const char* BotMgr_CrouchSet(HOBJECT hObj, const char* weapon, const char* action)
+{
+    if (!g_cfg.lowWays || !weapon || !action || g_bots.empty())
+        return 0;
+    const bool back = !_stricmp(action, "CWalkB") || !_stricmp(action, "CRunB");
+    if (!back && _stricmp(action, "CWalkF") && _stricmp(action, "CRunF"))
+        return 0;
+    const Bot* b = FindBot(hObj);
+    if (!b || b->species == BOT_ALIEN || !b->lowOn)
+        return 0;
+    // the weapon references of AnimStyle_Marine_AI_Weapons and AnimStyle_Predator_AI_Weapons, with the piece of the
+    // tracker set's name the *_MP_Weapons style gives the same weapon
+    static const char* const kSets[][2] = {
+        {"None", "WKNI"}, {"Pistol", "WPIS"}, {"Shotgun", "WPUL"}, {"Pulse_Rifle", "WPUL"}, {"Grenade_Launcher", "WPUL"},
+        {"Flame_Thrower", "WPUL"}, {"Smart_Gun", "WSMA"}, {"SADAR", "WSAD"}, {"Minigun", "WSMA"}, {"Rail_Gun", "WPUL"},
+        {"Wristblades", "PWRI"}, {"Spear", "PSPE"}, {"Predator_Pistol", "PPIS"}, {"Spear_Gun", "PSPG"},
+        {"Shoulder_Cannon", "PCAN"}, {"Disc", "PDIS"}, {"Net_Gun", "PNET"},
+    };
+    const bool pred = b->species == BOT_PREDATOR;
+    const char* piece = pred ? "PWRI" : "WPUL";
+    for (size_t i = 0; i < sizeof(kSets) / sizeof(kSets[0]); ++i)
+        if (!_stricmp(weapon, kSets[i][0]) && (kSets[i][1][0] == 'P') == pred)
+            piece = kSets[i][1];
+    static char set[64];
+    sprintf(set, "TrackerSet_%s_%s_%s_NA", pred ? "PMP" : "MMP", piece, back ? "CRB" : "CRF");
+    return set;
+}
+
 bool BotMgr_AnimSubstitute(HOBJECT hObj, const char* in, char* out, int outSize)
 {
     if (!g_cfg.animFix || !in || g_bots.empty() || !FindBot(hObj))
@@ -4745,6 +7823,13 @@ void BotMgr_WeaponSync(HOBJECT hObj, bool hasWeapon)
         hasWeapon ? "now the attachment's weapon" : "no weapon in hand");
 }
 
+// A map's own chestburster (skm_stranded_redux: its Facehuggers) grows by SetCharacter, which in multiplayer built new
+// attachments: CAI::m_pWeaponPosition pointed at the freed ones and the server crashed. Hook 'npckeepattach' keeps them
+void BotMgr_NpcGrown(HOBJECT hObj, int nSet)
+{
+    Log("NPCGROWN %s to %s, keeps its attachments", ObjectLabel(hObj).c_str(), g_pCharacterButeMgr->GetModelType(nSet));
+}
+
 // A stunned player (USRFLG_CHAR_STUNNED: a pounce, a stun grenade): the server plays his "Stunned" action
 // (CPlayerObj::UpdateActionAnimation) and his client cannot move, turns at a quarter of his mouse sensitivity and sees a
 // wobbly view (CGameClientShell::UpdateStunEffect, CAMERAMGRFX_ID_WONKY). With stunlike a stunned bot does the same:
@@ -4785,6 +7870,44 @@ uint32 BotMgr_SfxClientId(HOBJECT hObj)
 
 struct BotScoreAccess
 {
+    // Who killed: a character, or a bot that is dead itself ('ghost', its OwnerId; bots.cfg ghostkills)
+    struct Killer
+    {
+        bool self;           // nobody else: a fall, its own grenade, acid
+        CPlayerObj* player;
+        Bot* bot;
+        int race;
+        bool ghost;          // 'bot' is dead or lives again, maybe as another race
+        std::string label;
+    };
+
+    static Killer WhoKilled(HOBJECT hVictim, HOBJECT hKiller, uint32 ghost)
+    {
+        Killer k;
+        k.player = LTNULL;
+        k.bot = 0;
+        k.race = -1;
+        k.ghost = false;
+        CCharacter* other = hKiller ? dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller)) : LTNULL;
+        k.self = !other || hKiller == hVictim;
+        k.label = ObjectLabel(hKiller);
+        if (other)
+        {
+            k.player = dynamic_cast<CPlayerObj*>(other);
+            k.bot = BotOf(hKiller);
+            k.race = SpeciesOf(other);
+        }
+        else if (Bot* gb = OwnerBot(ghost))
+        {
+            k.self = false;
+            k.bot = gb;
+            k.race = (int)(ghost & 7);
+            k.ghost = true;
+            k.label = OwnerName(ghost, g_pLTServer->GetTime() - 0.01f);
+        }
+        return k;
+    }
+
     static MultiplayerMgr* Mgr() { return g_pGameServerShell ? g_pGameServerShell->GetMultiplayerMgr() : LTNULL; }
 
     // score value of a character set (the [Scoring] table of the server config)
@@ -4847,13 +7970,13 @@ struct BotScoreAccess
     }
 
     // a human killed by a bot in Survivor
-    static void SurvPlayerKilled(MultiplayerMgr* mp, int v, CAI* killer)
+    static void SurvPlayerKilled(MultiplayerMgr* mp, int v, const Killer& killer)
     {
         MPMgrData& victim = mp->m_ClientData[v];
-        Bot* kb = BotOf(killer->m_hObject);
+        Bot* kb = killer.bot;
         const int sub = mp->m_nServerSubState;
         const int vRace = victim.m_Data.m_nCharacterClass;
-        const int kRace = SpeciesOf(killer);
+        const int kRace = killer.race;
         const int survRace = mp->m_GameInfo.m_nSurv_SurvivorRace, mutRace = mp->m_GameInfo.m_nSurv_MutateRace;
         bool mutate = false;
         if (kRace == vRace)
@@ -4879,29 +8002,27 @@ struct BotScoreAccess
             KillMessage(kRace == vRace && !mutate ? MP_SERV_MSG_KILLED_TEAMMATE : MP_SERV_MSG_KILLED_SOMEONE,
                         kb->rowId, victim.m_nClientID);
         Log("SURVIVOR player %u killed by %s (sub %d%s)", (unsigned)victim.m_nClientID,
-            ObjectLabel(killer->m_hObject).c_str(), sub, mutate ? ", mutates" : "");
+            killer.label.c_str(), sub, mutate ? ", mutates" : "");
     }
 
     // a bot died in Survivor; returns true when it mutates
-    static bool SurvBotKilled(MultiplayerMgr* mp, Bot& b, HOBJECT hKiller)
+    static bool SurvBotKilled(MultiplayerMgr* mp, Bot& b, const Killer& who)
     {
         const int sub = mp->m_nServerSubState;
         const int survRace = mp->m_GameInfo.m_nSurv_SurvivorRace, mutRace = mp->m_GameInfo.m_nSurv_MutateRace;
         const int vRace = b.survTeam ? mutRace : survRace;
-        CCharacter* other = hKiller ? dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller)) : LTNULL;
-        const bool self = !other || hKiller == b.hObj.GetHOBJECT();
         bool mutate = false;
-        if (self)
+        if (who.self)
         {
             mutate = vRace == survRace;
             KillMessage(MP_SERV_MSG_KILLED_HIMSELF, b.rowId, 0);
         }
         else
         {
-            CPlayerObj* pk = dynamic_cast<CPlayerObj*>(other);
+            CPlayerObj* pk = who.player;
             const int k = pk ? mp->FindClient(pk->GetClient()) : -1;
-            Bot* kb = BotOf(hKiller);
-            const int kRace = SpeciesOf(other);
+            Bot* kb = who.bot;
+            const int kRace = who.race;
             int pts = 0;
             bool streak = false;
             if (kRace == vRace)
@@ -4972,15 +8093,30 @@ struct BotScoreAccess
     // MPRespawn does to a live player
     static void BotSwitch(Bot& b, int role)
     {
+        if (!b.alive)
+        {
+            // it died too: it comes back in its new role
+            if (b.survTeam != role)
+            {
+                b.survTeam = role;
+                const int sp = RaceSpecies(HuntRaceOf(role));
+                if (sp >= 0)
+                    SetBotSpecies(b, (BotSpecies)sp);
+                b.forcedClass = 0;
+                ScoreRowRemove(b);
+                Log("HUNT %s comes back as %s", b.name.c_str(), role ? "prey" : "hunter");
+            }
+            return;
+        }
         b.pendingRole = role;
         b.switchAt = g_pLTServer->GetTime() + 2.0f;
     }
 
-    static void HuntPlayerKilled(MultiplayerMgr* mp, int v, CAI* killer)
+    static void HuntPlayerKilled(MultiplayerMgr* mp, int v, const Killer& killer)
     {
         MPMgrData& victim = mp->m_ClientData[v];
-        Bot* kb = BotOf(killer->m_hObject);
-        const int kRace = SpeciesOf(killer), vRace = victim.m_Data.m_nCharacterClass;
+        Bot* kb = killer.bot;
+        const int kRace = killer.race, vRace = victim.m_Data.m_nCharacterClass;
         const int hunters = mp->m_GameInfo.m_nHunt_HunterRace, prey = mp->m_GameInfo.m_nHunt_PreyRace;
         if (kRace == vRace)
         {
@@ -4998,7 +8134,7 @@ struct BotScoreAccess
                 victim.m_nNextClass = (uint8)prey;
                 victim.m_fMiscTimer = g_pLTServer->GetTime();
             }
-            if (kb)
+            if (kb && !(killer.ghost && !kb->survTeam))
                 BotSwitch(*kb, 0);
             Log("HUNT %s (prey) killed player %u (hunter): they swap", kb ? kb->name.c_str() : "?",
                 (unsigned)victim.m_nClientID);
@@ -5010,21 +8146,20 @@ struct BotScoreAccess
     }
 
     // a bot died in Hunt; returns the role it respawns with
-    static int HuntBotKilled(MultiplayerMgr* mp, Bot& b, HOBJECT hKiller)
+    static int HuntBotKilled(MultiplayerMgr* mp, Bot& b, const Killer& who)
     {
         const int hunters = mp->m_GameInfo.m_nHunt_HunterRace, prey = mp->m_GameInfo.m_nHunt_PreyRace;
         const int vRace = b.survTeam ? prey : hunters;
-        CCharacter* other = hKiller ? dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller)) : LTNULL;
-        if (!other || hKiller == b.hObj.GetHOBJECT())
+        if (who.self)
         {
             BotFragAdd(b, -1);
             KillMessage(MP_SERV_MSG_KILLED_HIMSELF, b.rowId, 0);
             return b.survTeam;
         }
-        CPlayerObj* pk = dynamic_cast<CPlayerObj*>(other);
+        CPlayerObj* pk = who.player;
         const int k = pk ? mp->FindClient(pk->GetClient()) : -1;
-        Bot* kb = BotOf(hKiller);
-        const int kRace = SpeciesOf(other);
+        Bot* kb = who.bot;
+        const int kRace = who.race;
         int role = b.survTeam;
         int frags = 0;
         if (kRace == vRace)
@@ -5037,7 +8172,7 @@ struct BotScoreAccess
                 mp->m_ClientData[k].m_nNextClass = (uint8)hunters;
                 mp->m_ClientData[k].m_fMiscTimer = g_pLTServer->GetTime();
             }
-            else if (kb)
+            else if (kb && !(who.ghost && !kb->survTeam))
                 BotSwitch(*kb, 0);
         }
         else
@@ -5106,14 +8241,14 @@ struct BotScoreAccess
     }
 
     // a human killed by a bot in Evac: one life less (the game's handling is skipped, hook 'botkill')
-    static void EvacPlayerKilled(MultiplayerMgr* mp, int v, CAI* killer)
+    static void EvacPlayerKilled(MultiplayerMgr* mp, int v, const Killer& killer)
     {
         MPMgrData& victim = mp->m_ClientData[v];
         if (victim.m_nLives > 0)
             victim.m_nLives--;
         victim.m_nUpdateFlags |= MP_CLIENT_UPDATE_LIVES;
-        Bot* kb = BotOf(killer->m_hObject);
-        const bool teamKill = SpeciesOf(killer) == (int)victim.m_Data.m_nCharacterClass;
+        Bot* kb = killer.bot;
+        const bool teamKill = killer.race == (int)victim.m_Data.m_nCharacterClass;
         if (kb)
         {
             kb->rowConFrags = teamKill ? 0 : kb->rowConFrags + 1;
@@ -5124,24 +8259,23 @@ struct BotScoreAccess
         }
         mp->SetUpdateGameServ();
         Log("EVAC player %u killed by %s, %d lives left", (unsigned)victim.m_nClientID,
-            ObjectLabel(killer->m_hObject).c_str(), (int)victim.m_nLives);
+            killer.label.c_str(), (int)victim.m_nLives);
     }
 
     // a bot died in Evac: one life less (ClientKilledMsg_Evac)
-    static void EvacBotKilled(MultiplayerMgr* mp, Bot& b, HOBJECT hKiller)
+    static void EvacBotKilled(MultiplayerMgr* mp, Bot& b, const Killer& who)
     {
         if (b.lives > 0)
             b.lives--;
         b.rowConFrags = 0;
-        CCharacter* other = hKiller ? dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller)) : LTNULL;
-        if (!other || hKiller == b.hObj.GetHOBJECT())
+        if (who.self)
             KillMessage(MP_SERV_MSG_KILLED_HIMSELF, b.rowId, 0);
         else
         {
-            CPlayerObj* pk = dynamic_cast<CPlayerObj*>(other);
+            CPlayerObj* pk = who.player;
             const int k = pk ? mp->FindClient(pk->GetClient()) : -1;
-            Bot* kb = BotOf(hKiller);
-            const bool teamKill = SpeciesOf(other) == kSpecies[b.species].startClass;
+            Bot* kb = who.bot;
+            const bool teamKill = who.race == kSpecies[b.species].startClass;
             if (k >= 0)
             {
                 MPMgrData& killer = mp->m_ClientData[k];
@@ -5162,10 +8296,10 @@ struct BotScoreAccess
         }
         RowUpdate(b);
         mp->SetUpdateGameServ();
-        Log("EVAC %s killed by %s, %d lives left", b.name.c_str(), ObjectLabel(hKiller).c_str(), b.lives);
+        Log("EVAC %s killed by %s, %d lives left", b.name.c_str(), who.label.c_str(), b.lives);
     }
 
-    static void PlayerKilled(HCLIENT hVictim, CAI* killer)
+    static void PlayerKilled(HCLIENT hVictim, const Killer& killer)
     {
         MultiplayerMgr* mp = Mgr();
         const int v = mp ? mp->FindClient(hVictim) : -1;
@@ -5191,7 +8325,7 @@ struct BotScoreAccess
             return;
         }
         const int value = mp->GetClientScore(victim.m_nClientID);
-        const int team = SpeciesOf(killer);
+        const int team = killer.race;
         const bool teamKill = team == victim.m_Data.m_nCharacterClass && mp->m_GameInfo.m_nGameType.IsTeamMode();
         if (g_cfg.score)
         {
@@ -5200,7 +8334,7 @@ struct BotScoreAccess
             else
                 TeamAdd(mp, team, 1, value);
         }
-        Bot* kb = BotOf(killer->m_hObject);
+        Bot* kb = killer.bot;
         if (kb && kb->rowId)
         {
             RowKill(*kb, teamKill, value);
@@ -5208,18 +8342,19 @@ struct BotScoreAccess
         }
         mp->SetUpdateGameServ();
         Log("SCORE player %u killed by %s (team %d, value %d)", (unsigned)victim.m_nClientID,
-            ObjectLabel(killer->m_hObject).c_str(), team, value);
+            killer.label.c_str(), team, value);
     }
 
-    // A bot died; hKiller is its last damager.
-    static void BotKilled(Bot& b, HOBJECT hKiller)
+    // A bot died; hKiller is its last damager, 'ghost' the bot that killed it when that one is dead too (OwnerId).
+    static void BotKilled(Bot& b, HOBJECT hKiller, uint32 ghost)
     {
         MultiplayerMgr* mp = Mgr();
         if (!mp)
             return;
+        const Killer who = WhoKilled(b.hObj.GetHOBJECT(), hKiller, ghost);
         if (mp->m_GameInfo.m_nGameType.Get() == MP_HUNT)
         {
-            const int role = HuntBotKilled(mp, b, hKiller);
+            const int role = HuntBotKilled(mp, b, who);
             if (role != b.survTeam)
             {
                 b.survTeam = role;
@@ -5235,12 +8370,12 @@ struct BotScoreAccess
         }
         if (mp->m_GameInfo.m_nGameType.Get() == MP_EVAC || mp->m_GameInfo.m_nGameType.Get() == MP_OVERRUN)
         {
-            EvacBotKilled(mp, b, hKiller);
+            EvacBotKilled(mp, b, who);
             return;
         }
         if (mp->m_GameInfo.m_nGameType.Get() == MP_SURVIVOR)
         {
-            if (SurvBotKilled(mp, b, hKiller))
+            if (SurvBotKilled(mp, b, who))
             {
                 // the mutation: a mutant from now on (the round counts it at once), back after
                 // MPMGR_MUTATE_TIME as the mutate race at a mutant start point
@@ -5260,8 +8395,7 @@ struct BotScoreAccess
         {
             // the dead bot's own row: kill streak over; a suicide costs a frag (ClientKilledMsg_DM)
             b.rowConFrags = 0;
-            CCharacter* other = hKiller ? dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller)) : LTNULL;
-            if (!other || hKiller == b.hObj.GetHOBJECT())
+            if (who.self)
             {
                 b.rowFrags--;
                 b.rowScore -= ValueOfSet(mp, b.scoreSet);
@@ -5269,11 +8403,11 @@ struct BotScoreAccess
             }
             RowUpdate(b);
         }
-        if (Bot* kb = BotOf(hKiller))
+        if (Bot* kb = who.bot)
         {
             if (kb != &b && kb->rowId)
             {
-                const bool teamKill = teams && kb->species == b.species;
+                const bool teamKill = teams && (who.ghost ? who.race == (int)kSpecies[b.species].startClass : kb->species == b.species);
                 RowKill(*kb, teamKill, ValueOfSet(mp, b.scoreSet));
                 KillMessage(teamKill ? MP_SERV_MSG_KILLED_TEAMMATE : MP_SERV_MSG_KILLED_SOMEONE, kb->rowId, b.rowId);
             }
@@ -5321,14 +8455,12 @@ struct BotScoreAccess
         }
         else
         {
-            CCharacter* other = hKiller ? dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller)) : LTNULL;
-            const HOBJECT self = b.hObj.GetHOBJECT();
-            if (!other || hKiller == self)
+            if (who.self)
                 TeamAdd(mp, victimTeam, -1, -value);   // killed himself (fall, own grenade)
-            else if (SpeciesOf(other) == victimTeam)
+            else if (who.race == victimTeam)
                 TeamAdd(mp, victimTeam, -1, -value);   // team kill
             else
-                TeamAdd(mp, SpeciesOf(other), 1, value);
+                TeamAdd(mp, who.race, 1, value);
         }
         mp->SetUpdateGameServ();
     }
@@ -5553,6 +8685,7 @@ struct BotScoreAccess
 
 namespace {
 void ApplyCounts(const int want[BOT_SPECIES_COUNT]);
+void ApplyFill();
 
 // Whether 'fill' may add Corporate bots (bots.cfg fillcorporates) in Deathmatch and Team Deathmatch: only where a
 // player could be one, that is the server lets players in as Corporates (MaxPlayers3 > 0) and the map has a start
@@ -5574,13 +8707,157 @@ bool FillCorporates()
     return false;
 }
 
+// Evac and Overrun: 4 Marines with 2 lives against 5 aliens with 3 is even on the stock maps, but on others the way to
+// the zone is so long, or the attackers' start so near, that the same team won every round. When a team wins two rounds
+// in a row on a map, one bot changes sides (at most 2, at least 3 bots' worth on each side); one more after each further
+// win. Remembered per map in botnav\\evacbalance.txt, so a map starts where it was left.
+std::map<std::string, int> g_evacShift;   // bots moved from the attackers (< 0) or to them (> 0)
+bool g_evacShiftRead = false;
+int g_evacStreak = 0;                     // rounds won in a row: > 0 by the defenders, < 0 by the attackers
+int g_evacScore[2] = {0, 0};              // the team scores at the last round start
+
+std::string EvacShiftKey()
+{
+    return (EvacMode() ? "evac " : "overrun ") + g_map;
+}
+
+int EvacAttShare()
+{
+    const int base = (int)floorf(g_cfg.fill * g_cfg.evacAttackers + 0.5f);
+    if (!g_cfg.evacBalance)
+        return base;
+    if (!g_evacShiftRead)
+    {
+        g_evacShiftRead = true;
+        if (FILE* f = fopen("botnav\\evacbalance.txt", "r"))
+        {
+            char line[256];
+            while (fgets(line, sizeof(line), f))
+            {
+                int shift = 0;
+                char name[200] = "";
+                if (sscanf(line, "%d %199[^\r\n]", &shift, name) == 2 && shift >= -2 && shift <= 2)
+                    g_evacShift[name] = shift;
+            }
+            fclose(f);
+        }
+    }
+    const std::map<std::string, int>::const_iterator it = g_evacShift.find(EvacShiftKey());
+    int att = base + (it == g_evacShift.end() ? 0 : it->second);
+    if (att > g_cfg.fill - 3) att = g_cfg.fill - 3;
+    if (att < 3) att = 3;
+    return g_cfg.fill >= 6 ? att : base;
+}
+
+void EvacBalanceStart()   // a level starts
+{
+    g_evacStreak = 0;
+    g_evacScore[0] = g_evacScore[1] = 0;
+}
+
+// a round starts: who won the last one, and does a bot change sides?
+void EvacBalance()
+{
+    const int def = BotScoreAccess::TeamScore(EvacRace(0)), att = BotScoreAccess::TeamScore(EvacRace(1));
+    const int won = (def > g_evacScore[0] ? 1 : 0) - (att > g_evacScore[1] ? 1 : 0);
+    g_evacScore[0] = def;
+    g_evacScore[1] = att;
+    if (!won)
+        return;
+    g_evacStreak = won > 0 ? (g_evacStreak > 0 ? g_evacStreak + 1 : 1) : (g_evacStreak < 0 ? g_evacStreak - 1 : -1);
+    if (!g_cfg.evacBalance || !g_cfg.fill || (g_evacStreak < 2 && g_evacStreak > -2))
+        return;
+    const int was = EvacAttShare();
+    int& shift = g_evacShift[EvacShiftKey()];
+    const int old = shift;
+    shift += won;
+    if (shift > 2) shift = 2;
+    if (shift < -2) shift = -2;
+    if (EvacAttShare() == was)
+        shift = old;
+    if (shift == old)
+        return;
+    Log("EVACBALANCE %s won %d rounds in a row: attackers %d -> %d of %d", won > 0 ? "defenders" : "attackers",
+        g_evacStreak > 0 ? g_evacStreak : -g_evacStreak, was, EvacAttShare(), g_cfg.fill);
+    if (FILE* f = fopen("botnav\\evacbalance.txt", "w"))
+    {
+        for (std::map<std::string, int>::const_iterator it = g_evacShift.begin(); it != g_evacShift.end(); ++it)
+            fprintf(f, "%d %s\n", it->second, it->first.c_str());
+        fclose(f);
+    }
+    ApplyFill();
+}
+
 // 'fill': bots make up the difference between the connected players and g_cfg.fill. Each bot goes to the
 // species with the fewest players + bots so far (balanced teams in Team Deathmatch, a mix in Deathmatch).
+// 'bigmapfill': on a large map 8 players hardly meet (UMP3 dm_castaway, 28800 waypoints: 17 kills in 100 s against 40-50
+// on an ordinary map): between 8000 and 14000 waypoints the target grows from 'fill' to 'bigmapfill'.
+// (bots.cfg bigmapspread) and so on a map of fewer waypoints whose places lie far apart (dm_bw.lv908: 6100 waypoints, 8
+// characters spread evenly stand 1793 apart, 17 deaths in 100 s): from meetspan on, all of it 700 units later.
+float g_fillSpread = 0.0f;   // MeetStart: how far 'fill' characters stand apart
+// (bots.cfg fillcalm) and on a map whose waypoints and distances do not tell that its bots hardly meet (dm_bw.alley+4years: 8 of them
+// 1374 apart as the crow flies, 2072 to walk; an enemy 20 % of the time, 17 s to the first one). The game's own maps lie between 33 %
+// (dm_alley) and 60 %: under 'fillcalm' over a minute one bot more comes, two under two thirds of it, up to 'bigmapfill'. The number is
+// kept for the map's next turn, one less when they had an enemy 1.45 times as often since the last one came (no bot leaves in mid-game).
+int g_fillExtra = 0, g_calmSeen = 0, g_calmBusy = 0;
+float g_calmSum = 0.0f;   // of the shares since the last bot came, and their number
+int g_calmNum = 0;
+LTFLOAT g_calmLook = 0.0f;
+std::map<std::string, int> g_fillLearned;
+int FillTarget(bool bSpread)
+{
+    if (g_cfg.fill <= 0 || g_cfg.bigMapFill <= g_cfg.fill || TMMode() || HuntMode() || SurvivorMode())
+        return g_cfg.fill;
+    float k = (g_nav.PlaceCount() - 8000) / 6000.0f;
+    if (bSpread && g_cfg.bigMapSpread && g_cfg.meetSpan > 0.0f)
+        k = std::max(k, (g_fillSpread - g_cfg.meetSpan) / 700.0f);
+    k = k < 0.0f ? 0.0f : (k > 1.0f ? 1.0f : k);
+    return std::min(g_cfg.bigMapFill, g_cfg.fill + (int)((g_cfg.bigMapFill - g_cfg.fill) * k + 0.5f) + (bSpread && g_cfg.fillCalm > 0.0f ? g_fillExtra : 0));
+}
+
+void FillCalmStart()   // a level starts
+{
+    const std::map<std::string, int>::const_iterator it = g_fillLearned.find(EvacShiftKey());
+    g_fillExtra = it == g_fillLearned.end() ? 0 : it->second;
+    g_calmSeen = g_calmBusy = g_calmNum = 0;
+    g_calmSum = 0.0f;
+    g_calmLook = g_pLTServer->GetTime() + 45.0f;
+}
+
+void FillCalmUpkeep(LTFLOAT now)   // every 2 s
+{
+    if (g_cfg.fillCalm <= 0.0f || g_cfg.bigMapFill <= g_cfg.fill || TMMode() || HuntMode() || SurvivorMode() || BotMgr_EndPause())
+        return;
+    for (size_t i = 0; i < g_bots.size(); ++i)
+    {
+        CAI* ai = g_bots[i].alive && now - g_bots[i].spawnTime > 2.0f ? BotAI(g_bots[i]) : LTNULL;
+        if (!ai)
+            continue;
+        ++g_calmSeen;
+        g_calmBusy += ai->HasTarget() ? 1 : 0;
+    }
+    if (now < g_calmLook || g_calmSeen < 60)
+        return;
+    const float share = 100.0f * g_calmBusy / g_calmSeen;
+    const int was = FillTarget();
+    int step = share < g_cfg.fillCalm * 0.67f ? 2 : (share < g_cfg.fillCalm ? 1 : 0);
+    if (step > g_cfg.bigMapFill - was)
+        step = g_cfg.bigMapFill - was;
+    g_fillExtra += step;
+    g_calmSum = step ? 0.0f : g_calmSum + share;
+    g_calmNum = step ? 0 : g_calmNum + 1;
+    g_fillLearned[EvacShiftKey()] = g_fillExtra - (g_fillExtra > 0 && g_calmNum >= 3 && g_calmSum > g_calmNum * g_cfg.fillCalm * 1.45f ? 1 : 0);
+    if (step)
+        Log("FILLCALM an enemy %.0f %% of the time (bots.cfg fillcalm %.0f): %d -> %d characters", share, g_cfg.fillCalm, was, FillTarget());
+    g_calmSeen = g_calmBusy = 0;
+    g_calmLook = now + 60.0f;
+}
+
 void ApplyFill()
 {
     int humans[MAX_TEAMS];
     const int nHumans = BotScoreAccess::CountHumans(humans);
-    int total = g_cfg.fill - nHumans;
+    int total = FillTarget() - nHumans;
     if (total < 0)
         total = 0;
     int want[BOT_SPECIES_COUNT] = {0};
@@ -5590,7 +8867,7 @@ void ApplyFill()
     const int defSp = TMMode() ? RaceSpecies(EvacRace(0)) : -1, attSp = TMMode() ? RaceSpecies(EvacRace(1)) : -1;
     if (defSp >= 0 && attSp >= 0 && defSp != attSp && total > 0)
     {
-        const int attShare = (int)floorf(g_cfg.fill * g_cfg.evacAttackers + 0.5f);
+        const int attShare = EvacAttShare();
         const int hDef = humans[EvacRace(0)], hAtt = humans[EvacRace(1)];
         int att = attShare - hAtt, def = (g_cfg.fill - attShare) - hDef;
         if (att < 0) att = 0;
@@ -5789,6 +9066,57 @@ void BotMgr_SurvivorNewRound(bool lastRound)
 // limit. Rounds, lives per round, and players waiting (observing) while out of lives or between rounds
 // (MultiplayerMgr::Update_Evac). Bots count in the teams, the lives and the zone through hooks 'evaccount',
 // 'evacstart', 'evacround', 'evacalive' and 'evaczone'; a bot's team is its species.
+static void MeetReach(CAI* pAI, Bot* b, std::vector<char>& seen);
+// (seen: MeetReach's; feet: a place on the floor)
+static bool GoalSeen(const std::vector<char>& seen, const Vec3& feet)
+{
+    const int n = seen.empty() ? -1 : g_nav.Nearest(feet);
+    return n < 0 || n >= (int)seen.size() || seen[n] != 0;
+}
+
+// bots.cfg goalreach: whether the bot has a way to a place (one search for all it asks about, at the first question)
+struct GoalWay
+{
+    CAI* ai;
+    Bot* b;
+    bool asked;
+    std::vector<char> seen;
+    GoalWay(CAI* pAI, Bot* bot) : ai(pAI), b(bot), asked(!g_cfg.goalReach || !bot || !g_navLoaded) {}
+    bool To(const LTVector& q)
+    {
+        if (!asked)
+            MeetReach(ai, b, seen);
+        asked = true;
+        return GoalSeen(seen, Vec3(q.x, q.y, q.z));
+    }
+    bool ToNode(int n)
+    {
+        if (!asked)
+            MeetReach(ai, b, seen);
+        asked = true;
+        return seen.empty() || n < 0 || n >= (int)seen.size() || seen[n] != 0;
+    }
+    // one of these waypoints drawn at random, of those it has a way to; -1 when eight draws find none
+    int Pick(const std::vector<int>& nodes)
+    {
+        for (int i = 0; i < 8 && !nodes.empty(); ++i)
+        {
+            const int n = nodes[GetRandom(0, (int)nodes.size() - 1)];
+            if (ToNode(n))
+                return n;
+        }
+        return -1;
+    }
+    bool To(const CCharacter* c)
+    {
+        LTVector q, d;
+        g_pLTServer->GetObjectPos(c->m_hObject, &q);
+        g_pLTServer->GetObjectDims(c->m_hObject, &d);
+        q.y -= d.y;
+        return To(q);
+    }
+};
+
 namespace {
 struct EvacZoneInfo
 {
@@ -5814,6 +9142,21 @@ bool EvacCanSpawn(const Bot& b)
     return EvacSubState() == MPMGR_SUBSTATE_TM_GOING && b.lives > 0;
 }
 
+// a point in water or another liquid
+bool InLiquid(const LTVector& pos)
+{
+    HOBJECT hContainers[CM_MAX_CONTAINERS];
+    LTVector p = pos;
+    const uint32 n = g_pLTServer->GetPointContainers(&p, hContainers, CM_MAX_CONTAINERS);
+    for (uint32 i = 0; i < n; ++i)
+    {
+        uint16 code = 0;
+        if (g_pLTServer->GetContainerCode(hContainers[i], &code) && IsLiquid((ContainerCode)code))
+            return true;
+    }
+    return false;
+}
+
 // the game's test for players (Update_Evac): the containers at the position
 bool InEvacZone(const LTVector& pos)
 {
@@ -5827,6 +9170,247 @@ bool InEvacZone(const LTVector& pos)
             return true;
     }
     return false;
+}
+
+// Evac objectives ('gate' lines): the switches the defenders must work before the zone can be entered
+struct GateInfo
+{
+    LTSmartLink hDoor, hButton, hUnlocker;
+    LTFLOAT nextPress;
+    uint32 state;   // the door's state at the last look
+};
+std::vector<GateInfo> g_gates;
+
+Door* DoorAt(LTSmartLink& link)
+{
+    HOBJECT h = link.GetHOBJECT();
+    return h ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(h)) : LTNULL;
+}
+
+// Lift cabins ('lf' lines of the .nav): the bots call the cabin with the switch if one is in reach (a player's use
+// distance), walk in once it rests at their floor, work the switch in it, and leave at the other end.
+struct CabinInfo
+{
+    LTSmartLink hDoor, hButton;
+    uint32 state;
+    LTFLOAT nextPress;
+};
+std::vector<CabinInfo> g_cabins;   // same index as g_nav.Cabins()
+
+void FindCabins()
+{
+    g_cabins.clear();
+    const std::vector<BotNav::Cabin>& lifts = g_nav.Cabins();
+    int found = 0;
+    for (size_t i = 0; i < lifts.size(); ++i)
+    {
+        CabinInfo v;
+        v.state = DOORSTATE_CLOSED;
+        v.nextPress = 0.0f;
+        ObjArray<HOBJECT, 4> d, s;
+        g_pLTServer->FindNamedObjects(const_cast<char*>(lifts[i].door.c_str()), d);
+        g_pLTServer->FindNamedObjects(const_cast<char*>(lifts[i].button.c_str()), s);
+        if (d.NumObjects() && s.NumObjects() && dynamic_cast<Door*>(g_pLTServer->HandleToObject(d.GetObject(0))))
+        {
+            v.hDoor = LTSmartLink(d.GetObject(0));
+            v.hButton = LTSmartLink(s.GetObject(0));
+            ++found;
+        }
+        g_cabins.push_back(v);
+    }
+    if (!lifts.empty())
+        Log("CABINS %d of %d ways (liftcabin %d)", found, (int)lifts.size(), g_cfg.liftCabin ? 1 : 0);
+}
+
+// is a character at p (half height hy) standing in lift i's cabin, wherever that is now
+bool InCabin(int i, const LTVector& p, float hy)
+{
+    Door* door = i >= 0 && i < (int)g_cabins.size() ? DoorAt(g_cabins[i].hDoor) : LTNULL;
+    if (!door)
+        return false;
+    LTVector c, d;
+    g_pLTServer->GetObjectPos(door->m_hObject, &c);
+    g_pLTServer->GetObjectDims(door->m_hObject, &d);
+    const float up = p.y - hy - (c.y - d.y + g_nav.Cabins()[i].floorOff);
+    return fabsf(p.x - c.x) < d.x && fabsf(p.z - c.z) < d.z && up > -24.0f && up < 90.0f;
+}
+
+// 1 = the cabin rests at the way's start, 0 = at its end, -1 = it moves (or is gone)
+int CabinHere(int i)
+{
+    Door* door = i >= 0 && i < (int)g_cabins.size() ? DoorAt(g_cabins[i].hDoor) : LTNULL;
+    if (!door || (door->GetState() != DOORSTATE_OPEN && door->GetState() != DOORSTATE_CLOSED))
+        return -1;
+    return (door->GetState() == DOORSTATE_OPEN) == g_nav.Cabins()[i].atOpen ? 1 : 0;
+}
+
+bool CabinWait(const Bot& b, LTFLOAT now)
+{
+    return (b.cabRide >= 0 || b.cabWant >= 0) && now < b.cabSince + 60.0f;
+}
+
+void PressCabin(Bot& b, CAI* ai, int i, LTFLOAT now, const char* what)
+{
+    HOBJECT hs = g_cabins[i].hButton.GetHOBJECT();
+    Door* door = DoorAt(g_cabins[i].hDoor);
+    if (!hs || !door || now < g_cabins[i].nextPress || door->IsLocked())
+        return;
+    // a switch, or the trigger players walk into beside it
+    SendTriggerMsgToObject(ai, hs, dynamic_cast<Door*>(g_pLTServer->HandleToObject(hs)) ? "ACTIVATE" : "TRIGGER");
+    for (size_t k = 0; k < g_cabins.size(); ++k)
+        if (g_cabins[k].hDoor.GetHOBJECT() == g_cabins[i].hDoor.GetHOBJECT())
+            g_cabins[k].nextPress = now + 2.0f;
+    Log("%s %s works %s", what, b.name.c_str(), g_nav.Cabins()[i].button.c_str());
+}
+
+void UpdateCabins(LTFLOAT now)
+{
+    if (!g_cfg.liftCabin)
+        return;
+    for (size_t i = 0; i < g_cabins.size(); ++i)
+    {
+        Door* door = DoorAt(g_cabins[i].hDoor);
+        if (!door)
+            continue;
+        const BotNav::Cabin& lift = g_nav.Cabins()[i];
+        const uint32 st = door->GetState();
+        const bool came = st != g_cabins[i].state && (st == DOORSTATE_OPEN || st == DOORSTATE_CLOSED);
+        g_cabins[i].state = st;
+        if (came)
+            g_cabins[i].nextPress = now + 4.0f;   // time to get out before the next call
+        const int here = CabinHere((int)i);
+        int riders = 0;
+        bool boarding = false;
+        Bot* rider = 0;
+        for (size_t k = 0; k < g_bots.size(); ++k)
+        {
+            Bot& b = g_bots[k];
+            CAI* ai = b.alive ? BotAI(b) : LTNULL;
+            if (!ai || (b.cabRide != (int)i && b.cabWant != (int)i))
+                continue;
+            const LTVector& p = ai->GetPosition();
+            const bool in = InCabin((int)i, p, ai->GetDims().y);
+            if (came)
+            {
+                // it has arrived: in for those who wait, out for those who rode
+                b.repathNow = true;
+                b.fightRepath = true;
+                if (in)
+                    Log("CABIN %s %s at %s", b.name.c_str(), lift.door.c_str(), here ? "start" : "end");
+            }
+            if (in)
+            {
+                ++riders;
+                if (b.cabRide == (int)i && now > b.cabSince + 1.5f)
+                    rider = &b;
+            }
+            else if (b.cabWant == (int)i)
+            {
+                const float away = avp2bots::DistXZ(lift.enter, Vec3(p.x, p.y, p.z));
+                if (here == 1 && away < 400.0f && now < b.cabSince + 6.0f)
+                    boarding = true;
+                else if (here == 0 && lift.call && away < 100.0f && fabsf(p.y - ai->GetDims().y - lift.enter.y) < 64.0f)
+                    PressCabin(b, ai, (int)i, now, "CABINCALL");
+            }
+        }
+        if (rider && here == 1 && (!boarding || now > rider->cabSince + 6.0f))
+        {
+            PressCabin(*rider, BotAI(*rider), (int)i, now, "CABINRIDE");
+            if (now + 1.9f < g_cabins[i].nextPress)
+                Log("CABIN %s leaves with %d", lift.door.c_str(), riders);
+        }
+    }
+}
+
+void FindGates()
+{
+    g_gates.clear();
+    if (!EvacMode() || !g_cfg.evacGate)
+        return;
+    const std::vector<BotNav::Gate>& gates = g_nav.Gates();
+    for (size_t i = 0; i < gates.size(); ++i)
+    {
+        const std::string* names[3] = {&gates[i].door, &gates[i].button, &gates[i].unlocker};
+        HOBJECT h[3] = {LTNULL, LTNULL, LTNULL};
+        for (int k = 0; k < 3; ++k)
+        {
+            if (names[k]->empty())
+                continue;
+            ObjArray<HOBJECT, 4> found;
+            g_pLTServer->FindNamedObjects(const_cast<char*>(names[k]->c_str()), found);
+            if (found.NumObjects() && dynamic_cast<Door*>(g_pLTServer->HandleToObject(found.GetObject(0))))
+                h[k] = found.GetObject(0);
+        }
+        if (!h[0] || !h[1])
+            continue;
+        GateInfo g;
+        g.hDoor = LTSmartLink(h[0]);
+        g.hButton = LTSmartLink(h[1]);
+        if (h[2])
+            g.hUnlocker = LTSmartLink(h[2]);
+        g.nextPress = 0.0f;
+        g.state = DOORSTATE_CLOSED;
+        g_gates.push_back(g);
+    }
+    if (!gates.empty())
+        Log("GATES %d", (int)g_gates.size());
+}
+
+// the switch the defenders must work now, or null when the way in is open
+GateInfo* ClosedGate(HOBJECT* phSwitch)
+{
+    for (size_t i = 0; i < g_gates.size(); ++i)
+    {
+        Door* door = DoorAt(g_gates[i].hDoor);
+        Door* button = DoorAt(g_gates[i].hButton);
+        if (!door || !button || door->GetState() != DOORSTATE_CLOSED)
+            continue;
+        Door* unlocker = button->IsLocked() ? DoorAt(g_gates[i].hUnlocker) : LTNULL;
+        // a switch that stays on works once per map (evac_axp_acid_reflux: RemainsOpen without TriggerClose); one with
+        // TriggerClose works again the other way (evac_terraform_alphaclan: the zone is shut at each round start, its
+        // switch stays on: from the second round on the defenders stood under the shut zone)
+        const bool again = g_cfg.gateAgain && (button->BotStateFlags() & DF_TRIGGERCLOSE) != 0;
+        if (!unlocker && !again && button->GetState() == DOORSTATE_OPEN && g_pLTServer->GetTime() > g_gates[i].nextPress)
+            continue;
+        *phSwitch = (unlocker ? unlocker : button)->m_hObject;
+        return &g_gates[i];
+    }
+    return 0;
+}
+
+void FindEvacZones();
+int TaskNow();   // evac objectives (BotTasks.inl)
+bool EvacTaskDest(Bot& b, CAI* ai, LTVector* pDest, LTFLOAT* pHoldUntil);
+
+// a gate that opened or shut may have moved or shown the zone: look for its waypoints again once it has stopped
+void UpdateGates()
+{
+    bool changed = false;
+    for (size_t i = 0; i < g_gates.size(); ++i)
+    {
+        Door* door = DoorAt(g_gates[i].hDoor);
+        if (!door)
+            continue;
+        const uint32 st = door->GetState();
+        if (st != g_gates[i].state && (st == DOORSTATE_OPEN || st == DOORSTATE_CLOSED))
+            changed = true;
+        if (st != g_gates[i].state)
+            Log("GATE %s state %u", ObjectLabel(door->m_hObject).c_str(), (unsigned)st);
+        g_gates[i].state = st;
+    }
+    if (!changed)
+        return;
+    FindEvacZones();
+    // (bots.cfg gateagain) the defenders on their way choose again. The way in shuts some seconds after the round's start: they had set
+    // off for the zone while it stood open, dropped into the hall under it and had no way back to the switch (evac_terraform_alphaclan:
+    // from the second round on nobody worked it before the first one had died and come back)
+    if (g_cfg.gateAgain)
+        for (size_t k = 0; k < g_bots.size(); ++k)
+            if (g_bots[k].alive && EvacRole(g_bots[k]) == 0)
+            {
+                g_bots[k].pathNodes.clear();
+                g_bots[k].repathNow = true;
+            }
 }
 
 void FindEvacZones()
@@ -5851,6 +9435,8 @@ void FindEvacZones()
             z.center = pos;
             for (int i = 0; i < g_nav.NodeCount(); ++i)
             {
+                if (g_nav.IsSwim(i) || g_nav.Node(i).lift >= 0)
+                    continue;   // no place to stand and hold
                 const avp2bots::Vec3& n = g_nav.Node(i).pos;
                 const LTVector q(n.x, n.y + 40.0f, n.z);   // a standing character's centre over the waypoint
                 if (n.x >= z.mn.x && n.x <= z.mx.x && n.z >= z.mn.z && n.z <= z.mx.z && n.y >= z.mn.y - 64.0f &&
@@ -5869,31 +9455,90 @@ void FindEvacZones()
                 if (k >= 0)
                     z.inside.push_back(k);
             }
-            // walkers: the zone waypoints reachable from the main area (the first start point whose walking
-            // reach covers half the graph)
+            if (g_cfg.zoneAround && !z.around.empty())
             {
-                int mainFrom = -1;
-                for (int pass2 = 0; pass2 < 2 && mainFrom < 0; ++pass2)
+                // Only places an Alien gets into the zone from (UMP3 evac_jungle_password: a flat floor lies under the whole map, 63 % of
+                // its waypoints, with a way down through a gap in the ground and none up; attackers went there to wait "round the zone").
+                std::vector<std::vector<int> > into(g_nav.NodeCount());
+                for (int i = 0; i < g_nav.NodeCount(); ++i)
                 {
-                    HOBJECT hs = LTNULL;
-                    while (mainFrom < 0 &&
-                           (hs = pass2 == 0 ? g_pLTServer->GetNextObject(hs) : g_pLTServer->GetNextInactiveObject(hs)) != LTNULL)
+                    const std::vector<avp2bots::NavLink>& ls = g_nav.Node(i).links;
+                    for (size_t k = 0; k < ls.size(); ++k)
+                        if (ls[k].kind != avp2bots::NAV_LADDER && ls[k].kind != avp2bots::NAV_SPRING)
+                            into[ls[k].to].push_back(i);
+                }
+                std::vector<char> seen(g_nav.NodeCount(), 0);
+                std::vector<int> todo(z.inside);
+                for (size_t k = 0; k < todo.size(); ++k)
+                    seen[todo[k]] = 1;
+                while (!todo.empty())
+                {
+                    const int n = todo.back();
+                    todo.pop_back();
+                    for (size_t k = 0; k < into[n].size(); ++k)
+                        if (!seen[into[n][k]])
+                        {
+                            seen[into[n][k]] = 1;
+                            todo.push_back(into[n][k]);
+                        }
+                }
+                std::vector<int> kept;
+                for (size_t k = 0; k < z.around.size(); ++k)
+                    if (seen[z.around[k]])
+                        kept.push_back(z.around[k]);
+                // (hardly any: Aliens have no way in on this map, the places stay as they are)
+                if (kept.size() >= 40 && kept.size() < z.around.size())
+                {
+                    Log("ZONEAROUND %d of %d places round the zone lead into it", (int)kept.size(), (int)z.around.size());
+                    z.around.swap(kept);
+                }
+            }
+            // walkers: the zone waypoints that at least half of the defenders' start points walk to, of those that reach the
+            // zone at all. (One start is not enough to tell: UMP3 =arc=jungle2day has a deathmatch start right over a rock in the
+            // zone, and from the rock one gets down to everywhere; the Marines were sent onto it, 25 failed paths a match.)
+            {
+                std::vector<int> starts;
+                for (int any = 0; any < 2 && starts.empty(); ++any)   // (the defenders' ones, else all)
+                    for (int pass2 = 0; pass2 < 2; ++pass2)
                     {
-                        if (!dynamic_cast<GameStartPoint*>(g_pLTServer->HandleToObject(hs)))
-                            continue;
-                        LTVector sp3;
-                        g_pLTServer->GetObjectPos(hs, &sp3);
-                        const int from = g_nav.Nearest(avp2bots::Vec3(sp3.x, sp3.y - 40.0f, sp3.z));
-                        if (from >= 0 && g_nav.ReachableCount(from, g_nav.NodeCount(), 1, false) * 2 >= g_nav.NodeCount())
-                            mainFrom = from;
+                        HOBJECT hs = LTNULL;
+                        while ((hs = pass2 == 0 ? g_pLTServer->GetNextObject(hs) : g_pLTServer->GetNextInactiveObject(hs)) != LTNULL)
+                        {
+                            GameStartPoint* sp = dynamic_cast<GameStartPoint*>(g_pLTServer->HandleToObject(hs));
+                            if (!sp || (!any && !(sp->GetAllowFlags() & STARTPOINT_ALLOW_TEAM_1)))
+                                continue;
+                            LTVector sp3;
+                            g_pLTServer->GetObjectPos(hs, &sp3);
+                            const int from = g_nav.Nearest(avp2bots::Vec3(sp3.x, sp3.y - 40.0f, sp3.z));
+                            if (from >= 0)
+                                starts.push_back(from);
+                        }
                     }
+                std::map<int, std::vector<char> > reach;   // (several start points may share a waypoint)
+                std::vector<int> hits(z.inside.size(), 0);
+                int good = 0;
+                for (size_t i = 0; i < starts.size(); ++i)
+                {
+                    std::vector<char>& in = reach[starts[i]];
+                    if (in.empty())
+                    {
+                        std::vector<char> seen;
+                        g_nav.Reachable(starts[i], 1, false, &seen);
+                        for (size_t k = 0; k < z.inside.size(); ++k)
+                            in.push_back(seen[z.inside[k]]);
+                    }
+                    bool one = false;
+                    for (size_t k = 0; k < in.size(); ++k)
+                        if (in[k])
+                        {
+                            ++hits[k];
+                            one = true;
+                        }
+                    good += one ? 1 : 0;
                 }
                 for (size_t k = 0; k < z.inside.size(); ++k)
-                {
-                    std::vector<avp2bots::Vec3> pts;
-                    if (mainFrom < 0 || mainFrom == z.inside[k] || g_nav.FindPath(mainFrom, z.inside[k], &pts, 0, 0, 1, 0, false))
+                    if (!good || hits[k] * 2 >= good)
                         z.insideWalk.push_back(z.inside[k]);
-                }
                 if (z.insideWalk.empty())
                     z.insideWalk = z.inside;
             }
@@ -5983,10 +9628,44 @@ bool EvacDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
         if (InEvacZone(p))
         {
             *pHoldUntil = now + GetRandom(2.0f, 4.0f);
+            if (g_cfg.zoneStand)
+                b->survHoldUntil = *pHoldUntil;
             return true;
         }
+        if (EvacTaskDest(*b, pAI, pDest, pHoldUntil))
+            return true;
         if (z->inside.empty())
             return false;
+        HOBJECT hSwitch = LTNULL;
+        if (GateInfo* gate = ClosedGate(&hSwitch))
+        {
+            LTVector sp, sd;
+            g_pLTServer->GetObjectPos(hSwitch, &sp);
+            g_pLTServer->GetObjectDims(hSwitch, &sd);
+            const float dx = fabsf(p.x - sp.x) - sd.x, dy = fabsf(p.y - sp.y) - sd.y, dz = fabsf(p.z - sp.z) - sd.z;
+            if (dx < 96.0f && dy < 96.0f && dz < 96.0f)   // within a player's reach (as for the doors: UpdateDoors)
+            {
+                if (now >= gate->nextPress)
+                {
+                    SendTriggerMsgToObject(pAI, hSwitch, "ACTIVATE");
+                    gate->nextPress = now + 3.0f;
+                    Log("GATEPRESS %s works %s", b->name.c_str(), ObjectLabel(hSwitch).c_str());
+                }
+                *pHoldUntil = now + 1.0f;
+                return true;
+            }
+            const int k = g_nav.Nearest(avp2bots::Vec3(sp.x, sp.y - sd.y, sp.z));
+            // not a switch no waypoint is near (evac_de_daylight's lies in a room without a way in, 800 units above the
+            // nearest one: the defenders gathered under it)
+            const avp2bots::Vec3 kp = k >= 0 ? g_nav.Node(k).pos : avp2bots::Vec3(sp.x, sp.y, sp.z);
+            if (k >= 0 && fabsf(kp.x - sp.x) - sd.x < 160.0f && fabsf(kp.z - sp.z) - sd.z < 160.0f && fabsf(kp.y - sp.y) - sd.y < 200.0f)
+            {
+                *pDest = EvacNodePos(k, dims);
+                if (g_cfg.debug)
+                    Log("EVACDEST %s defender -> switch (%.0f away)", b->name.c_str(), (*pDest - p).Mag());
+                return true;
+            }
+        }
         // Far from the zone, the defenders go there together, as a team of players does: each one alone was
         // caught on the way (evac_auriga: 0 of 14 rounds reached the zone, the defenders died in the first third
         // of a 9000-unit way). One more than 800 units from every teammate joins the nearest; the one ahead of the
@@ -6023,6 +9702,8 @@ bool EvacDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
             if (lead)
             {
                 *pHoldUntil = now + GetRandom(2.0f, 3.0f);
+                if (g_cfg.zoneStand)
+                    b->survHoldUntil = *pHoldUntil;
                 return true;
             }
         }
@@ -6049,6 +9730,8 @@ bool EvacDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
             if (InEvacZone(p))
             {
                 *pHoldUntil = now + GetRandom(4.0f, 8.0f);
+                if (g_cfg.zoneStand)
+                    b->survHoldUntil = *pHoldUntil;
                 return true;
             }
             *pDest = EvacNodePos(EvacInsideNode(z, pAI), dims);
@@ -6063,6 +9746,7 @@ bool EvacDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
     CCharacter* nearest = 0;   // the nearest living defender, heard or not
     float nearestD = 1e9f;
     bool botDefender = false;  // a defender bot still alive (else only players are left)
+    GoalWay way(pAI, b);       // (UMP3 9thcmd_evac_aquaducts: Aliens after the Marines in their start rooms, which only a lift leaves)
     for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters();
          ++it)
     {
@@ -6070,12 +9754,14 @@ bool EvacDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
         if (!c || c == pAI || c->IsDead() || SpeciesOf(c) != defRace)
             continue;
         const float d = (CharPos(c) - p).Mag();
+        botDefender = botDefender || BotMgr_IsBot(c->m_hObject);
+        if (d < bestD && !way.To(c))
+            continue;
         if (d < nearestD)
         {
             nearestD = d;
             nearest = c;
         }
-        botDefender = botDefender || BotMgr_IsBot(c->m_hObject);
         std::map<HOBJECT, LTFLOAT>::const_iterator shot = g_lastShot.find(c->m_hObject);
         const bool heardShot = shot != g_lastShot.end() && now - shot->second < 8.0f && d < 3000.0f;
         if ((heardShot || d < 1000.0f) && d < bestD)
@@ -6103,15 +9789,20 @@ bool EvacDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
     // attacking players cut the defenders off and camp the evac point
     else
     {
+        HOBJECT hSwitch = LTNULL;
+        const bool shut = ClosedGate(&hSwitch) != 0 || TaskNow() >= 0;   // nobody gets into the zone yet
         const float r = GetRandom(0.0f, 1.0f);
-        if (!z->route.empty() && r < 0.5f)
-            *pDest = EvacNodePos(z->route[GetRandom(0, (int)z->route.size() - 1)], dims);
-        else if (!z->inside.empty() && (z->around.empty() || r < 0.75f))
-            *pDest = EvacNodePos(EvacInsideNode(z, pAI), dims);
+        // (evac_auriga: half of the waypoints around the zone lie 6900 units under it, in another part of the map)
+        int n = -1;
+        if (!z->route.empty() && (r < 0.5f || (shut && z->around.empty())))
+            n = way.Pick(z->route);
+        else if (!shut && !z->inside.empty() && (z->around.empty() || r < 0.75f))
+            n = EvacInsideNode(z, pAI);
         else if (!z->around.empty())
-            *pDest = EvacNodePos(z->around[GetRandom(0, (int)z->around.size() - 1)], dims);
-        else
+            n = way.Pick(z->around);
+        if (n < 0 || !way.ToNode(n))
             return false;
+        *pDest = EvacNodePos(n, dims);
     }
     if (g_cfg.debug)
         Log("EVACDEST %s attacker -> %s (%.0f away)", b->name.c_str(), best ? ObjectLabel(best->m_hObject).c_str() : "zone",
@@ -6199,6 +9890,7 @@ void BotMgr_EvacStart()
     BotScoreAccess::EvacCameraNoLives();
     if (!g_navLoaded || !GameTypeAllowed())
         return;
+    EvacBalance();
     // as the game does the players at the start and at each new round: lives back, and everyone (re)spawns at the
     // start points of his team
     const LTFLOAT now = g_pLTServer->GetTime();
@@ -6399,7 +10091,60 @@ bool BotMgr_PlayerKilledByBot(HCLIENT hVictim, HOBJECT hKiller)
     CAI* ai = dynamic_cast<CAI*>(g_pLTServer->HandleToObject(hKiller));
     if (!ai)
         return false;
-    BotScoreAccess::PlayerKilled(hVictim, ai);
+    BotScoreAccess::PlayerKilled(hVictim, BotScoreAccess::WhoKilled(LTNULL, hKiller, 0));
+    return true;
+}
+
+uint32 BotMgr_OwnerId(HOBJECT hShooter)
+{
+    if (!hShooter || !g_cfg.ghostKills)
+        return 0;
+    for (size_t i = 0; i < g_bots.size(); ++i)   // (not FindBot: a dead bot's object stays a moment, its last blow still lands)
+        if (g_bots[i].hObj.GetHOBJECT() == hShooter)
+            return OwnerId(g_bots[i], dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hShooter)));
+    return 0;
+}
+
+BotShotOwner::BotShotOwner(HOBJECT hShooter, uint32 nOwner) : m_nBefore(g_shotOwner)
+{
+    g_shotOwner = hShooter || !g_cfg.ghostKills ? 0 : nOwner;
+}
+
+BotShotOwner::~BotShotOwner()
+{
+    g_shotOwner = m_nBefore;
+}
+
+// the gone bot whose shot or fire is killing this victim now (0 = none, or a pool of acid: a suicide, as for players)
+static uint32 GoneKillerOf(HOBJECT hVictim, HOBJECT hKiller, int nType)
+{
+    if (!g_cfg.ghostKills || !g_hitOwner || g_hitVictim != hVictim || nType == DT_ACID ||
+        (hKiller && dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hKiller))))
+        return 0;
+    return OwnerBot(g_hitOwner) ? g_hitOwner : 0;
+}
+
+bool BotMgr_PlayerKilledByGone(HCLIENT hVictim, HOBJECT hPlayer, HOBJECT hKiller, int nType)
+{
+    const uint32 ghost = GoneKillerOf(hPlayer, hKiller, nType);
+    if (!ghost)
+        return false;
+    BotScoreAccess::PlayerKilled(hVictim, BotScoreAccess::WhoKilled(hPlayer, LTNULL, ghost));
+    return true;
+}
+
+bool BotMgr_GoneKiller(HOBJECT hVictim, const char** ppDisplay, int* pRace, int* pSlot)
+{
+    uint32 ghost = GoneKillerOf(hVictim, LTNULL, DT_UNSPECIFIED);
+    const Bot* vb = ghost || !g_cfg.ghostKills ? 0 : FindBot(hVictim);
+    if (vb && vb->lastFoeId && !vb->lastFoe.GetHOBJECT() && g_pLTServer->GetTime() - vb->lastFoeAt <= kCreditWindow)
+        ghost = vb->lastFoeId;      // a bot that burns on after its attacker's death (as CreditedKiller)
+    const Bot* b = OwnerBot(ghost);
+    if (!b || b->hObj.GetHOBJECT() == hVictim)
+        return false;
+    *ppDisplay = b->display.c_str();
+    *pRace = (int)(ghost & 7);
+    *pSlot = b->slot;
     return true;
 }
 
@@ -6410,6 +10155,25 @@ struct BotPickupAccess
     // AmmoBox declares this a friend too (hook 'friend' in AmmoBox.h)
     static bool BoxHuman(AmmoBox* b) { return b && b->m_bHumanOnly; }
     static bool BoxReady(AmmoBox* b) { return b && !b->m_bOpened && !b->m_bLocked; }
+    // the hits a lock still takes, and whether something is locked (evac objectives; friend in those classes too)
+    static int HackLeft(HOBJECT h)
+    {
+        LPBASECLASS o = h ? g_pLTServer->HandleToObject(h) : LTNULL;
+        if (HackableWorldmodel* w = dynamic_cast<HackableWorldmodel*>(o))
+            return (int)w->m_nHitPoints;
+        HackableLock* k = dynamic_cast<HackableLock*>(o);
+        return k ? (int)k->m_nHitPoints : 0;
+    }
+    static bool Locked(HOBJECT h)
+    {
+        LPBASECLASS o = h ? g_pLTServer->HandleToObject(h) : LTNULL;
+        if (Door* d = dynamic_cast<Door*>(o))
+            return d->IsLocked() ? true : false;
+        if (Trigger* t = dynamic_cast<Trigger*>(o))
+            return t->m_bLocked ? true : false;
+        AmmoBox* b = dynamic_cast<AmmoBox*>(o);
+        return b && b->m_bLocked;
+    }
     static const char* BoxPickup(AmmoBox* b, int i)
     {
         return b && i >= 0 && i < (int)MAX_PICKUPS && !b->m_strPickupCommand[i].IsNull() ? b->m_strPickupCommand[i].CStr() : 0;
@@ -6468,6 +10232,56 @@ int PoolMax(const char* pool, int def)
     AMMO_POOL* p = g_pWeaponMgr ? g_pWeaponMgr->GetAmmoPool(const_cast<char*>(pool)) : 0;
     const int n = p ? p->GetMaxAmount(LTNULL) : 0;
     return n > 0 ? n : def;
+}
+
+// bots.cfg itemwall: the waypoint nearest to an item may be on the other side of a wall (UMP3 dm_nba: two medkits in a closed room,
+// 88 units from a waypoint of the corridor beside it: every hurt Marine ran at that wall until it was taken out as stuck,
+// three matches of three). An item that no waypoint within kItemNear sees past the world's walls (doors, glass and props do
+// not count) is no goal. None that near: left to the other rules.
+const float kItemNear = 160.0f;   // my choice (waypoints stand 64 apart)
+const float kItemTouch = 32.0f;   // an item this far under the wall's face is still touched, box against box (dm_bw.salvage: 9)
+
+bool ItemSeen(const LTVector& eye, const LTVector& q)
+{
+    IntersectQuery iq;
+    IntersectInfo info;
+    iq.m_From = eye;
+    iq.m_To = q;
+    iq.m_Flags = IGNORE_NONSOLID;   // world geometry
+    if (!g_pLTServer->IntersectSegment(&iq, &info))
+        return true;
+    const float dx = info.m_Point.x - q.x, dz = info.m_Point.z - q.z;
+    return dx * dx + dz * dz < kItemTouch * kItemTouch && fabsf(info.m_Point.y - q.y) < 48.0f;
+}
+
+bool ItemWalled(HOBJECT hItem)
+{
+    if (!hItem)
+        return false;
+    LTVector q;
+    g_pLTServer->GetObjectPos(hItem, &q);
+    std::vector<int> close;
+    g_nav.NearestList(avp2bots::Vec3(q.x, q.y, q.z), 16, &close);
+    bool any = false;
+    for (size_t i = 0; i < close.size(); ++i)
+    {
+        const avp2bots::Vec3& n = g_nav.Node(close[i]).pos;
+        if ((n.x - q.x) * (n.x - q.x) + (n.z - q.z) * (n.z - q.z) > kItemNear * kItemNear || fabsf(n.y - q.y) > kItemNear)
+            continue;
+        any = true;
+        const LTVector foot(n.x, n.y + 16.0f, n.z);
+        for (int h = 0; h < 3; ++h)
+        {
+            const LTVector eye = foot + LTVector(0.0f, 36.0f * h, 0.0f);
+            if (h && !ClearLine(foot, eye))
+                break;
+            if (ItemSeen(eye, q + LTVector(0.0f, 4.0f, 0.0f)) || ItemSeen(eye, q + LTVector(0.0f, 24.0f, 0.0f)))
+                return false;
+        }
+    }
+    if (any)
+        Log("ITEMWALL %s at %.0f %.0f %.0f", ObjectLabel(hItem).c_str(), q.x, q.y, q.z);
+    return any;
 }
 
 void FindPickups()
@@ -6559,11 +10373,36 @@ void FindPickups()
     }
     if (unreachable)
         Log("AMMOBAN %d ammo boxes with no waypoint by them: never a goal", unreachable);
+    // bots.cfg itemwall
+    int walled = 0;
+    for (size_t i = 0; g_cfg.itemWall && g_navLoaded && i < g_pickups.size(); ++i)
+        if (ItemWalled(g_pickups[i].hPickup.GetHOBJECT()))
+        {
+            g_pickups[i].bannedUntil = 1e30f;
+            ++walled;
+        }
+    for (size_t i = 0; g_cfg.itemWall && g_navLoaded && i < g_boxes.size(); ++i)
+        if (g_boxes[i].bannedUntil < 1e29f && ItemWalled(g_boxes[i].hBox.GetHOBJECT()))
+        {
+            g_boxes[i].bannedUntil = 1e30f;
+            ++walled;
+        }
+    for (size_t i = 0; g_cfg.itemWall && g_navLoaded && i < g_weaponPickups.size(); ++i)
+        if (ItemWalled(g_weaponPickups[i].hPickup.GetHOBJECT()))
+        {
+            for (int k = 0; k < BOT_SPECIES_COUNT; ++k)
+                g_weaponPickups[i].bannedUntil[k] = 1e30f;
+            ++walled;
+        }
+    if (walled)
+        Log("ITEMWALL %d items behind a wall from every waypoint near them: never a goal", walled);
     Log("PICKUPS %d health/armor, %d ammo boxes (%d with spears, %d with pulse-rifle grenades), %d weapons (class weapons %s)",
         (int)g_pickups.size(), (int)g_boxes.size(), spearBoxes, grenadeBoxes, (int)g_weaponPickups.size(),
         StandardSets() ? "off: standard sets" : "on");
 }
 } // namespace
+
+#include "BotTasks.inl"   // evac objectives of several steps (bots.cfg evactask)
 
 namespace {
 
@@ -6600,6 +10439,8 @@ bool SadarLockOnEnemy(const Bot& b, CAI* ai)
 
 
 bool RayHit(const LTVector& from, const LTVector& to, HOBJECT self, LTVector* pHit);   // below
+bool DropLands(const Vec3& portal, const Vec3& from, const Vec3& to, float half);   // below
+extern int g_dropDoors;
 
 // The disc this character threw that is still in the world (found as CCharacter::HandleDiskRetrieve does).
 CPredDisk* FindDisc(HOBJECT hOwner)
@@ -7684,19 +11525,25 @@ void AmmoUpkeep(Bot& b, CAI* ai)
     if (!h)
         return;
     AmmoBox* box = dynamic_cast<AmmoBox*>(g_pLTServer->HandleToObject(h));
+    LTVector q;
+    g_pLTServer->GetObjectPos(h, &q);
+    const bool there = (q - ai->GetPosition()).MagSqr() <= 96.0f * 96.0f;
     if (!box || !BotPickupAccess::BoxReady(box))
     {
         b.goalBox = (HOBJECT)LTNULL;
+        // its touch opened it: the way ended in the box itself, a solid prop, and the bot pushed it for 2-3 s (UMP3
+        // dm_bw.lv908 370 1266 -4017): somewhere else now
+        if (box && there)
+            b.repathNow = true;
         return;
     }
-    LTVector q;
-    g_pLTServer->GetObjectPos(h, &q);
-    if ((q - ai->GetPosition()).MagSqr() > 96.0f * 96.0f)
+    if (!there)
         return;
     if (g_cfg.debug)
         Log("AMMOUSE %s presses Use on the box at %.0f %.0f %.0f", b.name.c_str(), q.x, q.y, q.z);
     SendTriggerMsgToObject(ai, h, "ACTIVATE");
     b.goalBox = (HOBJECT)LTNULL;
+    b.repathNow = true;
 }
 
 // Shotgun slugs and SADAR tracking rockets (bots.cfg altfire). A player picks the shotgun's ammo and the SADAR's
@@ -8166,6 +12013,8 @@ void BotMgr_AmmoBoxPickup(HOBJECT hObj, const char* szMessage)
 
 bool BotMgr_TakeAmmoPickup(HOBJECT hObj, const char* szMessage)
 {
+    if (TakeTaskItem(hObj, szMessage))
+        return true;   // a blowtorch or hacking device for the way to the evac zone (bots.cfg evactask)
     // spears stuck in a wall or a body (Ammo_Spears_Stuck_Wall/Character: "Ammo Spears 1"), PlayerOnly pickups a
     // Predator player with a spear gun takes when he is not full
     if (hObj && szMessage && !g_bots.empty())
@@ -8212,6 +12061,64 @@ void BotMgr_AmmoRunCancel(CAI* pAI)
         Log("AMMORUN %s cancelled (no way to a box)", b->name.c_str());
 }
 
+// Overrun, an attacker with nobody heard: a third of its trips go to the nearest defender (as in Evac), the others to a
+// place where the defenders start, which players know. False: nowhere to go (it roams).
+bool OverrunSearch(CAI* pAI, LTVector* pDest)
+{
+    static std::string s_map;
+    static std::vector<int> s_starts;
+    static int s_nodes = 0;
+    if (s_map != g_map || s_nodes != g_nav.NodeCount())   // (waypoints of the .nav read: it may be another at the next load)
+    {
+        s_map = g_map;
+        s_nodes = g_nav.NodeCount();
+        s_starts.clear();
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            HOBJECT hs = LTNULL;
+            while ((hs = pass == 0 ? g_pLTServer->GetNextObject(hs) : g_pLTServer->GetNextInactiveObject(hs)) != LTNULL)
+            {
+                GameStartPoint* sp = dynamic_cast<GameStartPoint*>(g_pLTServer->HandleToObject(hs));
+                if (!sp || !(sp->GetAllowFlags() & STARTPOINT_ALLOW_TEAM_1))
+                    continue;
+                LTVector q;
+                g_pLTServer->GetObjectPos(hs, &q);
+                const int k = g_nav.Nearest(Vec3(q.x, q.y - 40.0f, q.z), false);
+                if (k >= 0 && !g_nav.IsSwim(k) && g_nav.Node(k).lift < 0)
+                    s_starts.push_back(k);
+            }
+        }
+    }
+    const LTVector p = pAI->GetPosition();
+    CCharacter* nearest = 0;
+    float nearestD = 1e9f;
+    for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters(); ++it)
+    {
+        CCharacter* c = *it;
+        if (!c || c == pAI || c->IsDead() || SpeciesOf(c) != EvacRace(0))
+            continue;
+        const float d = (CharPos(c) - p).Mag();
+        if (d < nearestD)
+        {
+            nearestD = d;
+            nearest = c;
+        }
+    }
+    if (!nearest)
+        return false;
+    if (!s_starts.empty() && GetRandom(0.0f, 1.0f) > 0.33f)
+    {
+        const avp2bots::Vec3& n = g_nav.Node(s_starts[GetRandom(0, (int)s_starts.size() - 1)]).pos;
+        pDest->Init(n.x, n.y + pAI->GetDims().y, n.z);
+        if ((*pDest - p).MagSqr() > 600.0f * 600.0f)
+            return true;   // (else it is there and hears nobody: the nearest one)
+    }
+    *pDest = CharPos(nearest);
+    pDest->x += GetRandom(-200.0f, 200.0f);
+    pDest->z += GetRandom(-200.0f, 200.0f);
+    return true;
+}
+
 bool BotMgr_SurvivorDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
 {
     // Survivor, while the races fight (CUT). Survivor players stick together and hold a spot, watching every way in,
@@ -8244,7 +12151,7 @@ bool BotMgr_SurvivorDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
         // Overrun: the defenders are the side that sticks together, the attackers the side that comes for them
         survRace = EvacRace(0);
         groupOn = g_cfg.huntGroup;
-        trackOn = g_cfg.huntTrack;
+        trackOn = g_cfg.huntTrack || g_cfg.overSearch;
     }
     if (survRace < 0)
         return false;
@@ -8259,6 +12166,7 @@ bool BotMgr_SurvivorDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
     CCharacter* best = 0;
     float bestD = survivor ? 1e9f : 0.0f;
     float bestScore = 1e9f;
+    GoalWay way(pAI, b);
     for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters();
          ++it)
     {
@@ -8268,7 +12176,7 @@ bool BotMgr_SurvivorDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
         const float d = (CharPos(c) - p).Mag();
         if (survivor)
         {
-            if (d < bestD)
+            if (d < bestD && (d <= 500.0f || way.To(c)))
             {
                 bestD = d;
                 best = c;
@@ -8277,14 +12185,14 @@ bool BotMgr_SurvivorDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
         }
         std::map<HOBJECT, LTFLOAT>::const_iterator shot = g_lastShot.find(c->m_hObject);
         const bool heardShot = shot != g_lastShot.end() && now - shot->second < 8.0f && d < 3000.0f;
-        if ((heardShot || d < 1000.0f) && d < bestScore)
+        if ((heardShot || d < 1000.0f) && d < bestScore && way.To(c))
         {
             bestScore = d;
             best = c;
         }
     }
     if (!best)
-        return false;
+        return !survivor && g_cfg.overSearch && OverrunMode() && OverrunSearch(pAI, pDest) && way.To(*pDest);
     if (survivor && bestD <= 500.0f)
     {
         *pHoldUntil = now + GetRandom(5.0f, 10.0f);
@@ -8304,12 +12212,79 @@ bool BotMgr_SurvivorDest(CAI* pAI, LTVector* pDest, LTFLOAT* pHoldUntil)
     return true;
 }
 
+// bots.cfg itemlock: a door that is locked opens for nobody, not for its trigger either, until a message unlocks it (Door::TriggerHandler).
+// A medkit in such a locker (UMP3 [talon]_dm_mine_rc_v1_6f D-Locker-10) was the goal of every hurt Marine near it: it ran against the leaf until
+// it was taken out as stuck, and chose the same thing again. An item is no goal while the waypoints round it see it through a shut and locked
+// door only; it is one again as soon as that door is unlocked, open or gone.
+namespace {
+const float kLockNear = 160.0f;      // my choices (waypoints stand 64 apart)
+const LTFLOAT kLockLook = 3.0f;      // an answer holds for so long
+
+LTBOOL LockedDoorFilter(HOBJECT hObj, void*)
+{
+    const Door* d = hObj ? dynamic_cast<Door*>(g_pLTServer->HandleToObject(hObj)) : 0;
+    return d && d->IsLocked() && d->GetState() == DOORSTATE_CLOSED ? LTTRUE : LTFALSE;
+}
+
+struct LockLook { LTVector at; LTFLOAT until; bool locked; };
+std::vector<LockLook> g_lockLooks;
+
+bool ItemLockedIn(const LTVector& q)
+{
+    if (!g_cfg.itemLock || !g_navLoaded)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    LockLook* look = 0;
+    for (size_t i = 0; i < g_lockLooks.size() && !look; ++i)
+        if ((g_lockLooks[i].at - q).MagSqr() < 1.0f)
+            look = &g_lockLooks[i];
+    if (look && now < look->until && look->until <= now + kLockLook)   // (a new level's clock starts again)
+        return look->locked;
+    std::vector<int> close;
+    g_nav.NearestList(avp2bots::Vec3(q.x, q.y, q.z), 16, &close);
+    bool door = false, clear = false;
+    for (size_t i = 0; i < close.size() && !clear; ++i)
+    {
+        const avp2bots::Vec3& n = g_nav.Node(close[i]).pos;
+        if ((n.x - q.x) * (n.x - q.x) + (n.z - q.z) * (n.z - q.z) > kLockNear * kLockNear || fabsf(n.y - q.y) > kLockNear)
+            continue;
+        for (int h = 0; h < 6 && !clear; ++h)   // from its knees, its middle and its head, to the item's foot and over it
+        {
+            const LTVector eye(n.x, n.y + 16.0f + 36.0f * (h / 2), n.z), to = q + LTVector(0.0f, h % 2 ? 24.0f : 4.0f, 0.0f);
+            if (!ClearLine(eye, to))
+                continue;
+            IntersectQuery iq;
+            IntersectInfo info;
+            iq.m_From = eye;
+            iq.m_To = to;
+            iq.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+            iq.m_FilterFn = LockedDoorFilter;
+            const bool shut = g_pLTServer->IntersectSegment(&iq, &info) && LockedDoorFilter(info.m_hObject, 0);
+            (shut ? door : clear) = true;
+        }
+    }
+    const bool locked = door && !clear;
+    if (locked && !(look && look->locked))
+        Log("ITEMLOCK the item at %.0f %.0f %.0f is behind a shut and locked door: no goal", q.x, q.y, q.z);
+    if (!look)
+    {
+        const LockLook fresh = { q, 0.0f, false };
+        g_lockLooks.push_back(fresh);
+        look = &g_lockLooks.back();
+    }
+    look->until = now + kLockLook;
+    look->locked = locked;
+    return locked;
+}
+}
+
 bool BotMgr_PickupGoal(CAI* pAI, LTVector* pDest)
 {
     if (!pAI || !pDest || !BotMgr_IsBot(pAI->m_hObject))
         return false;
     Bot* bot = FindBot(pAI->m_hObject);
     const LTVector& p = pAI->GetPosition();
+    GoalWay way(pAI, bot);
     float best = 2500.0f * 2500.0f;
     bool found = false;
     if ((SpeciesOf(pAI) == Marine || SpeciesOf(pAI) == Corporate) && !g_pickups.empty())
@@ -8317,22 +12292,42 @@ bool BotMgr_PickupGoal(CAI* pAI, LTVector* pDest)
         CDestructible* d = pAI->GetDestructible();
         const bool needHealth = d->GetHitPoints() < 0.6f * d->GetMaxHitPoints();
         const bool needArmor = d->GetMaxArmorPoints() > 0.0f && d->GetArmorPoints() < 0.3f * d->GetMaxArmorPoints();
+        HOBJECT chosen = LTNULL;
         for (size_t i = 0; (needHealth || needArmor) && i < g_pickups.size(); ++i)
         {
-            if (g_pickups[i].health ? !needHealth : !needArmor)
+            if ((g_pickups[i].health ? !needHealth : !needArmor) || g_pLTServer->GetTime() < g_pickups[i].bannedUntil)
                 continue;
             HOBJECT h = g_pickups[i].hPickup.GetHOBJECT();
             if (!h || !(g_pLTServer->GetObjectFlags(h) & FLAG_VISIBLE))  // taken, waiting to respawn
                 continue;
             LTVector q;
             g_pLTServer->GetObjectPos(h, &q);
+            // bots.cfg pickupban: it went there before and stands on the spot, and still the thing is there: it lies out of
+            // reach, as at the bottom of a pool (UMP3 fu_l74: hurt Marines floated above it until their stuck checks removed
+            // them). Left alone for a minute
+            if (g_cfg.pickupBan && bot && bot->pickupFor == h && g_pLTServer->GetTime() - bot->pickupAt > 2.0f &&
+                fabsf(q.x - p.x) < 32.0f && fabsf(q.z - p.z) < 32.0f)
+            {
+                g_pickups[i].bannedUntil = g_pLTServer->GetTime() + 60.0f;
+                Log("PICKUPBAN %s stands at %.0f %.0f %.0f and cannot touch the pickup at %.0f %.0f %.0f: left alone for 60 s",
+                    bot->name.c_str(), p.x, p.y, p.z, q.x, q.y, q.z);
+                continue;
+            }
             const float d2 = (q - p).MagSqr();
             if (d2 < best)
             {
+                if (ItemLockedIn(q) || !way.To(q))
+                    continue;   // on a ledge or in a part of the map its class has no way to
                 best = d2;
                 *pDest = q;
                 found = true;
+                chosen = h;
             }
+        }
+        if (bot && bot->pickupFor != chosen)
+        {
+            bot->pickupFor = chosen;
+            bot->pickupAt = g_pLTServer->GetTime();
         }
         if (found)
             return true;
@@ -8341,6 +12336,7 @@ bool BotMgr_PickupGoal(CAI* pAI, LTVector* pDest)
     if (bot && bot->species != BOT_ALIEN && bot->stage == 0 && !g_weaponPickups.empty() && g_navLoaded && StandardSets())
     {
         const LTFLOAT now = g_pLTServer->GetTime();
+        BotLowScope lowScope(pAI);
         const int from = g_nav.Nearest(avp2bots::Vec3(p.x, p.y - pAI->GetDims().y, p.z));
         // the nearest one the graph leads to (a pickup on a part of the map cut off from the bot's is set aside for
         // two minutes: leadworks, 23 failed path searches in 200 s); at most 3 searches a call
@@ -8359,7 +12355,7 @@ bool BotMgr_PickupGoal(CAI* pAI, LTVector* pDest)
                 LTVector q;
                 g_pLTServer->GetObjectPos(h, &q);
                 const float d2 = (q - p).MagSqr();
-                if (d2 < bestW)
+                if (d2 < bestW && !ItemLockedIn(q))
                 {
                     bestW = d2;
                     pick = (int)i;
@@ -8409,7 +12405,7 @@ bool BotMgr_PickupGoal(CAI* pAI, LTVector* pDest)
         LTVector q;
         g_pLTServer->GetObjectPos(h, &q);
         const float d2 = (q - p).MagSqr();
-        if (d2 < best)
+        if (d2 < best && !ItemLockedIn(q) && way.To(q))
         {
             best = d2;
             *pDest = q;
@@ -8723,6 +12719,24 @@ void BotMgr_FeedEnd(CAI* pAI, bool unreachable)
     FeedFinish(*b, pAI, unreachable ? "nopath" : pAI->HasTarget() ? "target" : "goal");
 }
 
+// AvP2Serv.exe starts its update thread, then loads the first world from its window thread, with no lock between them
+// (ServerDlg.cpp RunServer). The update thread then ran the physics of a world still being loaded: crashes in
+// server.dll or a world that never starts, about 1 % of the stock maps' loads and a third or more on some community
+// maps (long loads; props told to move to the floor). The update thread now waits in CGameServerShell::Update, where the
+// engine calls us once a tick before it touches the objects, until that load is over. Later loads come from the update thread itself.
+static volatile LONG s_nFirstLoad = 0;       // 1 from the start of the load to its end
+
+void BotMgr_FirstLoad(bool bLoading)
+{
+    InterlockedExchange(&s_nFirstLoad, bLoading ? 1 : 0);
+}
+
+void BotMgr_FirstLoadGate()
+{
+    for (int i = 0; i < 9000 && s_nFirstLoad; ++i)     // at most 90 s
+        Sleep(10);
+}
+
 void BotMgr_PreStartWorld()
 {
     for (size_t i = 0; i < g_bots.size(); ++i)
@@ -8730,9 +12744,19 @@ void BotMgr_PreStartWorld()
     g_pathFails.clear();
     g_lastCannon.clear();
     g_stuckSpots.clear();
+    g_stuckLinks.clear();
+    g_barredLinks.clear();
+    g_trapStarts.clear();
+    g_passUntil = 0.0f;
     g_aimDrift.clear();
     g_lastShot.clear();
+    g_mapNpcs.clear();
+    g_npcCages.clear();
+    g_currentAt.clear();
     g_doors.clear();
+    g_lifts.clear();
+    g_breaks.clear();
+    g_goneFloors.clear();
     // the previous world's objects are gone with it
     g_bots.clear();
     g_nav.Clear();
@@ -8866,15 +12890,16 @@ void NestedCreateFixUpkeep()
         checked = true;
         // server.dll + 0x3A013 = CreateObjectProps: mov eax,[g_pServerMgr] (0x3A03E); mov [eax+0E78h],ebx (0x3A047);
         // mov eax,[eax+0E78h] (0x3A107); mov [ecx+0E78h],ebx (0x3A1A5)
+        unsigned kCall = 0x3A000, kLoad = 0x3A03E, kClearAt = 0x3A047, kReadAt = 0x3A107, kEndAt = 0x3A1A5;
         const unsigned char* b = (const unsigned char*)GetModuleHandleA("server.dll");
         static const unsigned char kClear[] = {0x89, 0x98, 0x78, 0x0E, 0x00, 0x00};
         static const unsigned char kRead[] = {0x8B, 0x80, 0x78, 0x0E, 0x00, 0x00};
         static const unsigned char kEnd[] = {0x89, 0x99, 0x78, 0x0E, 0x00, 0x00};
-        known = b && b[0x3A03E] == 0xA1 && !memcmp(b + 0x3A047, kClear, 6) && !memcmp(b + 0x3A107, kRead, 6) &&
-                !memcmp(b + 0x3A1A5, kEnd, 6) && b[0x3A000] == 0x8B && b[0x3A001] == 0x0D &&
-                *(const DWORD*)(b + 0x3A002) == *(const DWORD*)(b + 0x3A03F);
+        known = b && b[kLoad] == 0xA1 && !memcmp(b + kClearAt, kClear, 6) && !memcmp(b + kReadAt, kRead, 6) &&
+                !memcmp(b + kEndAt, kEnd, 6) && b[kCall] == 0x8B && b[kCall + 1] == 0x0D &&
+                *(const DWORD*)(b + kCall + 2) == *(const DWORD*)(b + kLoad + 1);
         if (known)
-            g_ppServerMgr = *(char** const*)(b + 0x3A03F);
+            g_ppServerMgr = *(char** const*)(b + kLoad + 1);
         else
             Log("NESTEDCREATE off: this server.dll is not the one the fix was written for");
     }
@@ -8900,6 +12925,9 @@ void NestedCreateFixUpkeep()
 }
 
 void FakeDropUpkeep(Bot& b, CAI* ai);   // (a drop the game does not have, below)
+void LowUpkeep(Bot& b, CAI* ai, LTFLOAT now);
+int g_lowWays = 0;                      // waypoints in the map's low passages
+int g_lowCrouches = 0, g_lowPaths = 0;  // AMBSTAT line
 
 // bots.cfg stylefix: the single-player attack and lurk code sets the "Combat" movement style (CAI::SetMovementStyle),
 // which the MP characters have no tracker sets for, only "Standard" (and a few "Investigate"): with no tracker set,
@@ -8907,16 +12935,55 @@ void FakeDropUpkeep(Bot& b, CAI* ai);   // (a drop the game does not have, below
 // SetLayerReference returns at once when unchanged). Bots stood still up to 16 s with a path (2026-12-19 traces,
 // dm_compound: 12 runs of 5 s or more in 12 matches, prod too; NOSET debug lines: style=Combat every time). Players'
 // characters only ever have the standard style.
+// bots.cfg setfix: the standard style, a weapon and an action that have a set, and none all the same: CharacterAnimation looks the set up
+// only when one of the three changes, so the bot stood with its path until it did something else (UMP3 dm-deck16][, outer_moon: 12 s;
+// 7 times in 170 matches). Another action and back: looked up again. Not at the end of a pounce, which has none in this style.
+void SetFix(Bot& b, CharacterAnimation* an)
+{
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const char* a = an->GetLayerReference(ANIMSTYLELAYER_ACTION);
+    if (!a || b.stage != 0 || !strncmp(a, "Pounce", 6))
+        return;
+    if (b.noSetAt <= 0.0f || b.noSetAt > now + 1.0f)
+    {
+        b.noSetAt = now;
+        return;
+    }
+    if (now - b.noSetAt < 0.2f)
+        return;
+    char was[32];
+    strncpy(was, a, sizeof(was) - 1);
+    was[sizeof(was) - 1] = 0;
+    an->SetLayerReference(ANIMSTYLELAYER_ACTION, !_stricmp(was, "Idle") ? "StandAim" : "Idle");
+    an->SetLayerReference(ANIMSTYLELAYER_ACTION, was);
+    const bool found = g_pAnimationButeMgr->GetTrackerSet((uint16)an->GetTrackerSet()) != LTNULL;
+    b.noSetAt = now + 0.5f;
+    if (found)
+        ++g_setFixes;
+    if (g_cfg.debug)
+    {
+        const char* w = an->GetLayerReference(ANIMSTYLELAYER_WEAPON);
+        Log("SETFIX %s weapon=%s action=%s: %s", b.name.c_str(), w ? w : "-", was, found ? "set found" : "none");
+    }
+}
+
 void StyleUpkeep(Bot& b, CAI* ai)
 {
     if (!g_cfg.styleFix)
         return;
     CharacterAnimation* an = ai->GetAnimation();
     if (!an || g_pAnimationButeMgr->GetTrackerSet((uint16)an->GetTrackerSet()))
+    {
+        b.noSetAt = 0.0f;
         return;
+    }
     const char* style = an->GetLayerReference(ANIMSTYLELAYER_STYLE);
     if (!style || !_stricmp(style, "Standard"))
+    {
+        if (style && g_cfg.setFix && !ai->IsDead())
+            SetFix(b, an);
         return;
+    }
     char was[32];
     strncpy(was, style, sizeof(was) - 1);
     was[sizeof(was) - 1] = 0;
@@ -8946,9 +13013,11 @@ void BotMgr_PostStartWorld()
     NestedCreateFixUpkeep();       // engine property-list fix (bots.cfg nestedcreate)
     if (g_cfg.skillLevel > 0)
         Log("SKILL level %d: accuracy %.2f, sight x%.2f, cloak seen within %.0f (%.0f moving or firing), cloak aim x%.2f "
-            "(x%.2f beyond), alert %.0f s, combat jumps %.2f, human hops %.2f/s, disc dodge %.2f after %.2f s, near miss %.2f", g_cfg.skillLevel, g_cfg.accuracy, g_cfg.seeFactor, g_cfg.cloakNear,
+            "(x%.2f beyond), alert %.0f s, combat jumps %.2f, human hops %.2f/s, disc dodge %.2f after %.2f s, near miss %.2f, "
+            "reaction %.2f s, far aim error %.2f, aim back in %.2f, still cloak %.2f", g_cfg.skillLevel, g_cfg.accuracy, g_cfg.seeFactor, g_cfg.cloakNear,
             g_cfg.cloakFar, g_cfg.cloakAim, g_cfg.cloakAimBlind, g_cfg.alertTime, g_cfg.combatJump, g_cfg.humanJump, g_cfg.dodgeChance, g_cfg.dodgeReact,
-            g_cfg.nearMiss);
+            g_cfg.nearMiss,
+            g_cfg.fireReact, g_cfg.aimFarErr, g_cfg.aimReturn, g_cfg.cloakStill);
     EmptySoundsFixUpkeep();        // engine sound-record fix (bots.cfg emptysounds)
 
     g_map = CurrentMapName();
@@ -8960,20 +13029,63 @@ void BotMgr_PostStartWorld()
     }
     std::string path = "botnav\\" + g_map + ".nav";
     std::string err;
+    g_nav.UseLifts(g_cfg.lifts);
+    g_nav.UseRoom(g_cfg.wideBody);
+    g_nav.UseLow(g_cfg.lowWays);
+    g_nav.UseLowJump(g_cfg.lowJump);
+    g_nav.UseAcid(g_cfg.acidOut && g_cfg.swim);
     g_navLoaded = !g_map.empty() && g_nav.Load(path.c_str(), &err);
     Log("WORLD map=%s nav=%s %s", g_map.c_str(), g_navLoaded ? "loaded" : "missing", g_navLoaded ? "" : err.c_str());
     if (!g_navLoaded)
         return;
-    Log("NAV nodes=%d links=%d low=%d springs=%d highdrops=%d", g_nav.NodeCount(), g_nav.LinkCount(), g_nav.LowNodes(),
+    Log("NAV nodes=%d links=%d low=%d springs=%d highdrops=%d", g_nav.PlaceCount(), g_nav.LinkCount(), g_nav.LowNodes(),
         g_nav.SpringLinks(), g_nav.HighDropLinks());
+    if (g_nav.MovedPoints() || g_nav.NarrowLinks())
+        Log("NAV room for an Alien's body: points moved %d, walk links too narrow %d", g_nav.MovedPoints(), g_nav.NarrowLinks());
+    g_lowWays = g_nav.LowWays();
+    if (g_lowWays)
+        Log("NAV low passages: %d waypoints (bots.cfg lowways)", g_lowWays);
     LogPounceReach();
     g_nav.UseLadders(g_cfg.ladders);
+    g_nav.SetSwim(g_cfg.swim);
+    if (g_nav.SwimNodes())
+        Log("NAV swim waypoints=%d links=%d (bots.cfg swim %d)", g_nav.SwimNodes(), g_nav.SwimLinks(), g_cfg.swim ? 1 : 0);
     if (g_cfg.preferDrops)
-        Log("NAV %d climb-down links replaced by the drops beside them", g_nav.PreferDrops());
+    {
+        int kept = 0;
+        g_dropDoors = 0;
+        const int n = g_nav.PreferDrops(g_cfg.dropClear ? DropLands : 0, &kept);
+        Log("NAV %d climb-down links replaced by the drops beside them, %d kept (nowhere to land), %d with only a door in the fall", n, kept, g_dropDoors);
+    }
+    {
+        const int hatches = g_nav.LadderLinks(true), sides = g_nav.LadderLinks(false), holes = g_nav.HoleLinks();
+        const int gone = (g_cfg.ladderHatch && g_cfg.ladderExits) ? 0 : g_nav.DropLadderLinks(!g_cfg.ladderHatch, !g_cfg.ladderExits);
+        if (hatches || sides || holes)
+            Log("NAV ladder links through a hatch %d, by the wider rules %d, other links through a hatch's hole %d, dropped %d "
+                "(ladderhatch %d, ladderexits %d)", hatches, sides, holes, gone, g_cfg.ladderHatch ? 1 : 0, g_cfg.ladderExits ? 1 : 0);
+    }
+    if (!g_cfg.hatchLid)
+        g_nav.DropLids();
+    const int wetClimbs = g_nav.SwimClimbs(!g_cfg.swimClimb);
+    if (g_nav.ShaftLinks())
+        Log("NAV wall climbs between a shaft's openings: %d, out of the water %d (bots.cfg swimclimb %d)", g_nav.ShaftLinks() - wetClimbs, wetClimbs, g_cfg.swimClimb ? 1 : 0);
+    if (g_nav.Breaks().size() && !g_cfg.breakWays)
+        Log("NAV %d links through breakables left out (breakways 0)", g_nav.DropBreaks());
     ScanObstacles();
+    FindGoneFloors();
     FindDoors();
+    FindTrapRooms();
+    MeetStart();   // (FindLifts asks FillTarget: how far the characters stand apart on this map, not on the last one)
+    FillCalmStart();   // (FindLifts asks FillTarget)
+    FindLifts();
+    FindBreaks();
     FindPickups();
+    EvacBalanceStart();
+    FindGates();
+    FindTasks();
+    FindCabins();
     FindEvacZones();
+    FindLowBrims();
     BuildAmbushData();
 
     const LTFLOAT now = g_pLTServer->GetTime();
@@ -9030,6 +13142,7 @@ void BotMgr_Update()
         return;
     if (g_cfg.fill > 0 && now >= g_nextFill)
     {
+        FillCalmUpkeep(now);
         ApplyFill();
         g_nextFill = now + 2.0f;
     }
@@ -9046,8 +13159,9 @@ void BotMgr_Update()
             {
                 // the game's last damager, or the last character that hit it (CreditedKiller): also when the AI
                 // object is gone already (removed in its own update before this one: no damager to read)
+                uint32 ghost = 0;
                 HOBJECT killer = CreditedKiller(b, ai ? ai->GetDestructible()->GetLastDamager() : LTNULL,
-                                                ai ? (int)ai->GetDestructible()->GetDeathType() : -1);
+                                                ai ? (int)ai->GetDestructible()->GetDeathType() : -1, &ghost);
                 b.alive = false;
                 b.deaths++;
                 b.respawnTime = now + g_cfg.respawnDelay;
@@ -9066,8 +13180,11 @@ void BotMgr_Update()
                     if (ai)
                         at = ai->GetPosition();
                     Log("DEATH %s killer=%s lifetime=%.1f weapon=%s type=%d at %.0f %.0f %.0f", b.name.c_str(),
-                        ObjectLabel(killer).c_str(), now - b.spawnTime, kw,
+                        ghost ? OwnerName(ghost, b.lastFoeAt) : ObjectLabel(killer).c_str(), now - b.spawnTime, ghost ? "gone" : kw,
                         ai ? (int)ai->GetDestructible()->GetDeathType() : -1, at.x, at.y, at.z);
+                    BotMgr_SwimDeath(b, now, ai ? (int)ai->GetDestructible()->GetDeathType() : -1);
+                    MeetDeath();
+                    VoidDeath(b, now, killer);
                     if (g_cfg.debug && ai && killer && killer != ai->m_hObject)
                     {
                         // where the killer stood relative to the victim's facing (0 = in front, 180 = behind)
@@ -9088,7 +13205,7 @@ void BotMgr_Update()
                         Log("DEATHDIR %s killer=%s off=%.0f dist=%.0f", b.name.c_str(), ObjectLabel(killer).c_str(), off, dist);
                     }
                 }
-                BotScoreAccess::BotKilled(b, killer);
+                BotScoreAccess::BotKilled(b, killer, ghost);
                 FeedFinish(b, LTNULL, "death");
                 b.tailSince = b.biteAt = 0.0f;
                 continue;
@@ -9174,6 +13291,7 @@ void BotMgr_Update()
             OwnedWeaponUpkeep(b, ai);
             if (ai->HasTarget() && (ai->GetTarget().IsPartiallyVisible() || ai->GetTarget().IsFullyVisible()))
                 b.burstSeenAt = g_pLTServer->GetTime();   // (BotMgr_BurstSighted)
+            ReactUpkeep(b, ai, now, false);
             SadarLockUpkeep(b, ai);
             TravelSwitchUpkeep(b, ai, now);
             HeavyUpkeep(b, ai);
@@ -9196,6 +13314,9 @@ void BotMgr_Update()
             PounceAwayUpkeep(b, ai, now);
             HugHunt(b, ai, now);
             FakeDropUpkeep(b, ai);
+            AirWatch(b, ai, now);
+            JumpDrive(ai, now);
+            LowUpkeep(b, ai, now);
             StyleUpkeep(b, ai);
             if (g_cfg.stance && g_cfg.debug && b.species == BOT_ALIEN && !strcmp(ClassName(b), "Predalien"))
             {
@@ -9223,6 +13344,20 @@ void BotMgr_Update()
                 if (!pouncing && b.pouncing && b.stage == 0 && b.species == BOT_ALIEN && g_cfg.switchTime > 0.0f &&
                     b.weaponReadyAt < now + g_cfg.switchTime)
                     b.weaponReadyAt = now + g_cfg.switchTime;
+                if (!pouncing && b.pouncing && b.travelLen > 0.0f)
+                {
+                    // (bots.cfg pouncewide) stopped on its way: the waypoints it was to fly over are gone from its path
+                    const float dx = ai->GetPosition().x - b.travelFrom.x, dz = ai->GetPosition().z - b.travelFrom.z, flown = sqrtf(dx * dx + dz * dz);
+                    if (g_cfg.pounceWide && b.stage == 0 && !ai->HasTarget() && flown < 0.7f * b.travelLen)
+                    {
+                        if (g_cfg.debug)
+                            Log("POUNCESHORT %s class=%s %.0f of %.0f at %.0f %.0f %.0f: new path", b.name.c_str(), ClassName(b), flown, b.travelLen,
+                                ai->GetPosition().x, ai->GetPosition().y, ai->GetPosition().z);
+                        b.pathNodes.clear();
+                        b.repathNow = true;
+                    }
+                    b.travelLen = 0.0f;
+                }
                 if (!pouncing && b.pouncing && g_cfg.debug)
                 {
                     // how it ended: what it touched first (nothing: the flight ended short of anything)
@@ -9285,6 +13420,17 @@ void BotMgr_Update()
                 Log("HUNT %s respawns as %s", b.name.c_str(), b.survTeam ? "prey" : "hunter");
                 continue;
             }
+            if (b.sw.giveUp)
+            {
+                Log("UNSTICK %s removed after %d swim stuck reports at one place, %d failed ways out; respawning", b.name.c_str(), b.sw.stuckN, b.sw.outFails);
+                g_pLTServer->RemoveObject(ai->m_hObject);
+                b.alive = false;
+                b.sw.Reset();
+                b.offGraph = 0;
+                b.stuckCount = 0;
+                b.respawnTime = now + g_cfg.respawnDelay;
+                continue;
+            }
             // isolated: every path from where the bot stands fails (a ledge or a corner of the graph cut off from
             // the rest, reached by a fall or a jump); a player would walk or drop off, the bot just waits there
             {
@@ -9302,7 +13448,24 @@ void BotMgr_Update()
                     continue;
                 }
             }
-            if (b.offGraph >= 3)
+            if (b.nw.trapOut)
+            {
+                const LTVector& tp = ai->GetPosition();
+                Log("TRAPOUT %s at %.0f %.0f %.0f: %s; respawning", b.name.c_str(), tp.x, tp.y, tp.z,
+                    b.nw.offFails >= 3 ? "on something with no way off" : "this part of the map leads nowhere");
+                g_pathFails.erase(ai->m_hObject);
+                g_pLTServer->RemoveObject(ai->m_hObject);
+                b.alive = false;
+                b.nw.Reset();
+                b.offGraph = 0;
+                b.stuckCount = 0;
+                b.respawnTime = now + g_cfg.respawnDelay;
+                continue;
+            }
+            // (not in the middle of a fight, in front of the player it fights: UMP3 dm_glasspalace's glass floors drop the bots onto
+            // floors without waypoints, 14 a match vanished there)
+            const int kOffFight = 15;   // my choice: status rounds of 2 s
+            if (b.offGraph >= 3 && !(g_cfg.offFight && b.offGraph < kOffFight && ai->HasTarget() && ai->GetTarget().IsPartiallyVisible()))
             {
                 Log("UNSTICK %s removed after %d reports off the waypoint graph; respawning", b.name.c_str(), b.offGraph);
                 g_pLTServer->RemoveObject(ai->m_hObject);
@@ -9312,10 +13475,41 @@ void BotMgr_Update()
                 b.respawnTime = now + g_cfg.respawnDelay;
                 continue;
             }
+            // a bot that never moved: its start point is inside something (a ledge, a crate: =arc=chaosstation, avp2snipermap).
+            // The stuck count starts again with each enemy it sees, so it stood there for the whole match
+            if (g_cfg.meetDummy == 2 && &b == &g_bots[0])
+            {
+                b.leftStart = true;   // (test aid: it stands on purpose)
+                b.stuckCount = 0;
+            }
+            if (!b.leftStart && b.stage == 0 && !TMMode() && !SurvivorMode() && now - b.spawnTime > 1.5f)
+            {
+                const LTVector here = ai->GetPosition();
+                if (b.stillPos.MagSqr() == 0.0f)
+                    b.stillPos = here;
+                else if ((here - b.stillPos).MagSqr() > 8.0f * 8.0f || BotMgr_EndPause() || (g_cfg.ambushLeap && b.amb.state == AMB_WAITING))
+                    b.leftStart = true;
+                else if (now - b.spawnTime > 14.0f)
+                {
+                    Log("NOSTART %s has not moved from %.0f %.0f %.0f since it spawned", b.name.c_str(), here.x, here.y, here.z);
+                    b.stuckCount = 3;
+                }
+            }
+            if (b.loops >= kSpushLoops && (IsAlien(ai) || !ai->HasTarget() || !ai->GetTarget().IsFullyVisible()))
+            {
+                Log("UNSTICK %s removed after %d links left at one place; respawning", b.name.c_str(), b.loops);
+                b.loops = 0;
+                g_pLTServer->RemoveObject(ai->m_hObject);
+                b.alive = false;
+                b.respawnTime = now + g_cfg.respawnDelay;
+                continue;
+            }
             if (b.stuckCount >= (b.stage == 1 ? 2 : 3))  // a stuck facehugger lives short anyway
             {
                 Log("UNSTICK %s removed after %d stuck reports; respawning", b.name.c_str(), b.stuckCount);
-                if (!ai->IsDead() && g_nav.IsLoaded())
+                const bool atHatch = b.lxRef >= 0 && b.lxRef < (int)g_ladderRefs.size() && g_ladderRefs[b.lxRef].door >= 0 &&
+                                     ai->GetMovement()->GetMovementState() == CMS_CLIMBING;   // a shut hatch, no trap
+                if (!ai->IsDead() && g_nav.IsLoaded() && !atHatch)
                 {
                     LTVector feet = ai->GetPosition();
                     feet.y -= ai->GetDims().y;
@@ -9330,10 +13524,17 @@ void BotMgr_Update()
                         int links = 0;
                         // the trap is often the start of a link the bot cannot take (a drop behind a railing): it
                         // stands up to ~40 units past the link's own line, so the box reaches 48 units around
-                        const int n = g_nav.BlockBox(Vec3(c.x - 48.0f, c.y - 48.0f, c.z - 48.0f),
-                                                     Vec3(c.x + 48.0f, c.y + 48.0f, c.z + 48.0f), &links);
+                        int n = 0;
+                        const std::string cut = LearnBlock(Vec3(c.x - 48.0f, c.y - 48.0f, c.z - 48.0f),
+                                                           Vec3(c.x + 48.0f, c.y + 48.0f, c.z + 48.0f), &n, &links);
                         sp.blocked = true;
                         done = true;
+                        if (!cut.empty())
+                        {
+                            Log("LEARNKEEP %.0f %.0f %.0f: two bots stuck here (%s, %s), not blocked: it would cut %s",
+                                c.x, c.y, c.z, sp.bot.c_str(), slot.c_str(), cut.c_str());
+                            continue;
+                        }
                         g_pathFails.clear();
                         Log("LEARNBLOCK %.0f %.0f %.0f: two bots stuck here (%s, %s); %d waypoints and %d links blocked for this map",
                             c.x, c.y, c.z, sp.bot.c_str(), slot.c_str(), n, links);
@@ -9391,6 +13592,14 @@ void BotMgr_Update()
     if (now >= g_nextDoors)
     {
         UpdateDoors(now);
+        UpdateLifts();
+        UpdateBreaks();
+        GoneUpkeep(now);
+        UpdateGates();
+        UpdateTasks();
+        UpdateCabins(now);
+        UpdateLadderUse(now);
+        UpdateTeleported(now);
         g_nextDoors = now + 0.25f;
     }
     if (g_cfg.wallAmbush)
@@ -9448,16 +13657,27 @@ void BotMgr_Update()
                 ObjectCensus();
                 g_nextCensus = now + 60.0f;
             }
+            if (g_cfg.voidTrace)
+                LogVoidStats();
             if (g_cfg.debug)
             {
                 LogAmbushStats();
                 Log("SMALLSIGHT slowed sight updates: hugger/burster=%d other small=%d crouching=%d", g_smallSight[0],
                     g_smallSight[1], g_smallSight[2]);
+                LogCloakLooks();
             }
             g_nextTeamLog = now + 20.0f;
         }
         g_nextStatus = now + g_cfg.statusEvery;
     }
+}
+
+// Bots walk into a hinged door as it swings open and it crushed them (evac_aquaducts' HingedDoor0: one or two defenders a
+// trip); a player steps back. Only a bot's damage from such a door is dropped.
+bool BotMgr_DoorCrushIgnored(HOBJECT hVictim, HOBJECT hDoor)
+{
+    return g_cfg.doorCrush && hDoor && BotMgr_IsBot(hVictim) &&
+           dynamic_cast<RotatingDoor*>(g_pLTServer->HandleToObject(hDoor)) != 0;
 }
 
 bool BotMgr_TeamDamageBlocked(HOBJECT hVictim, HOBJECT hDamager)
@@ -9468,6 +13688,13 @@ bool BotMgr_TeamDamageBlocked(HOBJECT hVictim, HOBJECT hDamager)
         return false;
     CCharacter* victim = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hVictim));
     CCharacter* damager = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hDamager));
+    // the shot of a bot that died before it landed spares its teammates too, as a dead player's does (ghostkills);
+    // its own later life it hurts, as a player's own shot hurts him
+    if (victim && !damager && g_shotOwner)
+    {
+        const Bot* vb = FindBot(hVictim);
+        return GameTypeNow() != MP_DM && SpeciesOf(victim) == (int)(g_shotOwner & 7) && !(vb && vb->uid == g_shotOwner >> 3);
+    }
     if (!victim || !damager)
         return false;
     if (!dynamic_cast<CAI*>(victim) && !dynamic_cast<CAI*>(damager))
@@ -9492,33 +13719,39 @@ const int kIslandNodes = 200;
 std::map<std::string, bool> g_spawnIsland;   // "x y z alien" -> on an island (for the map in g_spawnIslandMap)
 std::string g_spawnIslandMap;
 
-bool SpawnOnIsland(const LTVector& vPos, bool alien)
+bool SpawnOnIsland(const LTVector& vPos, BotNav::SpawnKind kind)
 {
+    const bool alien = kind == BotNav::SPAWN_ALIEN;
     if (g_spawnIslandMap != g_map)
     {
         g_spawnIsland.clear();
         g_spawnIslandMap = g_map;
     }
     char key[64];
-    sprintf(key, "%.0f %.0f %.0f %d", vPos.x, vPos.y, vPos.z, alien ? 1 : 0);
+    sprintf(key, "%.0f %.0f %.0f %d", vPos.x, vPos.y, vPos.z, (int)kind);
     std::map<std::string, bool>::iterator it = g_spawnIsland.find(key);
     if (it != g_spawnIsland.end())
         return it->second;
     const int k = g_nav.Nearest(Vec3(vPos.x, vPos.y - 32.0f, vPos.z));
+    // a Predator leaves a high platform by its high drops, as in its own paths (BotMgr_FindPath)
+    g_nav.SetHighDrops(g_cfg.highDrop && kind == BotNav::SPAWN_PREDATOR);
     const bool island = k < 0 || g_nav.ReachableCount(k, kIslandNodes, (!alien && g_cfg.ladders) ? 1 : 0,
                                                        alien && g_cfg.wallwalk) < kIslandNodes;
+    g_nav.SetHighDrops(false);
     g_spawnIsland[key] = island;
     if (island)
         Log("SPAWNISLAND start point %.0f %.0f %.0f skipped for %s bots (a small island of the graph)", vPos.x, vPos.y,
-            vPos.z, alien ? "alien" : "Marine and Predator");
+            vPos.z, alien ? "alien" : kind == BotNav::SPAWN_PREDATOR ? "Predator" : "human");
     return island;
 }
+
+namespace { float MeetStartDist(const LTVector& vPos, float d); }
 
 int BotMgr_StartPointDist(const LTVector& vPos, LTFLOAT& fFarDist, LTFLOAT& fNearDist)
 {
     if (g_spawningSpecies >= 0 && g_nav.IsLoaded() &&
-        (g_nav.IsBadSpawn(Vec3(vPos.x, vPos.y, vPos.z), g_spawningSpecies == BOT_ALIEN) ||
-         SpawnOnIsland(vPos, g_spawningSpecies == BOT_ALIEN)))
+        (g_nav.IsBadSpawn(Vec3(vPos.x, vPos.y, vPos.z), SpawnKindOf(g_spawningSpecies)) ||
+         SpawnOnIsland(vPos, SpawnKindOf(g_spawningSpecies))))
         fNearDist = -1.0f;
     int n = 0;
     for (size_t i = 0; i < g_bots.size(); ++i)
@@ -9534,6 +13767,7 @@ int BotMgr_StartPointDist(const LTVector& vPos, LTFLOAT& fFarDist, LTFLOAT& fNea
         if (fNearDist >= 0.0f && d < fNearDist)
             fNearDist = d;
     }
+    fNearDist = MeetStartDist(vPos, fNearDist);
     return n;
 }
 
@@ -9648,14 +13882,70 @@ static bool NearMissedBy(HOBJECT hAI, HOBJECT hTarget)
     return b && b->nearMissBy == hTarget && g_pLTServer->GetTime() - b->nearMissAt < 2.0f;
 }
 
+// bots.cfg cloakstill (players: "human bots should have more difficult times seeing invisible predators when they are
+// not moving": as a player when it moves, a bit less crouched and slow, much less standing still, least still and
+// crouched). A person's eye catches movement: the client draws a cloaked Predator at alpha 0.15 moving, 0 still.
+// The factor (1 = running) scales the distance the shimmer is noticed from (cloaknear) and the speed it is noticed at.
+enum CloakPose { CP_RUN, CP_SLOW, CP_CROUCH, CP_STILL, CP_STILLCROUCH, CP_COUNT };
+static const char* const kPoseName[CP_COUNT] = {"run", "slow", "crouch", "still", "stillcrouch"};
+static int g_cloakLooks[CP_COUNT], g_cloakSeen[CP_COUNT];   // debug: sight updates with a chance to notice, notices
+const float kCloakTouch = 100.0f;      // body contact: always noticed (my choice)
+const LTFLOAT kCloakMemory = 1.5f;     // a Predator seen moving or firing that stops is still followed this long
+
+static CloakPose PoseOf(CCharacter* tc)
+{
+    LTVector v;
+    g_pLTServer->GetVelocity(tc->m_hObject, &v);
+    const float v2 = v.MagSqr();
+    if (v2 > g_cfg.cloakSpeed * g_cfg.cloakSpeed)
+        return CP_RUN;
+    const bool duck = tc->GetDims().y < 0.8f * tc->GetMovement()->GetCharacterButes()->m_vDims.y;
+    if (v2 > 20.0f * 20.0f)
+        return duck ? CP_CROUCH : CP_SLOW;
+    return duck ? CP_STILLCROUCH : CP_STILL;
+}
+
+static bool JustFired(HOBJECT h)
+{
+    std::map<HOBJECT, LTFLOAT>::const_iterator shot = g_lastShot.find(h);
+    return shot != g_lastShot.end() && g_pLTServer->GetTime() - shot->second < 1.5f;
+}
+
+static float CloakStillFactor(HOBJECT hAI, HOBJECT hTarget, float d2)
+{
+    if (g_cfg.cloakStill >= 1.0f || d2 < kCloakTouch * kCloakTouch)
+        return 1.0f;
+    CAI* ai = dynamic_cast<CAI*>(g_pLTServer->HandleToObject(hAI));
+    CCharacter* tc = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hTarget));
+    // a Predator's own eyes (NavVision) see the cloak: the stock rule
+    if (!ai || !tc || ai->GetCharacterClass() == PREDATOR || Burning(hTarget))
+        return 1.0f;
+    const CloakPose p = PoseOf(tc);
+    if (p == CP_RUN || p == CP_SLOW || JustFired(hTarget) || NearMissedBy(hAI, hTarget))
+        return 1.0f;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if (ai->GetDestructible()->GetLastDamager() == hTarget && now - ai->GetDestructible()->GetLastDamageTime() < 2.0f)
+        return 1.0f;
+    if (const Bot* b = FindBot(hAI))
+        if (b->react.spotted == hTarget && now - b->react.spottedAt < kCloakMemory)
+            return 1.0f;
+    return powf(g_cfg.cloakStill, p == CP_CROUCH ? 0.5f : p == CP_STILL ? 1.5f : 3.0f);
+}
+
 // How a player notices a cloaked Predator (the shimmer): close by, or at mid range when it moves or has just
 // hit him or just fired (its shots show where it is). A still, silent cloaked Predator further away stays unseen. Used for sight
 // (BotMgr_CloakSeeFactor) and for firing (BotMgr_CanShootCloaked). 2 = close, 1 = mid range and giving itself
 // away, 0 = unseen.
 static int CloakZone(HOBJECT hAI, HOBJECT hTarget, float d2)
 {
-    if (d2 < g_cfg.cloakNear * g_cfg.cloakNear)
-        return 2;
+    const float near2 = g_cfg.cloakNear * g_cfg.cloakNear;
+    if (d2 < near2)
+    {
+        // a Predator that keeps still or crouches is noticed from less far (bots.cfg cloakstill)
+        const float f = CloakStillFactor(hAI, hTarget, d2);
+        if (f >= 1.0f || d2 < near2 * f * f)
+            return 2;
+    }
     CAI* ai = dynamic_cast<CAI*>(g_pLTServer->HandleToObject(hAI));
     const bool hitMe = ai && ((ai->GetDestructible()->GetLastDamager() == hTarget &&
                                g_pLTServer->GetTime() - ai->GetDestructible()->GetLastDamageTime() < 2.0f) ||
@@ -9707,7 +13997,10 @@ LTFLOAT BotMgr_CloakSeeFactor(HOBJECT hAI, HOBJECT hStimulus, LTFLOAT fDistanceS
     // half the normal sight rate close by, a third at mid range while it gives itself away
     switch (CloakZone(hAI, hStimulus, fDistanceSqr))
     {
-        case 2: return 0.5f;
+        case 2:
+            if (g_cfg.debug)
+                ++g_cloakLooks[PoseOf(tc)];
+            return 0.5f * CloakStillFactor(hAI, hStimulus, fDistanceSqr);
         case 1: return 0.33f;
         default: return 0.0f;
     }
@@ -9790,6 +14083,195 @@ const char* BotMgr_MeleeWeapon(HOBJECT hAI, const char* def)
     return def;
 }
 
+// --- the reaction before the first shot (bots.cfg firereact) ------------------------------------------------
+// Players: "the bot should have some delay between turning and firing, now is really machine like ... the bot should
+// turn first towards the enemy, then this reaction time starts to count". The AI fired in the frame its gun came
+// within 6 degrees of a new target. A person who has turned onto an enemy still has to settle the sight and press:
+// the first shot at a new target, or at one that has been out of sight for kReactForget, waits g_cfg.fireReact
+// (+- 25 %) from the moment the gun is on it. Later bursts at the same target do not wait. Meanwhile the bot holds its
+// weapon up on the target and strafes (BotMgr_FireAction swaps the fire action for the aim action: no fire sound, no
+// decloak, no burst spent). Not for melee, claws, tails, bites and pounces: closing in takes longer than the reaction,
+// and a delay at arm's length only makes a bot stand in front of its victim.
+// Only against players (firereactbots 1 = against bots too): between bots it held the Marines' guns back while Aliens lost nothing,
+// and the Predators' disc gained by it, the visor had the time to lock on. Against the build without it, stock maps, K/D: Team
+// Deathmatch Marines 0.76 > 0.57, Predators 1.20 > 1.51; Deathmatch 0.83 > 0.73, 1.06 > 1.16. For the same reason never for a disc.
+const LTFLOAT kReactForget = 1.5f;     // out of sight this long: a new engagement (my choice)
+const LTFLOAT kReactTurnMax = 1.0f;    // in view this long beyond the delay without the gun coming on: no longer held
+const LTFLOAT kFireStart = 0.15f;      // from the fire action's start to its first shot (measured: median 0.14 s)
+const LTFLOAT kReturnFade = 2.5f;      // the extra error of aimreturn is gone this long after the first shot
+const LTFLOAT kShotMemory = 2.0f;
+
+static bool ShotLatelyBy(const Bot& b, HOBJECT h, LTFLOAT now)
+{
+    return h && ((b.nearMissBy == h && now - b.nearMissAt < kShotMemory) ||
+                 (b.lastFoe.GetHOBJECT() == h && now - b.lastFoeAt < kShotMemory));
+}
+
+// is the gun on the target: within 6 degrees of it, or fully aimed at the AI's aim point (which leads a disc's target)
+static bool GunOn(CAI* ai, const LTVector& tp)
+{
+    LTVector to = tp - ai->GetAimFromPosition();
+    const float d = to.Mag();
+    if (d < 1.0f)
+        return true;
+    const float c = ai->GetAimForward().Dot(to / d);
+    return c > 0.99452f || (c > 0.7071f && ai->BotFullyAimed());
+}
+
+// the reaction time against this target (0 = none)
+static float ReactTo(HOBJECT hTarget)
+{
+    return g_cfg.fireReact > 0.0f && (g_cfg.fireReactBots || (hTarget && IsPlayer(hTarget))) ? g_cfg.fireReact : 0.0f;
+}
+
+// every frame and at each attempt to fire; inView: the caller has checked the line of fire
+static void ReactUpkeep(Bot& b, CAI* ai, LTFLOAT now, bool inView)
+{
+    React& r = b.react;
+    if (b.species == BOT_ALIEN || !ai->HasTarget() || !ai->GetTarget().IsValid())
+        return;
+    const HOBJECT t = ai->GetTarget().GetObject();
+    const bool vis = inView || ai->GetTarget().IsPartiallyVisible() || ai->GetTarget().IsFullyVisible();
+    if (t != r.target)
+    {
+        const HOBJECT was = r.target;
+        const LTFLOAT wasSeen = r.seenAt;
+        const bool wasFired = r.fired;
+        const bool back = r.prev == t && now - r.prevSeen < kReactForget;
+        r.target = t;
+        r.seenAt = r.visAt = r.faceAt = 0.0f;
+        r.fired = false;
+        r.shotBack = false;
+        r.prev = wasFired ? was : LTNULL;
+        r.prevSeen = wasSeen;
+        if (back)
+        {
+            // back to an enemy it was firing at a moment ago: no new reaction
+            r.seenAt = r.visAt = now;
+            r.faceAt = now - 10.0f;
+            r.fired = true;
+        }
+    }
+    if (!vis)
+        return;
+    LTVector tp;
+    g_pLTServer->GetObjectPos(t, &tp);
+    CCharacter* tc = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(t));
+    const bool cloaked = tc && tc->GetCloakState() != CLOAK_STATE_INACTIVE;
+    if (r.visAt <= 0.0f || now - r.seenAt > kReactForget)
+    {
+        r.visAt = now;
+        r.faceAt = 0.0f;
+        r.fired = false;
+        r.delay = ReactTo(t) * GetRandom(0.75f, 1.25f);
+        r.shotBack = ShotLatelyBy(b, t, now);
+        if (cloaked && ai->GetCharacterClass() != PREDATOR)
+        {
+            ++g_cloakSeen[PoseOf(tc)];
+            if (g_cfg.debug)
+                Log("CLOAKSEEN %s -> %s dist=%.0f pose=%s%s", b.name.c_str(), ObjectLabel(t).c_str(),
+                    (tp - ai->GetPosition()).Mag(), kPoseName[PoseOf(tc)], r.shotBack || JustFired(t) ? " fired" : "");
+        }
+    }
+    r.seenAt = now;
+    if (cloaked && (PoseOf(tc) <= CP_SLOW || JustFired(t)))
+    {
+        r.spotted = t;
+        r.spottedAt = now;
+    }
+    if (r.faceAt <= 0.0f && GunOn(ai, tp))
+    {
+        r.faceAt = now;
+        // the Smart Gun's tracking starts to lock as the gun comes on: the lock and the reaction run together
+        const AIWBM_AIWeapon* w = ai->GetCurrentWeaponButesPtr();
+        if (ReactTo(t) > 0.0f && g_cfg.smartLock > 0.0f && IsWeapon(w, "Smart_Gun_MP") && b.smartTarget != t)
+        {
+            b.smartTarget = t;
+            b.lockAt = now + g_cfg.smartLock;
+            b.lockSeen = now + r.delay;
+        }
+        if (g_cfg.debug)
+            Log("FACE %s -> %s after=%.2f delay=%.2f dist=%.0f%s", b.name.c_str(), ObjectLabel(t).c_str(), now - r.visAt,
+                r.delay, (tp - ai->GetPosition()).Mag(), r.shotBack ? " shotback" : "");
+    }
+}
+
+static bool ReactReady(Bot& b, CAI* ai, LTFLOAT now, bool inView, LTFLOAT ahead)
+{
+    if (g_cfg.fireReact <= 0.0f || b.species == BOT_ALIEN || !ai->HasTarget() || !ai->GetTarget().IsValid())
+        return true;
+    const AIWBM_AIWeapon* w = ai->GetCurrentWeaponButesPtr();
+    if (!w || w->bMeleeWeapon || ReactTo(ai->GetTarget().GetObject()) <= 0.0f || (IsWeapon(w, "Disc_MP") && !g_cfg.fireReactBots))
+        return true;
+    ReactUpkeep(b, ai, now, inView);
+    const React& r = b.react;
+    if (r.fired)
+        return true;
+    if (r.visAt <= 0.0f)
+        return !inView && r.faceAt > 0.0f;
+    if (r.faceAt > 0.0f)
+        return now - r.faceAt >= r.delay - ahead;
+    return now - r.visAt >= r.delay + kReactTurnMax;
+}
+
+bool BotMgr_FireAction(HOBJECT hAI)
+{
+    if (g_cfg.fireReact <= 0.0f || g_bots.empty())
+        return true;
+    Bot* b = FindBot(hAI);
+    CAI* ai = b ? BotAI(*b) : 0;
+    return !ai || ReactReady(*b, ai, g_pLTServer->GetTime(), true, kFireStart);
+}
+
+static void ReactFired(Bot& b, CAI* ai, const AIWBM_AIWeapon* w)
+{
+    React& r = b.react;
+    if (r.fired || !ai || !w || w->bMeleeWeapon || b.species == BOT_ALIEN || !ai->HasTarget())
+        return;
+    r.fired = true;
+    if (!g_cfg.debug)
+        return;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    LTVector tp;
+    g_pLTServer->GetObjectPos(ai->GetTarget().GetObject(), &tp);
+    Log("FIRST %s -> %s weapon=%s facing=%.2f view=%.2f delay=%.2f dist=%.0f", b.name.c_str(),
+        ObjectLabel(ai->GetTarget().GetObject()).c_str(), w->Name.c_str(), r.faceAt > 0.0f ? now - r.faceAt : -1.0f,
+        r.visAt > 0.0f ? now - r.visAt : -1.0f, r.delay, (tp - ai->GetPosition()).Mag());
+}
+
+// Degrees of aim error on top of the accuracy's (bots.cfg aimfar, aimfarerr, aimreturn): what even a perfect shot
+// has at long range, and when it answers a shot from an enemy it had not seen (it knows where the shot came from,
+// not where exactly the shooter stands). Players: "make bots miss a bit more on high distance no matter the AIM is
+// set to 1.0, especially when returning to missed shots or very long distance shots". A cloaked Predator beyond
+// cloakfar is only known by its shots all along.
+static float ExtraAimDegrees(HOBJECT hShooter, HOBJECT hTarget, const LTVector& vFrom)
+{
+    LTVector tp;
+    g_pLTServer->GetObjectPos(hTarget, &tp);
+    const float dist = (tp - vFrom).Mag();
+    float far1 = 0.0f, ret = 0.0f;
+    if (g_cfg.aimFar > 0.0f && dist > g_cfg.aimFar)
+        far1 = g_cfg.aimFarErr * (dist - g_cfg.aimFar) / 1000.0f;
+    const Bot* b = g_cfg.aimReturn > 0.0f ? FindBot(hShooter) : 0;
+    if (b && b->react.target == hTarget && b->react.shotBack)
+    {
+        CCharacter* tc = dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hTarget));
+        const bool unseen = tc && tc->GetCloakState() != CLOAK_STATE_INACTIVE && !Burning(hTarget)
+            && dist >= g_cfg.cloakFar;
+        const LTFLOAT since = b->react.faceAt > 0.0f ? g_pLTServer->GetTime() - b->react.faceAt - b->react.delay : 0.0f;
+        ret = g_cfg.aimReturn * (unseen ? 1.0f : Clamp(1.0f - (float)since / kReturnFade, 0.0f, 1.0f));
+    }
+    const float e = sqrtf(far1 * far1 + ret * ret);
+    return e > 8.0f ? 8.0f : e;
+}
+
+static void LogCloakLooks()
+{
+    Log("CLOAKLOOKS sight updates/noticed: run=%d/%d slow=%d/%d crouch=%d/%d still=%d/%d stillcrouch=%d/%d", g_cloakLooks[0],
+        g_cloakSeen[0], g_cloakLooks[1], g_cloakSeen[1], g_cloakLooks[2], g_cloakSeen[2], g_cloakLooks[3], g_cloakSeen[3],
+        g_cloakLooks[4], g_cloakSeen[4]);
+}
+
 bool BotMgr_OnFire(HOBJECT hShooter)
 {
     // a shot about to be fired (CAI::FireWeapon); false = no shot (a Predator sifting, healing or out of energy)
@@ -9815,6 +14297,9 @@ bool BotMgr_OnFire(HOBJECT hShooter)
                 return false;
         }
     }
+    // still reacting to a new target (bots.cfg firereact): no shot, and no decloak or sift for it either
+    if (bot && ai && !ReactReady(*bot, ai, g_pLTServer->GetTime(), true, kFireStart))
+        return false;
     // A player's new weapon fires only once its select animation has played (and the old one's deselect): the AI
     // changed weapons at once, so a Predator bot threw its disc and fired its plasma pistol in the same instant
     // (players on prod: "pred can throw disk and shoot from pistol same time", "pistol to sniper in 0.0000001
@@ -9897,6 +14382,7 @@ static void SpendShot(HOBJECT hShooter, CAI* ai, const AIWBM_AIWeapon* w, Bot* b
         return;
     if (bot)
     {
+        ReactFired(*bot, ai, w);
         bot->lastShot = g_pLTServer->GetTime();
         CWeapon* cw = ai->GetCurrentWeaponPtr();
         const BARREL* br = cw ? cw->GetBarrelData() : 0;
@@ -9928,8 +14414,57 @@ static void SpendShot(HOBJECT hShooter, CAI* ai, const AIWBM_AIWeapon* w, Bot* b
     }
 }
 
+// the gone bot this damage comes from (g_hitOwner), and the bots' marks on players and bots (bots.cfg ghostkills)
+static void NoteGoneHit(HOBJECT hVictim, HOBJECT hDamager, LTFLOAT fDamage, int nType)
+{
+    g_hitVictim = hVictim;
+    g_hitOwner = 0;
+    if (!g_cfg.ghostKills || g_bots.empty() || fDamage <= 0.0f || nType == DT_ACID)
+        return;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const bool byChar = hDamager && dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(hDamager));
+    if (g_shotOwner && !byChar)
+        g_hitOwner = g_shotOwner;
+    if (Bot* vb = FindBot(hVictim))
+    {
+        if (g_hitOwner)
+        {
+            vb->lastFoe = (HOBJECT)LTNULL;
+            vb->lastFoeId = g_hitOwner;
+            vb->lastFoeAt = now;
+        }
+        return;
+    }
+    if (!dynamic_cast<CPlayerObj*>(g_pLTServer->HandleToObject(hVictim)))
+        return;
+    std::map<HOBJECT, PlayerHurt>::iterator it = g_playerHurt.find(hVictim);
+    uint32 id = g_hitOwner;
+    if (!id && byChar && hDamager != hVictim)
+        id = BotMgr_OwnerId(hDamager);
+    if (id)
+    {
+        PlayerHurt& p = g_playerHurt[hVictim];
+        p.id = id;
+        p.type = nType;
+        p.at = now;
+    }
+    else if (it != g_playerHurt.end())
+    {
+        if (!hDamager && it->second.type == nType && now - it->second.at < 1.0f)
+        {
+            it->second.at = now;     // the burn a bot left goes on after its death: no damager, the same type, every frame
+            g_hitOwner = it->second.id;
+        }
+        else
+            g_playerHurt.erase(it);
+    }
+}
+
 void BotMgr_OnDamage(HOBJECT hVictim, HOBJECT hDamager, LTFLOAT fDamage, int nType)
 {
+    NoteGoneHit(hVictim, hDamager, fDamage, nType);
+    if (!g_breaks.empty() && fDamage > 0.0f)
+        NoteBreakHurt(hVictim, fDamage);
     // a hit on a spawn-protected bot does nothing (Destructible drops it next): no attacker noted, no DMG line
     if (const Bot* pb = g_bots.empty() ? 0 : FindBot(hVictim))
         if (pb->prot)
@@ -9940,6 +14475,7 @@ void BotMgr_OnDamage(HOBJECT hVictim, HOBJECT hDamager, LTFLOAT fDamage, int nTy
         if (Bot* vb = FindBot(hVictim))
         {
             vb->lastFoe = hDamager;
+            vb->lastFoeId = BotMgr_OwnerId(hDamager);
             vb->lastFoeAt = g_pLTServer->GetTime();
             // who is hurting it (bots.cfg hurtswitch); a hit on an invulnerable bot (spawn protection, a pause) is none
             CAI* vai = BotAI(*vb);
@@ -10002,6 +14538,754 @@ bool BotMgr_HurtSwitch(HOBJECT hAI)
     return g_cfg.hurtSwitch && BotMgr_IsBot(hAI);
 }
 
+// --- no way there (bots.cfg unreach, trapout, offedge, linkbar, roamcheck) ------------------------------------
+// unreach: an enemy no path leads to (a ledge, a floor this species has no way onto) kept a bot running into failed
+// searches for as long as it saw it. After kNoWayWait of failures (kNoWayClaws for claws and blades), the bot goes to the
+// nearest waypoint in its area that sees the target within its weapon's range (an Alien: within its pounce's reach) and
+// fights from there; a shooter that sees the target already holds where it is. With no such place, or nothing gained
+// there, it passes over that enemy for kNoWayPass and roams, out of its sight, to other fights. A shooter still looks:
+// the enemy in its sight again is fought again, so nobody is safe from guns on a ledge. An enemy within kNoWayReach that hits it is never passed over.
+// trapout: a bot whose directed reach is under 15 % of the graph and does not lead to the largest area, with no way to
+// any enemy for kTrapWait, respawns. offedge: a bot that has not moved for kOffWait while it stands kOffAbove over the
+// nearest waypoint walks straight to the nearest edge that has a floor with waypoints below.
+int StartNode(CAI* pAI);
+namespace {
+float PounceReach(float speed);
+float SwimRimMax(const Bot* b);
+const LTFLOAT kNoWayWait = 3.0f, kNoWayPass = 10.0f, kNoWayGap = 3.5f;   // gap: failures farther apart are not in a row
+const LTFLOAT kNoWayClaws = 0.7f;    // claws and blades: two failures in a row (a target in mid-jump is nowhere)
+const LTFLOAT kNoWayRetry = 1.0f;    // a target on the move: its own way is searched again this often at most
+const LTFLOAT kNoWaySpotTime = 10.0f, kNoWaySpotStay = 2.5f;
+const float kNoWayReach = 200.0f;
+const float kNoWayShotMax = 2500.0f;
+const LTFLOAT kTrapWait = 10.0f;
+const LTFLOAT kTrapSwimWait = 4.0f;   // in water (trapswim): it hangs at the rim, 20 s with kTrapWait
+const float kOffAbove = 60.0f;
+const LTFLOAT kOffWait = 3.0f, kOffWalk = 2.5f;
+
+// the filters of a bot's own path searches (as BotMgr_FindPath sets them), for the other searches
+struct BotNavScope
+{
+    explicit BotNavScope(const Bot* b, CAI* ai)
+    {
+        const float h = 2.0f * ai->GetDims().y;
+        const float standH = b && b->stage == 0 ? 2.0f * ai->GetMovement()->GetDimsSetting(CM_DIMS_STANDING).y : h;   // (a Predalien may be crawling)
+        const bool tall = g_cfg.headroom && standH > 124.0f;
+        g_nav.SetAgentHeight(tall ? standH : 0.0f);
+        g_nav.SetCrawlWalk(tall && g_cfg.crawl && IsAlien(ai) && BotMgr_CanWallWalk(ai));
+        g_nav.SetCrawlClimb(tall && g_cfg.crawl && g_cfg.crawlClimb && IsAlien(ai) && BotMgr_CanWallWalk(ai));
+        g_nav.SetLadderHeight(g_cfg.headroom ? h + 14.0f : 0.0f);
+        g_nav.SetSprings(g_cfg.springJump && b && b->species == BOT_PREDATOR && b->stage == 0);
+        g_nav.SetHighDrops(g_cfg.highDrop && b && (b->species == BOT_PREDATOR || b->species == BOT_ALIEN) && b->stage == 0);
+        g_nav.SetBreaker(g_breaks.empty() || !b || b->stage == 0);   // (a facehugger breaks nothing: BotMgr_FindPath)
+    }
+    ~BotNavScope()
+    {
+        g_nav.SetAgentHeight(0.0f);
+        g_nav.SetCrawlWalk(false);
+        g_nav.SetCrawlClimb(false);
+        g_nav.SetLadderHeight(0.0f);
+        g_nav.SetSprings(false);
+        g_nav.SetHighDrops(false);
+        g_nav.SetBreaker(true);
+        g_nav.SetAvoid(0);
+    }
+};
+
+void NoteStuckLink(const Bot& b, int from, int to, int points)
+{
+    if (!g_cfg.linkBar || from < 0 || from >= g_nav.NodeCount())
+        return;
+    const std::vector<avp2bots::NavLink>& ls = g_nav.Node(from).links;
+    int kind = -1;
+    for (size_t i = 0; i < ls.size(); ++i)
+        if (ls[i].to == to && (ls[i].kind == avp2bots::NAV_CLIMB || ls[i].kind == avp2bots::NAV_CLIMBDOWN ||
+                               ls[i].kind == avp2bots::NAV_DROP || ls[i].kind == avp2bots::NAV_JUMP))
+            kind = (int)ls[i].kind;
+        else if (ls[i].to == to && ls[i].kind == avp2bots::NAV_WALK)
+            return;   // a walk joins the two as well
+    if (kind < 0)
+        return;
+    const std::string slot = b.name.substr(0, b.name.rfind('_'));   // avp2bot_Marine2: the same bot
+    const std::pair<int, int> link(from, to);
+    size_t k = 0;
+    while (k < g_stuckLinks.size() && g_stuckLinks[k].link != link)
+        ++k;
+    if (k == g_stuckLinks.size())
+    {
+        StuckLink n = {link, slot, std::string(), false, false, 0};
+        g_stuckLinks.push_back(n);
+    }
+    StuckLink& s = g_stuckLinks[k];
+    s.points += points;
+    if (!s.others && s.bot != slot)
+    {
+        s.others = true;
+        s.bot2 = slot;
+    }
+    if (s.barred || !s.others || s.points < kLinkBarPoints)
+        return;
+    s.barred = true;
+    g_barredLinks.push_back(link);
+    const Vec3& p = g_nav.Node(from).pos;
+    const Vec3& q = g_nav.Node(to).pos;
+    Log("LINKBAR %d -> %d (kind %d) at %.0f %.0f %.0f to %.0f %.0f %.0f: stuck %s and %s; a last resort for this map",
+        from, to, kind, p.x, p.y, p.z, q.x, q.y, q.z, s.bot.c_str(), s.bot2.c_str());
+}
+
+// bots.cfg learnkeep: a spot two bots got stuck at leaves the graph (LEARNBLOCK) only where the map stays in one piece:
+// a block that cuts a start point off from the main area, or in Evac from the zone, is taken back (three defenders
+// jammed once under a hatch's open flap: the only way to the zone of 9thcmd_evac_aquaducts was shut for the rest of the
+// map). Walkers and climbers are looked at apart. Returns what it would cut ("" = blocked).
+std::string LearnBlock(const Vec3& mn, const Vec3& mx, int* waypoints, int* links)
+{
+    avp2bots::BlockUndo undo;
+    *links = 0;
+    if (!g_cfg.learnKeep)
+    {
+        *waypoints = g_nav.BlockBox(mn, mx, links, 2);
+        return std::string();
+    }
+    std::vector<Vec3> starts;
+    std::vector<int> fromBefore, fromAfter;
+    {
+        ObjArray<HOBJECT, 100> found;
+        g_pLTServer->FindNamedObjects("GameStartPoint", found);
+        for (int i = 0; i < (int)found.NumObjects(); ++i)
+        {
+            LTVector q;
+            g_pLTServer->GetObjectPos(found.GetObject(i), &q);
+            starts.push_back(Vec3(q.x, q.y - 50.0f, q.z));
+            fromBefore.push_back(g_nav.Nearest(starts.back(), false));
+        }
+    }
+    std::vector<int> zone;
+    for (size_t i = 0; EvacMode() && i < g_evacZones.size(); ++i)
+        zone.insert(zone.end(), g_evacZones[i].inside.begin(), g_evacZones[i].inside.end());
+    std::vector<char> after[2][2], before[2][2];   // [walkers, climbers][main area, zone]
+    int mainNode[2] = {-1, -1};
+    *waypoints = g_nav.BlockBox(mn, mx, links, 2, &undo);
+    for (size_t i = 0; i < starts.size(); ++i)
+        fromAfter.push_back(g_nav.Nearest(starts[i], false));
+    for (int c = 0; c < 2; ++c)
+    {
+        const int ladders = c == 0 && g_cfg.ladders ? 1 : 0;
+        // the main area: of a few of its waypoints, the one with the most left to go to (not one the block shut in)
+        int best = 0;
+        for (int k = 0; k < 6; ++k)
+        {
+            const int n = g_nav.RandomInLargest(GetRandom(0.0f, 1.0f), ladders, c == 1);
+            const int count = n < 0 ? 0 : g_nav.ReachableCount(n, g_nav.NodeCount(), ladders, c == 1);
+            if (count > best)
+            {
+                best = count;
+                mainNode[c] = n;
+            }
+        }
+        g_nav.ReachingSet(std::vector<int>(1, mainNode[c]), ladders, c == 1, after[c][0]);
+        g_nav.ReachingSet(zone, ladders, c == 1, after[c][1]);
+    }
+    g_nav.Unblock(undo);
+    std::string cut;
+    for (int c = 0; c < 2; ++c)
+    {
+        const int ladders = c == 0 && g_cfg.ladders ? 1 : 0;
+        g_nav.ReachingSet(std::vector<int>(1, mainNode[c]), ladders, c == 1, before[c][0]);
+        g_nav.ReachingSet(zone, ladders, c == 1, before[c][1]);
+        for (int t = 0; t < 2; ++t)
+        {
+            int lost = 0;
+            for (size_t i = 0; i < starts.size(); ++i)
+                if (fromBefore[i] >= 0 && before[c][t][fromBefore[i]] && (fromAfter[i] < 0 || !after[c][t][fromAfter[i]]))
+                    ++lost;
+            if (lost)
+            {
+                char buf[96];
+                sprintf(buf, "%s%d starts from the %s (%s)", cut.empty() ? "" : ", ", lost, t ? "zone" : "main area", c ? "climbers" : "walkers");
+                cut += buf;
+            }
+        }
+    }
+    if (cut.empty())
+    {
+        *links = 0;
+        *waypoints = g_nav.BlockBox(mn, mx, links, 2);
+    }
+    return cut;
+}
+
+const Bot::NoWay::Pass* PassFind(const Bot& b, HOBJECT h, bool sightOnly)
+{
+    const LTFLOAT now = g_pLTServer->GetTime();
+    for (size_t i = 0; h && i < b.nw.pass.size(); ++i)
+        if (b.nw.pass[i].h.GetHOBJECT() == h && now < b.nw.pass[i].until && (b.nw.pass[i].sight || !sightOnly))
+            return &b.nw.pass[i];
+    return 0;
+}
+
+void PassForget(Bot& b, HOBJECT h)
+{
+    for (size_t i = 0; i < b.nw.pass.size();)
+        if (b.nw.pass[i].h.GetHOBJECT() == h)
+            b.nw.pass.erase(b.nw.pass.begin() + i);
+        else
+            ++i;
+}
+
+// (the target is dropped by NoWayUpkeep, after the goal's own update)
+void PassOver(Bot& b, HOBJECT h, bool sight, LTFLOAT now, const char* why)
+{
+    PassForget(b, h);
+    Bot::NoWay::Pass p;
+    p.h = h;
+    p.at = now;
+    p.until = now + kNoWayPass;
+    g_pLTServer->GetObjectPos(h, &p.pos);
+    p.sight = sight;
+    b.nw.pass.push_back(p);
+    b.nw.roamFrom = h;
+    b.nw.roamUntil = p.until;
+    b.nw.target = (HOBJECT)LTNULL;
+    b.nw.spot = -1;
+    if (g_passUntil < p.until)
+        g_passUntil = p.until;
+    Log("UNREACH %s passes over %s at %.0f %.0f %.0f (%s%s)", b.name.c_str(), ObjectLabel(h).c_str(), p.pos.x, p.pos.y, p.pos.z,
+        why, sight ? "" : ", unless seen again");
+}
+
+// how far the bot hurts from: its weapon's fire range; 0 with claws or a blade
+float ShotRange(const Bot& b, CAI* ai)
+{
+    if (b.species == BOT_ALIEN)
+        return 0.0f;
+    const AIWBM_AIWeapon* w = ai->GetIdealWeaponButesPtr();
+    if (!w || w->bMeleeWeapon)
+        w = ai->GetCurrentWeaponButesPtr();
+    if (!w || w->bMeleeWeapon)
+        return 0.0f;
+    return w->fMaxFireRange < kNoWayShotMax ? w->fMaxFireRange : kNoWayShotMax;
+}
+
+bool ShootsFromHere(CAI* ai, float range)
+{
+    const CAITarget& t = ai->GetTarget();
+    const CCharacter* tc = t.GetCharacterPtr();
+    if (range <= 0.0f || !tc || !t.IsPartiallyVisible())
+        return false;
+    const LTVector tp = CharPos(tc);
+    const LTVector eye = ai->GetPosition() + LTVector(0.0f, ai->GetDims().y * 0.6f, 0.0f);
+    return (tp - eye).Mag() < range && ClearLine(eye, tp);
+}
+
+// the path asked for goes to the bot's target
+bool NoWayAim(CAI* ai, const LTVector& dest)
+{
+    const CCharacter* tc = ai->GetTarget().GetCharacterPtr();
+    return tc && !tc->IsDead() && (CharPos(tc) - dest).MagSqr() < 160.0f * 160.0f;
+}
+
+// Heading for, or standing at, the place chosen for a target without a way: the path goes there. False: given up.
+bool NoWaySpot(Bot& b, CAI* ai, int a, LTFLOAT now, int* to, LTVector* dest)
+{
+    Bot::NoWay& n = b.nw;
+    const CCharacter* tc = ai->GetTarget().GetCharacterPtr();
+    if (PassFind(b, tc->m_hObject, false))
+        return false;   // (just passed over: NoWayUpkeep drops it after this update)
+    if (n.spot < 0)
+        return true;
+    if (n.spot >= g_nav.NodeCount() || n.target.GetHOBJECT() != tc->m_hObject ||
+        ((CharPos(tc) - n.targetAt).MagSqr() > 160.0f * 160.0f && now - n.spotPick >= kNoWayRetry))
+    {
+        n.spot = -1;   // another target, or it moved: a way may exist again
+        return true;
+    }
+    const float range = ShotRange(b, ai);
+    if (a == n.spot)
+    {
+        if (n.spotAt == 0.0f)
+            n.spotAt = now;
+        if (ShootsFromHere(ai, range))
+        {
+            n.spotAt = now;
+            n.spotUntil = now + kNoWaySpotTime;
+        }
+        else if (now - n.spotAt > kNoWaySpotStay)
+        {
+            PassOver(b, tc->m_hObject, range <= 0.0f, now, "nothing gained there");
+            return false;
+        }
+    }
+    if (now >= n.spotUntil)
+    {
+        PassOver(b, tc->m_hObject, range <= 0.0f, now, "place not reached");
+        return false;
+    }
+    const Vec3& p = g_nav.Node(n.spot).pos;
+    *to = n.spot;
+    *dest = LTVector(p.x, p.y + ai->GetDims().y, p.z);
+    return true;
+}
+
+// the nearest waypoint of the bot's area it can fight tp from (range: its weapon's; an Alien's pounce), -1 none
+int FightSpot(const Bot& b, CAI* ai, int a, int allowLadders, bool allowClimb, const LTVector& tp, float range)
+{
+    float maxR = range * 0.9f, minR = 128.0f;
+    if (b.species == BOT_ALIEN)
+    {
+        if (!BotMgr_PounceRule(ai) || !ai->GetButes() || !BotMgr_LungeTargetOK(tp))
+            return -1;
+        maxR = PounceReach(ai->GetButes()->m_fBasePounceSpeed) * 0.85f;
+    }
+    if (maxR <= minR)
+        return -1;
+    std::vector<int> order;
+    g_nav.ReachOrder(a, 8000, allowLadders, allowClimb, order);
+    std::vector<int> tested;
+    const float up = ai->GetDims().y * 1.6f;
+    for (size_t i = 0; i < order.size() && tested.size() < 32; ++i)
+    {
+        const Vec3& q = g_nav.Node(order[i]).pos;
+        const LTVector eye(q.x, q.y + up, q.z);
+        const float d = (tp - eye).Mag();
+        if (d < minR || d > maxR || g_nav.IsSwim(order[i]) || g_nav.Node(order[i]).lift >= 0 ||
+            !g_nav.SameArea(a, order[i], allowLadders, allowClimb))
+            continue;
+        bool close = false;
+        for (size_t k = 0; k < tested.size() && !close; ++k)
+            close = avp2bots::Dist(g_nav.Node(tested[k]).pos, q) < 96.0f;
+        if (close)
+            continue;
+        tested.push_back(order[i]);
+        if (ClearLine(eye, tp))
+            return order[i];
+    }
+    return -1;
+}
+
+// A search for the way to the bot's target has failed (not from an island). True: dealt with here (no PATHFAIL line).
+// none: not even with the links it avoids for now
+bool NoWayFailed(Bot& b, CAI* ai, int a, int allowLadders, bool allowClimb, LTFLOAT now, bool none)
+{
+    Bot::NoWay& n = b.nw;
+    const CCharacter* tc = ai->GetTarget().GetCharacterPtr();
+    const HOBJECT h = tc->m_hObject;
+    if (n.target.GetHOBJECT() != h || now - n.last > kNoWayGap)
+    {
+        n.target = h;
+        n.since = now;
+        n.spot = -1;
+    }
+    n.last = now;
+    const float range = ShotRange(b, ai);
+    // (bots.cfg nowayfast: a target that stands where nothing leads is no better after 3 s)
+    const bool stands = tc->GetMovement() && tc->GetMovement()->IsStandingOn();
+    if (now - n.since < (range > 0.0f && !(g_cfg.noWayFast && none && stands) ? kNoWayWait : kNoWayClaws))
+        return false;
+    const LTVector tp = CharPos(tc);
+    const LTFLOAT hurt = HurtAgo(b, h, now);
+    if (hurt >= 0.0f && hurt < 2.0f && (tp - ai->GetPosition()).Mag() < kNoWayReach)
+        return false;
+    if (ShootsFromHere(ai, range))
+    {
+        if (now - n.logAt >= 5.0f)
+        {
+            n.logAt = now;
+            Log("UNREACH %s holds and shoots at %s at %.0f %.0f %.0f", b.name.c_str(), ObjectLabel(h).c_str(), tp.x, tp.y, tp.z);
+        }
+        return true;
+    }
+    const int spot = b.stage == 0 ? FightSpot(b, ai, a, allowLadders, allowClimb, tp, range) : -1;
+    if (spot < 0)
+    {
+        PassOver(b, h, range <= 0.0f, now, range > 0.0f ? "no place to shoot from" : "no way");
+        return true;
+    }
+    n.spot = spot;
+    n.spotUntil = now + kNoWaySpotTime;
+    n.spotPick = now;
+    n.spotAt = 0.0f;
+    n.targetAt = tp;
+    const Vec3& p = g_nav.Node(spot).pos;
+    Log("UNREACH %s fights %s at %.0f %.0f %.0f from %.0f %.0f %.0f", b.name.c_str(), ObjectLabel(h).c_str(), tp.x, tp.y, tp.z,
+        p.x, p.y, p.z);
+    return true;
+}
+
+bool InAnyCabin(CAI* ai)
+{
+    for (int i = 0; i < (int)g_cabins.size(); ++i)
+        if (InCabin(i, ai->GetPosition(), ai->GetDims().y))
+            return true;
+    return false;
+}
+
+// the point past the nearest edge of what the bot stands on, with a floor of the graph below it
+bool OffEdge(const Bot& b, CAI* ai, unsigned* tried, LTVector* goal)
+{
+    const LTVector pos = ai->GetPosition();
+    const LTVector dims = ai->GetDims();
+    const float feet = pos.y - dims.y;
+    const LTVector low(0.0f, 30.0f - dims.y, 0.0f);   // over a step (25), under a lip that stops it
+    const float maxFall = b.species == BOT_ALIEN ? 4000.0f : b.species == BOT_PREDATOR ? 1024.0f : 480.0f;
+    float best = 1e9f;
+    int bestDir = -1;
+    for (int k = 0; k < 16; ++k)
+    {
+        if (*tried & (1u << k))
+            continue;
+        const float ang = (float)k * 3.14159265f / 8.0f;
+        const LTVector dir(cosf(ang), 0.0f, sinf(ang));
+        const LTVector side(-dir.z * (dims.x - 2.0f), 0.0f, dir.x * (dims.x - 2.0f));
+        for (float d = 32.0f; d <= 320.0f && d < best; d += 24.0f)
+        {
+            const LTVector q = pos + dir * (d + 32.0f);
+            if (!ClearLine(pos, q) || !ClearLine(pos + side, q + side) || !ClearLine(pos - side, q - side) ||
+                !ClearLine(pos + low, q + low) || !ClearLine(pos + side + low, q + side + low) || !ClearLine(pos - side + low, q - side + low))
+                break;
+            IntersectQuery iq;
+            IntersectInfo info;
+            iq.m_From = q;
+            iq.m_To = q - LTVector(0.0f, dims.y + maxFall, 0.0f);
+            iq.m_Flags = IGNORE_NONSOLID;
+            if (!g_pLTServer->IntersectSegment(&iq, &info))
+                break;   // deeper than it may fall
+            if (info.m_Point.y > feet - 40.0f)
+                continue;
+            const Vec3 land(info.m_Point.x, info.m_Point.y, info.m_Point.z);
+            const int n = g_nav.Nearest(land, false);
+            if (n >= 0 && avp2bots::DistXZ(g_nav.Node(n).pos, land) < 128.0f && fabsf(g_nav.Node(n).pos.y - land.y) < 64.0f)
+            {
+                best = d;
+                bestDir = k;
+                *goal = q;
+            }
+            break;
+        }
+    }
+    if (bestDir < 0)
+        return false;
+    *tried |= 1u << bestDir;
+    return true;
+}
+
+// bots.cfg offwall: every waypoint near the bot is behind a wall of the world. It landed where the graph has no floor (UMP3
+// dm_lobby: a ledge in an air shaft, 320 over its bottom; the nearest waypoint is in the passage behind the shaft's wall) and
+// pushed at that wall. A player steps off the ledge
+bool OffWalled(CAI* ai)
+{
+    if (!g_cfg.offWall || !g_navLoaded)
+        return false;
+    const LTVector& p = ai->GetPosition();
+    std::vector<int> close;
+    g_nav.NearestList(Vec3(p.x, p.y - ai->GetDims().y, p.z), 8, &close);
+    for (size_t i = 0; i < close.size(); ++i)
+    {
+        const Vec3& n = g_nav.Node(close[i]).pos;
+        if (avp2bots::DistXZ(n, Vec3(p.x, p.y, p.z)) < 48.0f || ClearLine(p, LTVector(n.x, n.y + 30.0f, n.z)) ||
+            ClearLine(p, LTVector(n.x, n.y + 80.0f, n.z)))
+            return false;
+    }
+    return !close.empty();
+}
+
+// every frame, before the bot's other movement upkeep
+void NoWayUpkeep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    Bot::NoWay& n = b.nw;
+    for (size_t i = 0; i < n.pass.size();)
+    {
+        Bot::NoWay::Pass& p = n.pass[i];
+        HOBJECT h = p.h.GetHOBJECT();
+        bool forget = !h || now >= p.until;
+        if (!forget && now - p.at > 2.0f)
+        {
+            // it stands elsewhere: there may be a way
+            LTVector at;
+            g_pLTServer->GetObjectPos(h, &at);
+            forget = (at - p.pos).MagSqr() > 160.0f * 160.0f;
+        }
+        const bool target = !forget && ai->HasTarget() && ai->GetTarget().GetObject().GetHOBJECT() == h;
+        if (target && !p.sight && ai->GetTarget().IsPartiallyVisible() && (!g_cfg.passFar || ShootsFromHere(ai, ShotRange(b, ai))))
+            forget = true;   // a shooter that sees it again shoots
+        else if (target)
+            ai->Target(LTNULL);
+        if (forget)
+            n.pass.erase(n.pass.begin() + i);
+        else
+            ++i;
+    }
+    if (!g_cfg.offEdge || b.stage != 0)
+        return;
+    const LTVector& pos = ai->GetPosition();
+    if (n.offUntil > 0.0f)
+    {
+        if (now < n.offUntil && pos.y > n.offPos.y - 40.0f)
+            return;
+        // down, or not: a path from here
+        n.offUntil = 0.0f;
+        n.offSince = now;
+        b.repathNow = b.fightRepath = true;
+        return;
+    }
+    if (n.offSince == 0.0f || (pos - n.offPos).MagSqr() > 32.0f * 32.0f)
+    {
+        if ((pos - n.offPos).MagSqr() > 200.0f * 200.0f)
+        {
+            n.offTried = 0;
+            n.offFails = 0;
+        }
+        n.offPos = pos;
+        n.offSince = now;
+        return;
+    }
+    if (now - n.offSince < kOffWait)
+        return;
+    n.offSince = now;   // looked at again in kOffWait
+    if (ai->IsNetted() || ai->IsStunned() || SurvivorPause() || BotMgr_EndPause() || !ai->GetMovement()->IsStandingOn() ||
+        (ai->GetMovementFlags() & CM_FLAG_WALLWALK) || ai->GetMovement()->GetMovementState() == CMS_CLIMBING || b.feeding ||
+        b.amb.state != AMB_NONE || now < b.survHoldUntil || (b.liftHoldAt > 0.0f && now - b.liftHoldAt < kOffWait) ||
+        (ai->HasTarget() && ShootsFromHere(ai, ShotRange(b, ai))))
+        return;
+    const float dimY = ai->GetDims().y;
+    const Vec3 feet(pos.x, pos.y - dimY, pos.z);
+    const int nearest = g_nav.Nearest(feet, false);
+    if (nearest < 0 || LiftUnder(feet, 0) >= 0 || InAnyCabin(ai) ||
+        (feet.y - g_nav.Node(nearest).pos.y < kOffAbove && !OffWalled(ai)))
+        return;
+    if (n.offFails >= 3 && g_cfg.trapOut && !TMMode() && !SurvivorMode())
+    {
+        n.trapOut = true;
+        return;
+    }
+    ++n.offFails;
+    LTVector goal;
+    if (!OffEdge(b, ai, &n.offTried, &goal))
+    {
+        Log("OFFEDGE %s at %.0f %.0f %.0f: no edge with a floor below (tried %X)", b.name.c_str(), pos.x, pos.y, pos.z, n.offTried);
+        n.offTried = 0;
+        n.offSince = now + 6.0f;
+        return;
+    }
+    n.offGoal = goal;
+    n.offUntil = now + kOffWalk;
+    b.repathNow = b.fightRepath = true;
+    Log("OFFEDGE %s at %.0f %.0f %.0f, %.0f above its waypoint: walks off to %.0f %.0f", b.name.c_str(), pos.x, pos.y, pos.z,
+        feet.y - g_nav.Node(nearest).pos.y, goal.x, goal.z);
+}
+
+// every status round (2 s): a bot in a part of the map that leads nowhere
+void NoWayTick(Bot& b, CAI* ai, LTFLOAT now)
+{
+    Bot::NoWay& n = b.nw;
+    // bots.cfg trapswim: an Alien in a basin only a ladder leads out of (UMP3 9thcmd_evac_aquaducts) swam about until it was
+    // reported stuck three times, 20 s and a dozen failed searches later
+    const bool swims = g_cfg.trapSwim && ai->GetMovement()->GetMovementState() == CMS_SWIMMING;
+    if (!g_cfg.trapOut || b.stage != 0 || ((TMMode() || SurvivorMode()) && !swims) || ai->IsDead() || !b.goalsSent)
+        return;
+    if ((!swims && (!ai->GetMovement()->IsStandingOn() || (ai->GetMovementFlags() & CM_FLAG_WALLWALK))) || ai->IsNetted() || BotMgr_EndPause())
+        return;
+    const LTVector& pos = ai->GetPosition();
+    const Vec3 feet(pos.x, pos.y - ai->GetDims().y, pos.z);
+    const int a = swims && BotMgr_AcidNode(ai) < 0 ? g_nav.Nearest(feet) : StartNode(ai);
+    if (a < 0 || LiftUnder(feet, 0) >= 0 || InAnyCabin(ai))
+        return;
+    // Off the graph who knows; but a ledge can be longer than that (dm_hanger, a lamp box under the walkway: a Marine that had stepped
+    // off the edge stood 167 from the only waypoint of it, for two minutes): the waypoint is seen, on the same floor
+    const Vec3 at = g_nav.Node(a).pos;
+    const float away = avp2bots::Dist(feet, at);
+    if (away > 160.0f && (away > 480.0f || fabsf(at.y - feet.y) > 32.0f ||
+                          !ClearLine(LTVector(feet.x, feet.y + 40.0f, feet.z), LTVector(at.x, at.y + 40.0f, at.z))))
+        return;
+    const bool alien = IsAlien(ai);
+    const int ladders = g_cfg.ladders && !alien ? 1 : 0;
+    const bool climb = alien && BotMgr_CanWallWalk(ai);
+    if (n.startNode < 0)
+        n.startNode = a;
+    bool main = true;
+    {
+        BotNavScope scope(&b, ai);
+        g_nav.SetLadderHeight(0.0f);   // (FindPath takes a low ladder when nothing else leads out)
+        if (swims)
+            g_nav.SetSwimRim(SwimRimMax(&b));
+        main = g_nav.ReachesMain(a, std::max(40, g_nav.PlaceCount() * 15 / 100), ladders, climb);
+        g_nav.SetSwimRim(1e9f);
+    }
+    const LTFLOAT wait = swims ? kTrapSwimWait : kTrapWait;
+    if (main || (n.okAt > 0.0f && now - n.okAt < wait) || (ai->HasTarget() && ai->GetTarget().IsPartiallyVisible()))
+    {
+        n.trapSince = 0.0f;
+        return;
+    }
+    if (n.trapSince == 0.0f)
+        n.trapSince = now;
+    if (now - n.trapSince < wait)
+        return;
+    // bots keep starting there: it is where the map is played
+    if (g_nav.SameArea(n.startNode, a, ladders, climb))
+        if (++g_trapStarts[g_nav.AreaKey(a, ladders, climb)] > 3)
+        {
+            n.trapSince = now + 1e6f;
+            return;
+        }
+    n.trapOut = true;
+}
+} // namespace
+
+// bots.cfg goalreach: whether it gets to that waypoint with its own height, width and links (BotNav::RandomAhead knows none of them)
+bool BotMgr_RoamReach(CAI* pAI, int to)
+{
+    Bot* b = g_cfg.goalReach && g_navLoaded && pAI ? FindBot(pAI->m_hObject) : 0;
+    if (!b)
+        return true;
+    std::vector<char> seen;
+    MeetReach(pAI, b, seen);
+    return to < 0 || to >= (int)seen.size() || seen[to] != 0;
+}
+
+// (hook volplayers, VolumeBrush::PhysicsUpdate) volumes with DamagePlayersOnly: stock DM_ALLEY's and DM_AIZIN's fences round the
+// map, UMP3 dm_lavafields' lava, glassdeath's ground 4900 under its glass. A player dies there, a bot walked about unhurt
+// until it was taken out of the match as off the waypoint graph
+bool BotMgr_VolumeHurts(HOBJECT hObj)
+{
+    return g_cfg.volumeHurt && BotMgr_IsBot(hObj);
+}
+
+// which of BotRoam's rules chose the place it goes to (the PATHFAIL line)
+void BotMgr_RoamRule(CAI* pAI, const char* rule)
+{
+    if (Bot* b = pAI ? FindBot(pAI->m_hObject) : 0)
+        b->roamRule = rule;
+}
+
+const int kSmallPlace = 60;   // waypoints (my choice)
+int g_roamOuts = 0;   // BODYSTAT line
+int BotMgr_AcidNode(CAI* pAI)
+{
+    if (!g_navLoaded || !g_nav.HasAcid() || !pAI || !pAI->GetMovement()->IsInLiquidContainer(CM_CONTAINER_LOWER))
+        return -1;
+    const LTVector& p = pAI->GetPosition();
+    // (not one on the other side of a wall that stands in the pool: a Marine swam against sniperzone 2's for 11 s)
+    const Vec3 feet(p.x, p.y - pAI->GetDims().y, p.z);
+    const int nearest = g_nav.AcidAt(feet);
+    std::vector<int> behind;
+    for (int n = nearest; n >= 0 && behind.size() < 6; n = g_nav.AcidAt(feet, &behind))
+    {
+        const Vec3& q = g_nav.Node(n).pos;
+        if (!RayHit(p, LTVector(q.x, p.y, q.z), pAI->m_hObject, 0))
+            return n;
+        behind.push_back(n);
+    }
+    return nearest;
+}
+
+int BotMgr_AcidExit(CAI* pAI)
+{
+    const int from = BotMgr_AcidNode(pAI);
+    if (from < 0)
+        return -1;
+    const Bot* b = FindBot(pAI->m_hObject);
+    BotNavScope scope(b, pAI);
+    g_nav.SetSwimRim(SwimRimMax(b));
+    const bool alien = IsAlien(pAI);
+    const int out = g_nav.AcidExit(from, alien ? 0 : -1, alien && BotMgr_CanWallWalk(pAI));
+    g_nav.SetSwimRim(1e9f);
+    return out;
+}
+
+int BotMgr_RoamPick(CAI* pAI, int from, int allowLadders, bool allowClimb)
+{
+    if (!g_cfg.roamCheck || !pAI)
+        return g_nav.RandomReachable(from, GetRandom(0.0f, 1.0f), allowLadders, allowClimb);
+    const Bot* b = FindBot(pAI->m_hObject);
+    BotNavScope scope(b, pAI);
+    std::vector<std::pair<int, int> > avoid = g_barredLinks;
+    ShutSides(avoid);
+    if (b)
+        avoid.insert(avoid.end(), b->avoidLinks.begin(), b->avoidLinks.end());
+    g_nav.SetAvoid(avoid.empty() ? 0 : &avoid);
+    // passing over an enemy: a place out of its sight, of six drawn
+    HOBJECT hFoe = b && g_pLTServer->GetTime() < b->nw.roamUntil ? b->nw.roamFrom.GetHOBJECT() : LTNULL;
+    LTVector foe(0.0f, 0.0f, 0.0f);
+    if (hFoe)
+        g_pLTServer->GetObjectPos(hFoe, &foe);
+    std::vector<char> seen;
+    // from a start area with a way out only (UMP3 toxic feud: the Marines' decks, 1400 waypoints, over a chute): out of it,
+    // or the teams never meet
+    const int play = g_cfg.leaveStart && b && !hFoe ? g_nav.PlayNode() : -1;
+    if (play >= 0 && from >= 0 && !g_nav.SameArea(from, play, allowLadders, allowClimb) &&
+        g_nav.ReachSet(from, play, allowLadders, allowClimb, seen))
+    {
+        g_nav.ReachSet(play, -1, allowLadders, allowClimb, seen);
+        const int k = g_nav.RandomIn(play, GetRandom(0.0f, 1.0f), allowLadders, allowClimb, seen);
+        return k >= 0 ? k : play;
+    }
+    // bots.cfg roamout: the places to roam to are those joined by ways that go both ways. From a small one left by drops
+    // BotRoam goes to the main area, but it knows no high drops: a Predator without a target walked about its start room of 13
+    // waypoints for the whole match (UMP3 =sc=nest): on to a large part it gets to from there
+    if (g_cfg.roamOut && b && !hFoe && from >= 0)
+    {
+        const int size = g_nav.ComponentSize(from, allowLadders, allowClimb);
+        if (size < kSmallPlace)
+        {
+            g_nav.ReachSet(from, -1, allowLadders, allowClimb, seen);
+            std::vector<int> in;
+            for (size_t i = 0; i < seen.size(); ++i)
+                if (seen[i] && !g_nav.SameArea(from, (int)i, allowLadders, allowClimb))
+                    in.push_back((int)i);
+            if ((int)in.size() >= 3 * size)
+            {
+                int part = -1, most = size;
+                for (int i = 0; i < 6; ++i)
+                {
+                    const int k = in[GetRandom(0, (int)in.size() - 1)], n = g_nav.ComponentSize(k, allowLadders, allowClimb);
+                    if (n > most)
+                    {
+                        part = k;
+                        most = n;
+                    }
+                }
+                const int k = part >= 0 ? g_nav.RandomIn(part, GetRandom(0.0f, 1.0f), allowLadders, allowClimb, seen) : -1;
+                if (k >= 0)
+                {
+                    ++g_roamOuts;
+                    if (g_cfg.debug)
+                        Log("ROAMOUT %s from %d (%d waypoints) to %d (%d)", b->name.c_str(), from, size, k, most);
+                    return k;
+                }
+            }
+        }
+    }
+    bool all = false;   // 'seen' holds everything the bot gets to
+    int to = -1;
+    for (int i = 0; i < (hFoe ? 6 : 1); ++i)
+    {
+        int k = g_nav.RandomReachable(from, GetRandom(0.0f, 1.0f), allowLadders, allowClimb);
+        if (k < 0)
+            break;
+        if (!all && !(i > 0 && seen[k]))
+            all = !g_nav.ReachSet(from, k, allowLadders, allowClimb, seen);
+        if (all && !seen[k] && BotMgr_AgentWidth(pAI) > 0.0f)
+        {
+            // behind a passage narrower than an Alien, most of the map is out: with it, as BotMgr_FindPath's second search
+            std::vector<char> slim;
+            g_nav.SetAgentWidth(0.0f);
+            g_nav.ReachSet(from, -1, allowLadders, allowClimb, slim);
+            g_nav.SetAgentWidth(BotMgr_AgentWidth(pAI));
+            if (std::count(slim.begin(), slim.end(), (char)1) >= 4 * std::count(seen.begin(), seen.end(), (char)1))
+                seen.swap(slim);
+        }
+        if (all && !seen[k])
+            k = g_nav.RandomIn(from, GetRandom(0.0f, 1.0f), allowLadders, allowClimb, seen);
+        if (k < 0)
+            break;
+        to = k;
+        const Vec3& p = g_nav.Node(k).pos;
+        if (hFoe && !ClearLine(foe, LTVector(p.x, p.y + 60.0f, p.z)))
+            break;
+    }
+    return to;
+}
+
 // Would the bot turn on hNew, which has just hurt it (bots.cfg hurtswitch)? The reason, or 0 when it keeps its target;
 // the HURTKEEP debug line only when 'log' (each hit is decided once, by BotMgr_HurtTarget).
 const char* HurtWhy(Bot* b, CAI* pAI, HOBJECT hNew, bool log)
@@ -10018,6 +15302,14 @@ const char* HurtWhy(Bot* b, CAI* pAI, HOBJECT hNew, bool log)
             Log("HURTKEEP %s <- %s (%s) ago=%.1f", b->name.c_str(), ObjectLabel(hNew).c_str(),
                 !foe ? "no character" : foe->IsDead() ? "dead" : !g_pCharacterMgr->AreEnemies(*pAI, *foe) ? "not an enemy" : "stale", ago);
         return 0;
+    }
+    // shot at by an enemy it passes over: to cover (it roams out of that one's sight), not back under it; one within
+    // reach is fought
+    if (PassFind(*b, hNew, true))
+    {
+        if ((CharPos(foe) - pAI->GetPosition()).Mag() > kNoWayReach)
+            return 0;
+        PassForget(*b, hNew);
     }
     if (!hTarget)
         return "no target";
@@ -10069,11 +15361,22 @@ HOBJECT BotMgr_HurtTarget(CAI* pAI, LTVector* pPos)
 // between actions, and a move or a burst cannot be interrupted: a bot ran on, or fired its burst at a far target, while
 // an enemy clawed it from behind (players: "here he ignored my attack"; a Corporate pounced on and clawed to death
 // while it fired at a target 2500 units away it could not even see). A hit it would turn for ends that action at once.
+// The same for a bot that found its way shut (LeaveStuckLink, FellBelow; dropclear): a move ends only with its animation's
+// loop, and a Marine who walks with a heavy weapon went on pushing for up to 6.4 s after the new path was asked for.
 bool BotMgr_HurtBreak(CAI* pAI)
 {
-    if (!g_cfg.hurtSwitch || !g_cfg.hurtBreak || g_bots.empty())
+    if (g_bots.empty())
         return false;
     Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
+    if (b && b->moveBreak > 0.0f)
+    {
+        const bool in = g_pLTServer->GetTime() < b->moveBreak;
+        b->moveBreak = 0.0f;
+        if (in && g_cfg.dropClear && dynamic_cast<const AIActionMoveTo*>(pAI->GetCurrentAction()))
+            return true;
+    }
+    if (!g_cfg.hurtSwitch || !g_cfg.hurtBreak)
+        return false;
     const HOBJECT hNew = b ? b->hurtNew.GetHOBJECT() : LTNULL;
     if (!hNew || !HurtWhy(b, pAI, hNew, false))
         return false;
@@ -10088,7 +15391,35 @@ bool BotMgr_HurtBreak(CAI* pAI)
 // starts on it with its usual reaction time.
 bool BotMgr_SpawnWatch(HOBJECT hAI, HOBJECT hChar)
 {
+    // (nor for one of the map's own characters that the bots cannot hurt: MapNpc)
+    if (hChar && !IsPlayer(hChar) && MapNpcIgnored(hChar) && BotMgr_IsBot(hAI))
+        return true;
+    // (nor for one it passes over for lack of any way to it or to a place to shoot at it from: bots.cfg unreach)
+    if (hChar && g_passUntil > 0.0f && g_pLTServer->GetTime() < g_passUntil)
+        if (const Bot* pb = FindBot(hAI))
+            if (PassFind(*pb, hChar, true))
+                return true;
     return g_cfg.spawnWatch && hChar && SpawnProtected(hChar) && BotMgr_IsBot(hAI);
+}
+
+bool BotMgr_CurrentOnce(HOBJECT hChar, LTFLOAT fTime)
+{
+    if (!BotMgr_IsBot(hChar))
+        return true;
+    // on its feet on its way through a strong wind it leans against it, as a player steers against it: MoveTo's line holds it
+    // anyway, but between two of its steps the wind had it over the edge (UMP3 toxic feud's bridge: 8 of 21 Marines)
+    if (Bot* wb = g_cfg.windGo ? FindBot(hChar) : 0)
+        if (CAI* ai = wb->alive ? BotAI(*wb) : LTNULL)
+        {
+            const CharacterMovementState s = ai->GetMovement()->GetMovementState();
+            if (!ai->IsDead() && !ai->HasTarget() && (s == CMS_IDLE || s == CMS_WALKING || s == CMS_RUNNING) && StrongWind(ai))
+                return false;
+        }
+    std::map<HOBJECT, LTFLOAT>::iterator it = g_currentAt.find(hChar);
+    if (it != g_currentAt.end() && it->second == fTime)
+        return false;
+    g_currentAt[hChar] = fTime;
+    return true;
 }
 
 // What a splash shot's straight line meets first: world geometry, world models (doors, crates), solid props (model
@@ -10258,7 +15589,9 @@ bool BotMgr_AimError(HOBJECT hShooter, HOBJECT hTarget, const LTVector& vFirePos
     // CCharacterFX::UpdateNapalmFX); my choice of factor (bots.cfg burnaim). A locked Smart Gun aims itself.
     if (miss > 0.0f && g_cfg.burnAim > 1.0f && Burning(hShooter))
         miss *= g_cfg.burnAim;
-    if (miss <= 0.0f)
+    const bool lockedOn = tracking && miss <= 0.0f;
+    const float extra = lockedOn ? 0.0f : ExtraAimDegrees(hShooter, hTarget, vFirePos);
+    if (miss <= 0.0f && extra <= 0.0f)
     {
         // the lock follows the target: aim at where it is now (the AI's aim point is a few frames old,
         // 50 units behind a running Alien), at the chest
@@ -10282,7 +15615,13 @@ bool BotMgr_AimError(HOBJECT hShooter, HOBJECT hTarget, const LTVector& vFirePos
     const float dist = (tpos - vFirePos).Mag();
     if (dist < 1.0f)
         return true;
-    const float radius = dist * tanf(4.0f * miss * 3.14159f / 180.0f) + 0.2f * miss * tvel.Mag();
+    float radius = dist * tanf(4.0f * miss * 3.14159f / 180.0f) + 0.2f * miss * tvel.Mag();
+    if (extra > 0.0f)
+    {
+        // independent errors: the larger one decides (a poor shot is hardly worse, a perfect one no longer perfect)
+        const float re = dist * tanf(extra * 3.14159f / 180.0f);
+        radius = sqrtf(radius * radius + re * re);
+    }
     const float angle = atanf(radius / dist);
 
     // drift: an Ornstein-Uhlenbeck walk with a 0.35 s memory and a standard deviation of 1
@@ -10314,6 +15653,45 @@ bool BotMgr_AimError(HOBJECT hShooter, HOBJECT hTarget, const LTVector& vFirePos
     return true;
 }
 
+// bots.cfg cloakcost (hook 'cloakcost'): the energy to switch the cloak on, for players and bots alike. Whole units, as
+// the game takes them. Before a map has loaded bots.cfg: the game's.
+LTFLOAT BotMgr_CloakCost(LTFLOAT fStock)
+{
+    if (!g_cfgLoaded || g_cfg.cloakCost == 1.0f)
+        return fStock;
+    return (LTFLOAT)floor(fStock * g_cfg.cloakCost + 0.5f);
+}
+
+// bots.cfg discspeedfree (hook 'discfree'): the speed factor of a disc thrown without a lock, a player's or a bot's.
+LTFLOAT BotMgr_DiscSpeedFree()
+{
+    return g_cfgLoaded && g_cfg.discSpeedFree > 0.0f ? g_cfg.discSpeedFree : 1.0f;
+}
+
+// The same factor for the lead of a bot's throw (hook 'disclead'): 1 when its disc will lock (as BotMgr_FireCommit).
+LTFLOAT BotMgr_DiscLeadSpeed(HOBJECT hAI)
+{
+    const LTFLOAT f = BotMgr_DiscSpeedFree();
+    if (f == 1.0f)
+        return 1.0f;
+    Bot* b = FindBot(hAI);
+    CAI* ai = b ? BotAI(*b) : 0;
+    if (!ai || !g_cfg.predLock || !ai->HasTarget())
+        return 1.0f;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if (b->vision == 0 || now < b->visionPressAt + kVisionTransition
+        || (g_pLTServer->GetObjectUserFlags(hAI) & USRFLG_CHAR_EMPEFFECT))
+        return f;
+    LTVector tp;
+    g_pLTServer->GetObjectPos(ai->GetTarget().GetObject(), &tp);
+    LTVector dir = tp - ai->GetAimFromPosition();
+    if (dir.MagSqr() < 1.0f)
+        return 1.0f;
+    dir.Norm();
+    std::string why;
+    return AutoTarget(ai, ai->GetTarget().GetObject(), dir, b->vision, why) ? 1.0f : f;
+}
+
 LTFLOAT BotMgr_DamageScale()
 {
     return g_cfg.damageScale;
@@ -10337,7 +15715,7 @@ const LTFLOAT kBurstSightGrace = 0.3f;   // a person's reaction time (my choice)
 
 bool BotMgr_BurstSighted(HOBJECT hAI)
 {
-    if (!g_cfg.burstSight || g_bots.empty())
+    if ((!g_cfg.burstSight && g_cfg.fireReact <= 0.0f) || g_bots.empty())
         return true;
     Bot* b = FindBot(hAI);
     CAI* ai = b ? BotAI(*b) : 0;
@@ -10346,7 +15724,9 @@ bool BotMgr_BurstSighted(HOBJECT hAI)
     const LTFLOAT now = g_pLTServer->GetTime();
     if (ai->GetTarget().IsPartiallyVisible() || ai->GetTarget().IsFullyVisible())
         b->burstSeenAt = now;
-    if (now - b->burstSeenAt < kBurstSightGrace)
+    if (!ReactReady(*b, ai, now, false, kFireStart))
+        return false;   // the target changed in the middle of the burst (bots.cfg firereact): let go, turn, then fire
+    if (!g_cfg.burstSight || now - b->burstSeenAt < kBurstSightGrace)
         return true;
     if (g_cfg.debug)
     {
@@ -10355,6 +15735,39 @@ bool BotMgr_BurstSighted(HOBJECT hAI)
             ObjectLabel(ai->GetTarget().GetObject()).c_str(), now - b->burstSeenAt);
     }
     return false;
+}
+
+// bots.cfg meleestale (hook botmeleestale): the same for claws, spear and blades. The action ends when its animation ends; with its
+// target dead or gone in the middle of it, it did nothing else, and one that had begun in a jump or a stun played the fall or the
+// stun for good (UMP3, debug runs of 170 matches: 21 Predators in 20 maps stood 4 to 18 s; nothing reported them).
+const LTFLOAT kMeleeStale = 0.8f;   // my choice: a strike takes about that long
+bool BotMgr_MeleeStale(CAI* pAI)
+{
+    Bot* b = g_cfg.meleeStale && pAI && !g_bots.empty() ? FindBot(pAI->m_hObject) : 0;
+    if (!b)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if (pAI->GetTarget().IsValid())
+    {
+        b->meleeNoTarget = 0.0f;
+        return false;
+    }
+    if (b->meleeNoTarget <= 0.0f || b->meleeNoTarget > now || now - b->meleeNoTarget > 5.0f)
+    {
+        b->meleeNoTarget = now;
+        return false;
+    }
+    if (now - b->meleeNoTarget < kMeleeStale)
+        return false;
+    ++g_meleeStales;
+    if (g_cfg.debug)
+    {
+        CharacterAnimation* an = pAI->GetAnimation();
+        const char* a = an ? an->GetLayerReference(ANIMSTYLELAYER_ACTION) : LTNULL;
+        Log("MELEESTALE %s no target for %.1f s (animation %s)", b->name.c_str(), now - b->meleeNoTarget, a ? a : "-");
+    }
+    b->meleeNoTarget = 0.0f;
+    return true;
 }
 
 bool BotMgr_FireStale(HOBJECT hAI)
@@ -10458,6 +15871,104 @@ HOBJECT BotMgr_BotObject(int i)
     return g_bots[i].hObj.GetHOBJECT();
 }
 
+// a ladder's volume at this point or within r of it
+bool LadderNear(const LTVector& p, float r)
+{
+    for (int k = 0; k <= 16; ++k)
+    {
+        const float a = (float)k * 3.14159265f / 4.0f, d = k < 8 ? r : 0.5f * r;
+        LTVector q = k == 16 ? p : p + LTVector(cosf(a) * d, 0.0f, sinf(a) * d);
+        HOBJECT hs[16];
+        const uint32 n = g_pLTServer->GetPointContainers(&q, hs, 16);
+        for (uint32 i = 0; i < n && i < 16; ++i)
+        {
+            uint16 code = 0;
+            if (hs[i] && g_pLTServer->GetContainerCode(hs[i], &code) && (ContainerCode)code == CC_LADDER)
+                return true;
+        }
+    }
+    return false;
+}
+
+// Hook 'ladderslant'. (bots.cfg ladderupright: a ladder that is only far from where one steps off, not a leaning one: a bot
+// that hung on it is told so (LadderHangs), and from then on it is climbed upright, as every other. dm_lavafields: the
+// ladder's top 150 units beside the exit: the bot rose under the exit's own floor.)
+bool BotMgr_LadderSlant(CAI* pAI, const LTVector& vLadder, const LTVector& vExit)
+{
+    if (!g_cfg.ladderSlant)
+        return false;
+    if (g_cfg.ladderUpright)
+        for (size_t i = 0; i < g_upright.size(); ++i)
+            if ((g_upright[i] - vExit).MagSqr() < 32.0f * 32.0f)
+                return false;
+    // bots.cfg slantbox: known without hanging first (UMP3 underground_2 1560 531 1304: a Marine rose in the air 90 beside the ladder,
+    // up to the exit's floor, and hung there to the match's end): the ladder still stands over its foot at the exit's height and is not at the exit
+    if (g_cfg.slantBox)
+    {
+        const float y = vExit.y - 40.0f;   // a body's knees at the exit: some ladders end at its middle
+        if (LadderNear(LTVector(vLadder.x, y, vLadder.z), 20.0f) && !LadderNear(LTVector(vExit.x, y, vExit.z), 48.0f))
+            return false;
+    }
+    if (Bot* b = pAI && !g_bots.empty() ? FindBot(pAI->m_hObject) : 0)
+    {
+        const float dx = vExit.x - vLadder.x, dz = vExit.z - vLadder.z;
+        b->slantExit = vExit;
+        // (bots.cfg ladderturn: the hook takes a ladder for a leaning one by the place the bot starts from too: [dnd] devastaion
+        // 4768 -3328 -2767, the step beside it 124 away and the exit 88: the bot rose under the exit's deck for good)
+        const LTVector& p = pAI->GetPosition();
+        const float mx = p.x - vLadder.x, mz = p.z - vLadder.z;
+        b->slantFar = (dx * dx + dz * dz > 110.0f * 110.0f || (g_cfg.ladderTurn && mx * mx + mz * mz > 110.0f * 110.0f)) && vExit.y > p.y;
+        b->slantAt = g_pLTServer->GetTime();
+    }
+    return true;
+}
+
+// Hook 'ladderepsilon': how far from the exit's height a bot may leave a ladder. 12 units; less under a low top, where a
+// body 12 too high hangs under the lintel for good (dm_bw.alley+4years -3884 -1799 1478: a 120-high opening, a 112-high
+// Predator).
+float BotMgr_LadderEps(CAI* ai, const LTVector& vExit)
+{
+    const float dimY = ai->GetMovement()->GetDimsSetting(CM_DIMS_DEFAULT).y;
+    IntersectQuery q;
+    IntersectInfo info;
+    q.m_From = LTVector(vExit.x, vExit.y - dimY + 24.0f, vExit.z);
+    q.m_To = LTVector(vExit.x, vExit.y + dimY + 14.0f, vExit.z);
+    q.m_Flags = IGNORE_NONSOLID;   // the world only
+    q.m_FilterFn = NULL;
+    if (!g_pLTServer->IntersectSegment(&q, &info))
+        return 12.0f;
+    const float room = info.m_Point.y - (vExit.y + dimY) - 1.0f;
+    return room < 1.0f ? 1.0f : room > 12.0f ? 12.0f : room;
+}
+
+bool BotMgr_MayTouchTrigger(HOBJECT hTrigger, HOBJECT hBot)
+{
+    if (!g_navLoaded || !BotMgr_IsBot(hBot))
+        return false;
+    char name[128] = "";
+    g_pLTServer->GetObjectName(hTrigger, name, sizeof(name));
+    if (TaskTouch(hTrigger, hBot))
+        return true;   // a step of the way to the evac zone (bots.cfg evactask)
+    if (!g_nav.IsTouchTrigger(name))
+        return false;
+    LTVector tp, td, p;
+    g_pLTServer->GetObjectPos(hTrigger, &tp);
+    g_pLTServer->GetObjectDims(hTrigger, &td);
+    g_pLTServer->GetObjectPos(hBot, &p);
+    TeleportedBot t;
+    if (g_nav.TeleportEnd(Vec3(tp.x, tp.y, tp.z), td.Mag() + 128.0f, &t.end))
+    {
+        for (size_t i = 0; i < g_teleported.size(); ++i)
+            if (g_teleported[i].hBot.GetHOBJECT() == hBot)
+                return true;
+        t.hBot = LTSmartLink(hBot);
+        t.from = p;
+        t.at = g_pLTServer->GetTime();
+        g_teleported.push_back(t);
+    }
+    return true;
+}
+
 bool BotMgr_IsBot(HOBJECT hObj)
 {
     if (!hObj)
@@ -10482,6 +15993,10 @@ LTFLOAT BotMgr_TrackerBid(CAI* pAI, LTVector* pBlip)
     // not on a ladder, in a jump or a fall: only from the ground
     const CharacterMovementState s = pAI->GetMovement()->GetMovementState();
     if (s != CMS_IDLE && s != CMS_WALKING && s != CMS_RUNNING)
+        return 0.0f;
+    // not in a strong wind: who stands still there is blown off (UMP3 toxic feud's bridge over the wind tunnel, 15000 a
+    // second towards the electric fan: half of the Marines ended there)
+    if (g_cfg.windGo && StrongWind(pAI))
         return 0.0f;
     if (pBlip)
         *pBlip = b->trackPos;
@@ -10581,11 +16096,17 @@ void BotMgr_HeardShot(CCharacter* pShooter, const CharFireInfo& info)
     const BARREL* br = g_pWeaponMgr ? g_pWeaponMgr->GetBarrel(info.nBarrelId) : 0;
     const float radius = br ? br->fFireSoundRadius : 0.0f;
     const LTFLOAT now = g_pLTServer->GetTime();
+    // a pounce to get on faster is a claw strike too, and drew the mates in earshot off their way (pitchblack: a Drone at the
+    // way out turned back into its start hall)
+    const CAI* shooterAI = g_cfg.mateNoise && FindBot(pShooter->m_hObject) ? dynamic_cast<CAI*>(pShooter) : LTNULL;
+    const bool atNothing = shooterAI && !shooterAI->HasTarget();
     for (size_t i = 0; i < g_bots.size(); ++i)
     {
         Bot& b = g_bots[i];
         CAI* ai = b.alive ? BotAI(b) : LTNULL;
         if (!ai || ai == pShooter || ai->IsDead())
+            continue;
+        if (atNothing && g_pCharacterMgr->GetRelationship(*ai, *pShooter) == CCharacterMgr::Friend)
             continue;
         ai->GetSenseMgr().WeaponFire(info, pShooter);
         if (radius <= 0.0f || b.stage != 0 || ai->HasTarget() || now < b.shotNext)
@@ -10667,6 +16188,8 @@ void BotMgr_HeardImpact(CCharacter* pShooter, const CharImpactInfo& info)
     }
 }
 
+int g_goalCut = 0;   // bots.cfg goalreach: gunfights not gone to
+
 bool BotMgr_ShotDest(CAI* pAI, LTVector* pDest)
 {
     Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
@@ -10674,6 +16197,401 @@ bool BotMgr_ShotDest(CAI* pAI, LTVector* pDest)
         return false;
     *pDest = b->shotDest;
     b->shotUntil = 0.0f;
+    if (g_cfg.goalReach && g_navLoaded)
+    {
+        // not to a fight on a roof or a part of the map it has no way to
+        std::vector<char> seen;
+        MeetReach(pAI, b, seen);
+        if (!GoalSeen(seen, Vec3(pDest->x, pDest->y - pAI->GetDims().y, pDest->z)))
+        {
+            ++g_goalCut;
+            if (g_cfg.debug)
+                Log("SHOTCUT %s: no way to the fight at %.0f %.0f %.0f", b->name.c_str(), pDest->x, pDest->y, pDest->z);
+            return false;
+        }
+    }
+    return true;
+}
+
+// bots.cfg meet, meetspan, meetspawn. Roaming bots went to a place picked evenly over the whole map, and a dead one came
+// back at the start point farthest from everybody (the game's rule for players): right on an ordinary map, where two
+// trips cross within seconds; on a large one (UMP3 dm_island, dm_castaway: characters spread evenly stand 1800 to 2400
+// units apart, stock maps at most 1410 but dm_drydock) half the fights went missing. Players there go to where the others are: they
+// hear shots, know the places people run through, look for each other. On such a map (MeetSparse) meet of a bot's trips
+// lead to the surroundings of an enemy instead, 300 to 1000 units from where it is at that moment: near ones, players
+// and those who have just fired first, with a random share, and the more bots are already on their way to one the less
+// it draws others. The bot knows no more than that place: it has to see or hear the enemy itself. It chooses again when
+// nobody is left about there, or another enemy has come much nearer.
+namespace {
+const float kMeetNear = 300.0f, kMeetFar = 1000.0f;    // how far from the enemy's place the trip ends (my choices)
+const float kMeetLoud = 0.7f, kMeetHuman = 0.6f;       // one who fired in the last 10 s, a player: as if nearer by this
+                                                       // (squared for a player no bot is going to)
+const float kMeetCrowd = 0.7f;                         // ... and farther by this for each bot already going there
+const float kMeetGone = 2500.0f;                       // nobody within this of the place any more: choose again
+const float kMeetNearer = 0.4f;                        // ... or an enemy is this much nearer than the place
+float g_meetSpread = 0.0f;                             // MeetStart
+int g_meetTrips = 0, g_meetStale = 0;                  // since the map's start (AMBSTAT line)
+
+float MeetDist(const LTVector& a, const LTVector& b)
+{
+    // a floor up or down is further than it looks: a height counts three times
+    const float dx = a.x - b.x, dy = 3.0f * (a.y - b.y), dz = a.z - b.z;
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+bool MeetSparse()
+{
+    const int gt = GameTypeNow();
+    return g_cfg.meet > 0.0f && g_navLoaded && g_meetSpread >= g_cfg.meetSpan && (gt == MP_DM || gt == MP_TEAMDM);
+}
+
+// bots.cfg meetquiet: in Hunt a map can be ordinary by its size and still fall apart in two (UMP3 dm_bw.lead infection: halves
+// joined by two tunnels): the last hunters roamed one half and the prey the other, and nobody met for up to 251 s. Players
+// who see that nothing happens go and look on the other side. Once nobody has died for this long, trips go as on a sparse map
+// until somebody does. In Survivor only the mutants do that: the survivors hold their place.
+LTFLOAT g_meetDeathAt = 0.0f;
+bool g_meetQuietSaid = false;
+
+bool MeetQuiet(CAI* pAI)
+{
+    const bool hunt = HuntMode();
+    if (g_cfg.meet <= 0.0f || g_cfg.meetQuiet <= 0.0f || !g_navLoaded || (!hunt && !SurvivorMode()) ||
+        (!hunt && SpeciesOf(pAI) == SurvivorRace(false)))
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if (now < g_meetDeathAt)
+        g_meetDeathAt = now;   // (the clock starts again with every world)
+    if (now - g_meetDeathAt < g_cfg.meetQuiet)
+        return false;
+    if (!g_meetQuietSaid)
+        Log("MEETQUIET nobody died for %.0f s: trips go where enemies are about", now - g_meetDeathAt);
+    g_meetQuietSaid = true;
+    return true;
+}
+
+// bots.cfg meetcalm: the straight distance between characters does not tell how seldom they meet (dm_bw.alley+4years, 1374
+// apart, corridors: 17 s from the start to the first enemy, 20 % of the time with one; dm_compound, 1338, open: 5.5 s and
+// 61 %). So on every map the bot itself: alone for that long, it goes where the others are, as on a sparse map.
+bool MeetLonely(const Bot& b, LTFLOAT now)
+{
+    const int gt = GameTypeNow();
+    return g_cfg.meet > 0.0f && g_cfg.meetCalm > 0.0f && g_navLoaded && (gt == MP_DM || gt == MP_TEAMDM) && b.stage == 0 &&
+           b.meetCalmFrom > 0.0f && now - b.meetCalmFrom >= g_cfg.meetCalm;
+}
+
+// a player who plays (not a dead one, nor a spectator: those are not solid), or the test aid's stand-in for one
+bool MeetHuman(const CCharacter* c)
+{
+    if (IsPlayer(c->m_hObject))
+        return true;
+    return g_cfg.meetDummy && !g_bots.empty() && g_bots[0].alive && g_bots[0].hObj.GetHOBJECT() == c->m_hObject;
+}
+
+bool MeetCounts(const CCharacter* c)   // (not the single-player characters some maps hold)
+{
+    return c && !c->IsDead() && (g_pLTServer->GetObjectFlags(c->m_hObject) & FLAG_SOLID) &&
+           (IsPlayer(c->m_hObject) || FindBot(c->m_hObject));
+}
+
+// the bots on their way to where c is about
+int MeetHeads(const CCharacter* c)
+{
+    int n = 0;
+    for (size_t i = 0; i < g_bots.size(); ++i)
+        n += g_bots[i].alive && g_bots[i].meetOf == c->m_hObject;
+    return n;
+}
+
+// How good a start point is whose nearest character stands d away: past meetspawn all are good, the nearer ones rather;
+// a bot rather comes back in the surroundings of a player who has nobody near
+float MeetStartDist(const LTVector& vPos, float d)
+{
+    if (g_bots.empty() || g_cfg.meetSpawn <= 0.0f || d <= g_cfg.meetSpawn || d >= 90000.0f || !MeetSparse())
+        return d;
+    float good = 1000.0f * g_cfg.meetSpawn / d * GetRandom(0.5f, 1.0f);
+    if (g_spawningSpecies >= 0)
+        for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters(); ++it)
+        {
+            if (!*it || !MeetHuman(*it) || !MeetCounts(*it) || (CharPos(*it) - vPos).Mag() > 2.0f * g_cfg.meetSpawn)
+                continue;
+            bool alone = true;
+            for (CCharacterMgr::CharacterIterator o = g_pCharacterMgr->BeginCharacters(); alone && o != g_pCharacterMgr->EndCharacters(); ++o)
+                alone = *o == *it || !MeetCounts(*o) || (CharPos(*o) - CharPos(*it)).Mag() > g_cfg.meetSpawn;
+            if (alone)
+                good += 500.0f;
+        }
+    return g_cfg.meetSpawn + good;
+}
+} // namespace
+
+namespace {
+// The median distance from one character to the next when 'n' are spread evenly over the waypoints
+float MeetSpreadOf(int n)
+{
+    std::vector<float> gaps;
+    std::vector<LTVector> at(n);
+    uint32 r = 12345;   // the same draw at every start: the answer must not change from one round to the next
+    for (int round = 0; round < 4000 / n; ++round)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            r = r * 1664525u + 1013904223u;
+            const Vec3& p = g_nav.Node((int)((r >> 8) % (uint32)g_nav.PlaceCount())).pos;
+            at[i] = LTVector(p.x, p.y, p.z);
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            float best = 1e9f;
+            for (int k = 0; k < n; ++k)
+                if (k != i)
+                    best = std::min(best, MeetDist(at[i], at[k]));
+            gaps.push_back(best);
+        }
+    }
+    std::nth_element(gaps.begin(), gaps.begin() + gaps.size() / 2, gaps.end());
+    return gaps[gaps.size() / 2];
+}
+
+int MeetCount(int n) { return n < 8 ? 8 : (n > 16 ? 16 : n); }   // (measured with 8: fewer players do not make an ordinary map a sparse one)
+
+void MeetDeath()
+{
+    g_meetDeathAt = g_pLTServer->GetTime();
+    g_meetQuietSaid = false;
+}
+
+void MeetStart()
+{
+    MeetDeath();
+    g_meetSpread = g_fillSpread = 0.0f;
+    g_meetTrips = g_meetStale = 0;
+    if (!g_navLoaded || g_nav.PlaceCount() < 2)
+        return;
+    g_fillSpread = MeetSpreadOf(MeetCount(g_cfg.fill));   // (FillTarget: bots.cfg bigmapspread)
+    int n = FillTarget(false);   // (a map is as sparse as it was with the bots bigmapspread adds)
+    if (n <= 0)
+        for (int s = 0; s < BOT_SPECIES_COUNT; ++s)
+            n += g_cfg.count[s];
+    n = MeetCount(n);
+    g_meetSpread = n == MeetCount(g_cfg.fill) ? g_fillSpread : MeetSpreadOf(n);
+    Log("MEET %d characters spread evenly stand %.0f apart: %s (bots.cfg meet %.2f, meetspan %.0f, meetspawn %.0f)", n,
+        g_meetSpread, MeetSparse() ? "a sparse map" : "an ordinary map", g_cfg.meet, g_cfg.meetSpan, g_cfg.meetSpawn);
+}
+} // namespace
+
+// every waypoint the bot gets to from where it stands (as BotMgr_RoamPick: an Alien behind a passage narrower than it is
+// takes the others' ways); empty with bots.cfg roamcheck off
+static void MeetReach(CAI* pAI, Bot* b, std::vector<char>& seen)
+{
+    seen.clear();
+    if (!g_cfg.roamCheck)
+        return;
+    BotNavScope scope(b, pAI);
+    BotLowScope lowScope(pAI);
+    std::vector<std::pair<int, int> > avoid = g_barredLinks;
+    ShutSides(avoid);
+    avoid.insert(avoid.end(), b->avoidLinks.begin(), b->avoidLinks.end());
+    g_nav.SetAvoid(avoid.empty() ? 0 : &avoid);
+    const LTVector me = pAI->GetPosition();
+    const int from = g_cfg.goalReach ? StartNode(pAI) : g_nav.Nearest(Vec3(me.x, me.y - pAI->GetDims().y, me.z));
+    const int ladders = IsAlien(pAI) ? 0 : -1;
+    const bool climb = IsAlien(pAI) && BotMgr_CanWallWalk(pAI);
+    const float width = BotMgr_AgentWidth(pAI);
+    g_nav.SetAgentWidth(width);
+    if (g_cfg.goalReach)
+        g_nav.SetSwimRim(SwimRimMax(b));
+    g_nav.ReachSet(from, -1, ladders, climb, seen);
+    g_nav.SetSwimRim(1e9f);
+    g_nav.SetAgentWidth(0.0f);
+    if (width > 0.0f)
+    {
+        std::vector<char> slim;
+        g_nav.ReachSet(from, -1, ladders, climb, slim);
+        if (std::count(slim.begin(), slim.end(), (char)1) >= 4 * std::count(seen.begin(), seen.end(), (char)1))
+            seen.swap(slim);
+    }
+}
+
+// How far it is on foot (path costs) from the bot to every waypoint of 'reach'; stops a little after the third of the waypoints
+// marked in 'want' (the enemies'), 1e9 beyond.
+static void MeetWalk(CAI* pAI, int from, const std::vector<char>& reach, const std::vector<char>& want, std::vector<float>& dist)
+{
+    const int n = g_nav.NodeCount();
+    dist.assign(n, 1e9f);
+    if (from < 0 || from >= n)
+        return;
+    const bool alien = IsAlien(pAI) ? true : false, pred = pAI->GetButes() && pAI->GetButes()->m_eCharacterClass == PREDATOR;
+    typedef std::pair<float, int> QItem;
+    std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem> > open;
+    dist[from] = 0.0f;
+    open.push(QItem(0.0f, from));
+    int found = 0;
+    float stop = 1e9f;
+    while (!open.empty() && open.top().first <= stop)
+    {
+        const QItem q = open.top();
+        open.pop();
+        if (q.first > dist[q.second])
+            continue;
+        if (want[q.second] && ++found == 3)
+            stop = q.first + 1000.0f;
+        const std::vector<avp2bots::NavLink>& ls = g_nav.Node(q.second).links;
+        for (size_t i = 0; i < ls.size(); ++i)
+        {
+            const avp2bots::NavLink& l = ls[i];
+            if (!reach[l.to] || l.blocked || (l.kind == avp2bots::NAV_LADDER && alien) || (l.kind == avp2bots::NAV_SPRING && !pred) ||
+                ((l.kind == avp2bots::NAV_CLIMB || l.kind == avp2bots::NAV_CLIMBDOWN) && !alien) || (l.high && !alien && !pred))
+                continue;
+            const float d = q.first + l.cost;
+            if (d < dist[l.to])
+            {
+                dist[l.to] = d;
+                open.push(QItem(d, l.to));
+            }
+        }
+    }
+}
+
+bool BotMgr_MeetDest(CAI* pAI, LTVector* pDest)
+{
+    Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
+    if (!b)
+        return false;
+    b->meetOf = LTNULL;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const bool lonely = MeetLonely(*b, now);
+    if (!(MeetSparse() || MeetQuiet(pAI) || lonely) || b->stage != 0 || pAI->HasTarget() || (!lonely && GetRandom(0.0f, 1.0f) >= g_cfg.meet) ||
+        MeetHuman(pAI))
+        return false;
+    const LTVector me = pAI->GetPosition();
+    std::vector<char> reach;
+    MeetReach(pAI, b, reach);
+    // (bots.cfg meetwalk) where the enemies stand on the graph, and how far that is on foot
+    std::vector<float> walk;
+    std::map<const CCharacter*, int> stands;
+    if (g_cfg.meetWalk && !reach.empty())
+    {
+        std::vector<char> want(g_nav.NodeCount(), 0);
+        for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters(); ++it)
+        {
+            CCharacter* c = *it;
+            if (c == pAI || !MeetCounts(c) || !g_pCharacterMgr->AreEnemies(*pAI, *c))
+                continue;
+            const LTVector p = CharPos(c);
+            const int n = g_nav.Nearest(Vec3(p.x, p.y - c->GetDims().y, p.z));
+            if (n >= 0 && reach[n])
+            {
+                stands[c] = n;
+                want[n] = 1;
+            }
+        }
+        if (!stands.empty())
+            MeetWalk(pAI, g_cfg.goalReach ? StartNode(pAI) : g_nav.Nearest(Vec3(me.x, me.y - pAI->GetDims().y, me.z)), reach, want, walk);
+    }
+    CCharacter* best = 0;
+    float bestScore = 0.0f;
+    for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters(); ++it)
+    {
+        CCharacter* c = *it;
+        if (c == pAI || !MeetCounts(c) || !g_pCharacterMgr->AreEnemies(*pAI, *c))
+            continue;
+        float score = MeetDist(CharPos(c), me) * GetRandom(0.7f, 1.3f);
+        if (!walk.empty())
+        {
+            const std::map<const CCharacter*, int>::const_iterator s = stands.find(c);
+            if (s == stands.end() || walk[s->second] > 1e8f)
+                score += 20000.0f;   // no way there, or two others are nearer
+            else
+                score = walk[s->second] * GetRandom(0.7f, 1.3f);
+        }
+        const std::map<HOBJECT, LTFLOAT>::const_iterator shot = g_lastShot.find(c->m_hObject);
+        if (shot != g_lastShot.end() && now - shot->second < 10.0f)
+            score *= kMeetLoud;
+        const int heads = MeetHeads(c);
+        score *= 1.0f + kMeetCrowd * heads;
+        if (MeetHuman(c))
+            score *= heads ? kMeetHuman : kMeetHuman * kMeetHuman;
+        if (!best || score < bestScore)
+        {
+            best = c;
+            bestScore = score;
+        }
+    }
+    if (!best)
+        return false;
+    const LTVector at = CharPos(best);
+    float most = 1e9f;   // on foot no farther than the enemy itself, a little more: not a place behind the next wall
+    if (!walk.empty() && stands.count(best) && walk[stands[best]] < 1e8f)
+        most = walk[stands[best]] + 300.0f;
+    const int tries = most < 1e8f ? 16 : 4;
+    for (int k = 0; k < tries; ++k)
+    {
+        const float angle = GetRandom(0.0f, 6.2832f), r = GetRandom(kMeetNear, kMeetFar);
+        const int n = g_nav.Nearest(Vec3(at.x + r * cosf(angle), at.y - best->GetDims().y, at.z + r * sinf(angle)), false);
+        if (n < 0 || g_nav.IsBlocked(n) || g_nav.IsSwim(n) || g_nav.Node(n).lift >= 0 || (!reach.empty() && !reach[n]))
+            continue;
+        const Vec3& q = g_nav.Node(n).pos;
+        const LTVector dest(q.x, q.y + pAI->GetDims().y, q.z);
+        if ((dest - me).MagSqr() < 200.0f * 200.0f)
+            continue;
+        if (most < 1e8f && k < 12 && walk[n] > most)
+            continue;
+        *pDest = dest;
+        b->meetOf = best->m_hObject;
+        b->meetDest = dest;
+        b->meetCheck = now + 3.0f;
+        ++g_meetTrips;
+        if (g_cfg.debug)
+            Log("MEET %s to %.0f %.0f %.0f, %.0f away (%.0f on foot), where %s is about%s", b->name.c_str(), dest.x, dest.y, dest.z,
+                (dest - me).Mag(), walk.empty() ? 0.0f : walk[n], ObjectLabel(best->m_hObject).c_str(), lonely ? ", alone" : "");
+        return true;
+    }
+    return false;
+}
+
+bool BotMgr_MeetDrop(CAI* pAI)
+{
+    Bot* b = pAI ? FindBot(pAI->m_hObject) : 0;
+    if (b)
+        b->meetOf = LTNULL;
+    return b && g_cfg.meetDummy == 2 && b == &g_bots[0];
+}
+
+bool BotMgr_MeetStale(CAI* pAI)
+{
+    if (g_meetSpread <= 0.0f || !pAI)
+        return false;
+    Bot* b = FindBot(pAI->m_hObject);
+    const LTFLOAT now = g_pLTServer->GetTime();
+    // (bots.cfg meetcalm) alone for long enough: the trip to a random place ends here, once
+    if (b && !b->meetOf && !b->calmTurned && b->roamRule && !strcmp(b->roamRule, "place") && !pAI->HasTarget() && MeetLonely(*b, now) &&
+        !MeetHuman(pAI))
+    {
+        b->calmTurned = true;
+        return true;
+    }
+    if (!b || !b->meetOf || now < b->meetCheck)
+        return false;
+    b->meetCheck = now + 3.0f;
+    const LTVector me = pAI->GetPosition();
+    const float left = MeetDist(b->meetDest, me);
+    if (left < 1000.0f)
+        return false;   // nearly there: have a look
+    bool about = false, nearer = false;
+    for (CCharacterMgr::CharacterIterator it = g_pCharacterMgr->BeginCharacters(); it != g_pCharacterMgr->EndCharacters(); ++it)
+    {
+        if (*it == pAI || !MeetCounts(*it) || !g_pCharacterMgr->AreEnemies(*pAI, **it))
+            continue;
+        const LTVector p = CharPos(*it);
+        about = about || (p - b->meetDest).MagSqr() < kMeetGone * kMeetGone;
+        nearer = nearer || MeetDist(p, me) < kMeetNearer * left;
+    }
+    if (about && !nearer)
+        return false;
+    b->meetOf = LTNULL;
+    ++g_meetStale;
+    if (g_cfg.debug)
+        Log("MEETSTALE %s %s", b->name.c_str(), nearer ? "another one is much nearer" : "nobody is about there any more");
     return true;
 }
 
@@ -10809,6 +16727,9 @@ const float kZigMax = 2000.0f;
 const float kWallApproachMin = 750.0f;
 const float kWallApproachMax = 2500.0f;
 
+bool g_rayNoBreaks = false;  // DropLanding (bots.cfg landopen)
+bool g_rayNoDoors = false;   // DropLands at load: a door that is shut now stands in no fall's way (bots.cfg dropdoor)
+
 LTBOOL LegRayFilter(HOBJECT hObj, void* pUser)
 {
     // characters move (WillClip checks them); their hit boxes and bodies are no obstacles
@@ -10816,6 +16737,10 @@ LTBOOL LegRayFilter(HOBJECT hObj, void* pUser)
         return LTFALSE;
     LPBASECLASS p = g_pLTServer->HandleToObject(hObj);
     if (p && (dynamic_cast<CCharacter*>(p) || dynamic_cast<CCharacterHitBox*>(p) || dynamic_cast<BodyProp*>(p)))
+        return LTFALSE;
+    if (g_rayNoBreaks && OnBreakLink(hObj))
+        return LTFALSE;
+    if (g_rayNoDoors && p && dynamic_cast<Door*>(p))   // (Breakable is one too)
         return LTFALSE;
     return LTTRUE;
 }
@@ -11078,6 +17003,8 @@ void ArmJump(CAI* ai)
     }
 }
 
+bool FlightLands(CAI* ai, const LTVector& from, const LTVector& vel, float topY);   // (BotVoid.inl)
+
 bool JumpFloorSafe(CAI* ai, const LTVector& pos, const LTVector& legDest)
 {
     LTVector d(legDest.x - pos.x, 0.0f, legDest.z - pos.z);
@@ -11085,6 +17012,13 @@ bool JumpFloorSafe(CAI* ai, const LTVector& pos, const LTVector& legDest)
     if (len < 1.0f)
         return false;
     d /= len;
+    // bots.cfg edgebrake: and the jump's own flight comes down on a floor (volumes with little gravity: hyperblast_2)
+    if (g_cfg.edgeBrake)
+    {
+        const CharacterButes* cb = ai->GetMovement()->GetCharacterButes();
+        if (!FlightLands(ai, pos, d * ai->GetMovement()->GetMaxSpeed(CMS_RUNNING) + LTVector(0.0f, cb->m_fBaseRunJumpSpeed, 0.0f), pos.y))
+            return false;
+    }
     const float floorY = pos.y - ai->GetDims().y;
     for (float s = 48.0f; s <= len + kJumpCarry; s += 48.0f)
     {
@@ -11441,11 +17375,13 @@ void BotMgr_DiscFlying(HOBJECT hDisc, HOBJECT hThrower, const LTVector& vPos, co
         return;
     const LTFLOAT now = g_pLTServer->GetTime();
     std::map<HOBJECT, LTFLOAT>::iterator it = g_discSince.find(hDisc);
-    if (it == g_discSince.end() || now - it->second > 10.0f)
+    if (it == g_discSince.end() || now - it->second > 10.0f || now < it->second)   // (the clock starts again with each map)
     {
         if (g_discSince.size() > 64)
             g_discSince.clear();
         g_discSince[hDisc] = now;
+        if (g_cfg.debug)
+            Log("DISCSPEED %s %.0f", ObjectLabel(hThrower).c_str(), vVel.Mag());
         return;
     }
     if (now - it->second < g_cfg.dodgeReact)
@@ -11655,6 +17591,7 @@ const LTFLOAT kCjGap = 3.0f;                   // my choice (the players' spring
 }
 
 void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now);   // (below, with the path's other upkeeps)
+void SwimUpkeep(Bot& b, CAI* ai, LTFLOAT now);
 
 // bots.cfg jumpstand: the AI's crouch (CM_FLAG_DUCK) stays on until something calls StandUp, and nothing did after a
 // crouch jump or a spring jump: the Predator went on at crawl speed, most often until it died (2026-12-19 traces:
@@ -11752,55 +17689,1133 @@ const float kSpushSpot = 48.0f;
 
 int g_spushJumps = 0, g_spushLeaves = 0;   // AMBSTAT line
 
+// The link of its path a stuck bot is on: among the links up to its move's point (all when that is none of the path's
+// points), the one whose legs pass nearest to it. The path's start waypoint counts: a bot that finds its path again
+// where it is stuck is always on the first link, and that one could not be left before (fusion_flux 2136 24 1008: the
+// same path every 0.3 s until the bot was removed).
+bool StuckLinkOf(const Bot& b, CAI* ai, int* from, int* to, float* pDist)
+{
+    if (b.pathNodes.empty() || b.pathStart < 0 || b.pathStart >= g_nav.NodeCount())
+        return false;
+    const LTVector& pos = ai->GetPosition();
+    const float dimY = ai->GetDims().y;
+    const Vec3 feet(pos.x, pos.y - dimY, pos.z);
+    Vec3 dest = feet;
+    bool haveDest = false;
+    if (const CAIStrategyMove* mv = ai->GetMovePtr())
+    {
+        const LTVector& md = mv->BotGetDest();
+        dest = Vec3(md.x, md.y - dimY, md.z);
+        haveDest = true;
+    }
+    float best = 96.0f;
+    bool found = false;
+    int f = b.pathStart;
+    for (size_t k = 0; k < b.pathNodes.size(); ++k)
+    {
+        const int t = b.pathNodes[k];
+        Vec3 pts[5];
+        int n = 0;
+        pts[n++] = g_nav.Node(f).pos;
+        const std::vector<avp2bots::NavLink>& ls = g_nav.Node(f).links;
+        for (size_t i = 0; i < ls.size(); ++i)
+            if (ls[i].to == t)
+            {
+                if (ls[i].hasEnds)
+                {
+                    pts[n++] = ls[i].enter;
+                    pts[n++] = ls[i].exit;
+                }
+                else
+                    pts[n++] = ls[i].portal;
+                break;
+            }
+        pts[n++] = g_nav.Node(t).pos;
+        bool toDest = false;
+        for (int i = 0; i + 1 < n; ++i)
+        {
+            const Vec3& p = pts[i];
+            const Vec3& q = pts[i + 1];
+            const float ex = q.x - p.x, ey = q.y - p.y, ez = q.z - p.z, l2 = ex * ex + ey * ey + ez * ez;
+            float m = l2 > 1.0f ? ((feet.x - p.x) * ex + (feet.y - p.y) * ey + (feet.z - p.z) * ez) / l2 : 0.0f;
+            m = m < 0.0f ? 0.0f : m > 1.0f ? 1.0f : m;
+            // (at a waypoint, where one link ends and the next starts, the bot is on its way along the next)
+            const float d = avp2bots::Dist(feet, Vec3(p.x + ex * m, p.y + ey * m, p.z + ez * m)) - (k && m == 0.0f && !i ? 0.5f : 0.0f);
+            if (d < best)
+            {
+                best = d;
+                found = true;
+                *from = f;
+                *to = t;
+            }
+            toDest = toDest || (haveDest && avp2bots::DistXZ(q, dest) < 4.0f && fabsf(q.y - dest.y) < 24.0f);
+        }
+        if (toDest && found)
+            break;
+        f = t;
+    }
+    if (pDist)
+        *pDist = best;
+    return found;
+}
+
+// A bot stuck on its way to the waypoint its path starts from: its next paths start from another (StartNode) for a while
+// (dm_bw.alley+4years 822 -1521 2696: an Alien on a ledge by a shaft, 100 from the same waypoint until it was removed).
+// In avoidLinks as the link -1 -> waypoint, which no search looks at.
+void AvoidStart(Bot& b, LTFLOAT now)
+{
+    if (b.pathNodes.empty() || b.pathStart < 0)
+        return;
+    b.avoidLinks.push_back(std::make_pair(-1, b.pathStart));
+    b.avoidUntil.push_back(now + 20.0f);
+}
+
+// the door that stands in the bot's way to this point (none: LTNULL)
+HOBJECT DoorAhead(CAI* ai, const LTVector& dest)
+{
+    const LTVector p = ai->GetPosition(), dims = ai->GetDims();
+    LTVector dir = dest - p;
+    dir.y = 0.0f;
+    if (dir.Mag() < 1.0f)
+        return LTNULL;
+    dir.Norm();
+    const LTVector side(dir.z, 0.0f, -dir.x);
+    for (int s = 0; s < 3; ++s)
+    {
+        IntersectQuery q;
+        IntersectInfo info;
+        q.m_From = p + side * ((s == 0 ? 0.0f : s == 1 ? 1.0f : -1.0f) * (dims.x - 1.0f));
+        q.m_To = q.m_From + dir * (dims.x + 12.0f);
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        q.m_FilterFn = NULL;
+        if (g_pLTServer->IntersectSegment(&q, &info) && dynamic_cast<Door*>(g_pLTServer->HandleToObject(info.m_hObject)))
+            return info.m_hObject;
+    }
+    return LTNULL;
+}
+
+// bots.cfg wallup: a wall that comes up out of the floor (a Door the graph does not know: UMP3 dm_abrechnung_1.2's cage round
+// the tower, which a switch raises for good) is in the way of many links. The bots left them one by one, 2 s of pushing
+// each, up to 57 times a match. One that is stuck before it now leaves all the links through it, where it stands now.
+LTBOOL OnlyThisObject(HOBJECT hObj, void* pUser)
+{
+    return hObj == (HOBJECT)pUser;
+}
+
+int LeaveRaisedWall(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    HOBJECT hWall = g_cfg.wallUp && mv ? DoorAhead(ai, mv->BotGetDest()) : LTNULL;
+    if (!hWall)
+        return 0;
+    for (size_t i = 0; i < g_doors.size(); ++i)
+        if (g_doors[i].hDoor.GetHOBJECT() == hWall)
+            return 0;
+    for (size_t i = 0; i < g_touchDoors.size(); ++i)
+        if (g_touchDoors[i].hDoor.GetHOBJECT() == hWall)
+            return 0;
+    for (int i = 0; i < (int)g_nav.Lifts().size(); ++i)
+        if (Door* lift = LiftDoor(i))
+            if (lift->m_hObject == hWall)
+                return 0;
+    LTVector c, dims;
+    g_pLTServer->GetObjectPos(hWall, &c);
+    g_pLTServer->GetObjectDims(hWall, &dims);
+    const LTVector up(0.0f, 54.0f, 0.0f);
+    // (the same wall again, every 2 s while it pushes: its links are avoided once, for 60 s from now)
+    if (b.upWall.GetHOBJECT() == hWall && !b.upLinks.empty())
+        for (size_t i = b.avoidLinks.size(); i-- > 0;)
+            if (std::find(b.upLinks.begin(), b.upLinks.end(), b.avoidLinks[i]) != b.upLinks.end())
+            {
+                b.avoidLinks.erase(b.avoidLinks.begin() + i);
+                b.avoidUntil.erase(b.avoidUntil.begin() + i);
+            }
+    b.upWall = LTSmartLink(hWall);
+    b.upWallPos = c;
+    b.upLinks.clear();
+    int n = 0;
+    for (int i = 0; i < g_nav.NodeCount(); ++i)
+    {
+        const avp2bots::NavNode& node = g_nav.Node(i);
+        for (size_t k = 0; k < node.links.size(); ++k)
+        {
+            const avp2bots::NavLink& l = node.links[k];
+            if (l.hasEnds)
+                continue;
+            const LTVector p[3] = { LTVector(node.pos.x, node.pos.y, node.pos.z) + up, LTVector(l.portal.x, l.portal.y, l.portal.z) + up,
+                                    LTVector(g_nav.Node(l.to).pos.x, g_nav.Node(l.to).pos.y, g_nav.Node(l.to).pos.z) + up };
+            for (int j = 0; j < 2; ++j)
+            {
+                if (SegmentIntoBox(p[j], p[j + 1], c, dims, 4.0f) < 0.0f)
+                    continue;
+                IntersectQuery q;
+                IntersectInfo info;
+                q.m_From = p[j];
+                q.m_To = p[j + 1];
+                q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+                q.m_FilterFn = OnlyThisObject;
+                q.m_pUserData = (void*)hWall;
+                if (!g_pLTServer->IntersectSegment(&q, &info) || info.m_hObject != hWall)
+                    continue;
+                b.avoidLinks.push_back(std::make_pair(i, l.to));
+                b.avoidUntil.push_back(now + 60.0f);
+                b.upLinks.push_back(std::make_pair(i, l.to));
+                ++n;
+                break;
+            }
+        }
+    }
+    if (n)
+        Log("WALLUP %s at %.0f %.0f %.0f: %d links through %s avoided for 60 s", b.name.c_str(), ai->GetPosition().x, ai->GetPosition().y,
+            ai->GetPosition().z, n, ObjectLabel(hWall).c_str());
+    return n;
+}
+
+// that wall still stands there
+bool WallStillUp(const Bot& b)
+{
+    HOBJECT h = b.upLinks.empty() ? LTNULL : b.upWall.GetHOBJECT();
+    if (!h)
+        return false;
+    LTVector p;
+    g_pLTServer->GetObjectPos(h, &p);
+    return (p - b.upWallPos).MagSqr() < 16.0f * 16.0f;
+}
+
 // The link of its path the bot pushes along (the one ending at its move's point, else the one from its nearest path
 // node) is avoided for 60 s and the bot finds its path again (BotRoam and the Attack goal's approach).
 void LeaveStuckLink(Bot& b, CAI* ai, LTFLOAT now)
 {
     const LTVector& pos = ai->GetPosition();
-    const float dimY = ai->GetDims().y;
-    const Vec3 feet(pos.x, pos.y - dimY, pos.z);
-    int j = -1;
-    if (const CAIStrategyMove* mv = ai->GetMovePtr())
-    {
-        const LTVector& md = mv->BotGetDest();
-        const Vec3 dest(md.x, md.y - dimY, md.z);
-        for (size_t k = 1; k < b.pathNodes.size() && j < 0; ++k)
-        {
-            const Vec3& np = g_nav.Node(b.pathNodes[k]).pos;
-            if (avp2bots::DistXZ(np, dest) < 8.0f && fabsf(np.y - dest.y) < 24.0f)
-                j = (int)k - 1;
-        }
-    }
-    float best = 96.0f;
-    for (size_t k = 0; j < 0 && k < b.pathNodes.size(); ++k)
-    {
-        const float d = avp2bots::Dist(feet, g_nav.Node(b.pathNodes[k]).pos);
-        if (d < best && k + 1 < b.pathNodes.size())
-        {
-            best = d;
-            j = (int)k;
-        }
-    }
+    int from, to;
+    const bool on = StuckLinkOf(b, ai, &from, &to);
     ++g_spushLeaves;
-    if (j >= 0 && j + 1 < (int)b.pathNodes.size())
+    LeaveRaisedWall(b, ai, now);
+    if (on && LowWayLearn(b, ai, from, to))
+        Log("HEADLEARN %s at %.0f %.0f %.0f: link %d -> %d is low", b.name.c_str(), pos.x, pos.y, pos.z, from, to);
+    else if (on)
     {
-        b.avoidLinks.push_back(std::make_pair(b.pathNodes[j], b.pathNodes[j + 1]));
+        b.avoidLinks.push_back(std::make_pair(from, to));
         b.avoidUntil.push_back(now + 60.0f);
-        Log("STUCKPUSH %s at %.0f %.0f %.0f: link %d -> %d avoided for 60 s", b.name.c_str(), pos.x, pos.y, pos.z,
-            b.pathNodes[j], b.pathNodes[j + 1]);
+        NoteStuckLink(b, from, to, 1);
+        Log("STUCKPUSH %s at %.0f %.0f %.0f: link %d -> %d avoided for 60 s", b.name.c_str(), pos.x, pos.y, pos.z, from, to);
     }
     else
-        Log("STUCKPUSH %s at %.0f %.0f %.0f: new path (off its path)", b.name.c_str(), pos.x, pos.y, pos.z);
+    {
+        AvoidStart(b, now);
+        Log("STUCKPUSH %s at %.0f %.0f %.0f: new path (off its path) start=%d nodes=%d up=%.2f cms=%d", b.name.c_str(), pos.x, pos.y, pos.z,
+            b.pathStart, (int)b.pathNodes.size(), ai->GetUp().y, (int)ai->GetMovement()->GetMovementState());
+        if (g_cfg.offEdge && b.nw.offUntil <= 0.0f && OffWalled(ai))
+        {
+            b.nw.offPos = pos;   // NoWayUpkeep looks for an edge now
+            b.nw.offSince = now - 60.0f;
+        }
+    }
     b.pathNodes.clear();
     b.repathNow = true;
     b.fightRepath = true;
+    b.moveBreak = now + 0.5f;
     b.blockedAt = g_pLTServer->GetTime();
+    // every way out of here fails, in any goal (STUCK counts only a roaming bot's): removed like a stuck bot (UNSTICK)
+    if ((pos - b.loopPos).Mag() > 64.0f || now - b.loopAt > 15.0f)
+    {
+        b.loopPos = pos;
+        b.loops = 0;
+    }
+    b.loopAt = now;
+    ++b.loops;   // (the bots' loop removes it at kSpushLoops: not by stuckCount, which teaches blocked spots: LEARNBLOCK)
+}
+
+// A bot pushing against a door of the graph does what a player does there (bots.cfg stuckpush; UMP3, 45 maps with such
+// doors on the bots' ways):
+// - an open leaf stands in its way (a sliding door that shuts the next passage when open: dm_labyrinth; a hinged leaf
+//   swung across the way: dm_loki_station): Use shuts it. At most once per kDoorShutGap and door;
+// - a door a trigger opens is shut again and the bot is past the trigger, or set it off during its delay (dm_gladiators:
+//   10 s): it steps back into the trigger and waits, at most kTouchWait. Only from the trigger's side of the door.
+// Returns true when the bot should wait instead of leaving its path.
+const LTFLOAT kDoorShutGap = 6.0f;   // my choice
+const LTFLOAT kHingeShutGap = 30.0f;   // shutting a hinged leaf often shuts the bot's own doorway: rarely
+const float kTouchReach = 200.0f;
+int g_doorShuts = 0, g_touchAgain = 0;   // AMBSTAT line
+
+// bots.cfg liftgate: a lift with doors of its own (dm_lobby). The cabin's door and the landing's open 5 s after the stop, by the
+// map's triggers: a rider pushed against them for 2 s, took the way out for a stuck link and rode back down. The landing's
+// door is shut while the lift is elsewhere: a bot on its way in pushed against it too, before it was near enough to its waiting
+// place to call the lift, and gave the lift up for a minute. A player calls it and waits until the doors open: the bot
+// does, at most kGateWait after the lift is there (BotMgr_LiftHold keeps it still).
+const LTFLOAT kGateWait = 9.0f;      // my choice (dm_lobby's take 5 s)
+const float kGateNear = 96.0f;       // (its waiting place is just behind the landing's door)
+
+bool LiftGateStart(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    if (!g_cfg.liftGate || g_lifts.empty() || !mv || now < b.gateNot)
+        return false;
+    const LTVector& p = ai->GetPosition();
+    const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z);
+    int lift = -1, level = -1;
+    if (b.liftDoneAt > 0.0f && now - b.liftDoneAt < kGateWait)
+        lift = LiftUnder(feet, 0);
+    for (size_t i = 0; lift < 0 && i < b.liftStops.size(); ++i)
+    {
+        const Bot::LiftStop& s = b.liftStops[i];
+        if (s.kind == 0 && avp2bots::DistXZ(feet, s.pos) < kGateNear && fabsf(feet.y - s.pos.y) < 48.0f)
+        {
+            lift = s.lift;
+            level = s.level;
+        }
+    }
+    HOBJECT hit = lift >= 0 ? DoorAhead(ai, mv->BotGetDest()) : LTNULL;
+    Door* door = lift >= 0 ? LiftDoor(lift) : LTNULL;
+    if (!hit || !door || hit == door->m_hObject)
+        return false;
+    const avp2bots::LiftInfo& info = g_nav.Lifts()[lift];
+    if (b.gateLift == lift && b.gateLevel == level && now < b.gateUntil)
+    {
+        b.liftHoldAt = now;   // (its wait was broken off for a moment: a shot, a look round)
+        return true;
+    }
+    b.gateLift = lift;
+    b.gateLevel = level;
+    b.gateSince = now;
+    b.gateUntil = now + kGateWait;
+    if (level >= 0 && !LiftIsAt(door, level))   // (LiftHold's own limit for its travel)
+        b.gateUntil += (std::min)(45.0f, 15.0f + fabsf(info.at[1].y - info.at[0].y) / 50.0f);
+    b.liftHoldAt = now;
+    Log("LIFTGATE %s waits for %s (%s %s)", b.name.c_str(), ObjectLabel(hit).c_str(), info.door.c_str(), level < 0 ? "aboard" : "landing");
+    return true;
+}
+
+// bots.cfg liftfree, every frame: a lift stops for as long as something keeps its rider from going with it. UMP3 dm_bw.lab4 Door3: the
+// wall over the platform stands 2 out at a Predalien's height (140): one that fought on the ride stood against that wall, its head
+// under the edge, for up to 20 s, the other one waiting above. A player steps back from the wall
+void LiftFree(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_cfg.liftFree || g_lifts.empty())
+        return;
+    const LTVector& p = ai->GetPosition();
+    float top = 0.0f;
+    const int k = LiftUnder(Vec3(p.x, p.y - ai->GetDims().y, p.z), &top);
+    Door* door = LiftDoor(k);
+    if (!door || LiftIsAt(door, 0) || LiftIsAt(door, 1) || (ai->GetMovementFlags() & CM_FLAG_WALLWALK))
+    {
+        b.heldLift = -1;
+        return;
+    }
+    if (b.heldLift != k || fabsf(top - b.heldTop) > 12.0f)   // (it shakes a few units as it tries again and again)
+    {
+        b.heldLift = k;
+        b.heldTop = top;
+        b.heldSince = now;
+        b.heldTold = false;
+        return;
+    }
+    if (now - b.heldSince < 0.6f)
+        return;
+    const avp2bots::LiftInfo& l = g_nav.Lifts()[k];
+    LTVector way((l.x0 + l.x1) * 0.5f - p.x, 0.0f, (l.z0 + l.z1) * 0.5f - p.z);
+    const float len = way.Mag();
+    if (len < 2.0f)
+        return;
+    if (!b.heldTold)
+        Log("LIFTFREE %s holds %s at %.0f %.0f %.0f: steps to its middle", b.name.c_str(), g_nav.Lifts()[k].door.c_str(), p.x, p.y, p.z);
+    b.heldTold = true;
+    LTVector to = p + way * (min(len, 120.0f * g_pLTServer->GetFrameTime()) / len);
+    g_pLTServer->MoveObject(ai->m_hObject, &to);
+}
+
+// true: it still waits there
+bool LiftGateHold(Bot& b, CAI* ai, const LTVector& vDest, LTFLOAT now)
+{
+    if (b.gateLift < 0)
+        return false;
+    if (now - b.liftHoldAt > 3.0f)
+    {
+        b.gateLift = -1;   // it went away meanwhile (a fight)
+        return false;
+    }
+    const bool shut = DoorAhead(ai, vDest) != LTNULL;
+    if (shut && now < b.gateUntil)
+    {
+        b.liftHoldAt = now;   // (stands still on purpose: no STUCK, no stuck jump)
+        if (b.gateLevel >= 0)
+            LiftRequest(b, ai, b.gateLift, b.gateLevel, now);
+        return true;
+    }
+    Log("LIFTGATE %s %s after %.1f s", b.name.c_str(), shut ? "gives up" : "goes on", (float)(now - b.gateSince));
+    if (shut)
+        b.gateNot = now + 20.0f;
+    b.gateLift = -1;
+    return false;
+}
+
+bool PushesDoor(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    if (!mv || (g_doors.empty() && g_touchDoors.empty()))
+        return false;
+    const LTVector p = ai->GetPosition();
+    const LTVector dims = ai->GetDims();
+    LTVector dir = mv->BotGetDest() - p;
+    dir.y = 0.0f;
+    if (dir.Mag() < 1.0f)
+        return false;
+    dir.Norm();
+    const LTVector side(dir.z, 0.0f, -dir.x);
+    HOBJECT hit = LTNULL;
+    for (int s = 0; s < 3 && !hit; ++s)
+    {
+        IntersectQuery q;
+        IntersectInfo info;
+        q.m_From = p + side * ((s == 0 ? 0.0f : s == 1 ? 1.0f : -1.0f) * (dims.x - 1.0f));
+        q.m_To = q.m_From + dir * (dims.x + 12.0f);
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        q.m_FilterFn = NULL;
+        if (g_pLTServer->IntersectSegment(&q, &info) && dynamic_cast<Door*>(g_pLTServer->HandleToObject(info.m_hObject)))
+            hit = info.m_hObject;
+    }
+    if (!hit)
+        return false;
+    Door* door = dynamic_cast<Door*>(g_pLTServer->HandleToObject(hit));
+    for (size_t k = 0; k < g_doors.size(); ++k)
+    {
+        DoorInfo& d = g_doors[k];
+        if (d.hDoor.GetHOBJECT() != hit)
+            continue;
+        if (!d.buttons.empty() || door->GetState() != DOORSTATE_OPEN)
+            return false;   // WaitsForDoor knows
+        if (now < d.shutAt + (dynamic_cast<RotatingDoor*>(door) ? kHingeShutGap : kDoorShutGap))
+            return now < d.shutAt + 2.0f;
+        d.shutAt = now;
+        d.nextTry = now + 3.0f;   // the bot passes before anyone opens it again
+        d.checkAt = 0.0f;
+        SendTriggerMsgToObject(ai, hit, "ACTIVATE");
+        g_pLTServer->SetObjectState(hit, OBJSTATE_ACTIVE);
+        ++g_doorShuts;
+        if (g_cfg.debug)
+            Log("DOORSHUT %s %s", b.name.c_str(), ObjectLabel(hit).c_str());
+        return true;
+    }
+    for (size_t k = 0; k < g_touchDoors.size(); ++k)
+    {
+        HOBJECT ht = g_touchDoors[k].hTrigger.GetHOBJECT();
+        if (g_touchDoors[k].hDoor.GetHOBJECT() != hit || !ht)
+            continue;
+        if (now > b.touchWaitAt + kTouchWait + 10.0f)
+            b.touchWaitAt = now;
+        if (now > b.touchWaitAt + kTouchWait)
+            return false;
+        if (door->GetState() != DOORSTATE_CLOSED)
+            return true;
+        LTVector tp, td, dp;
+        g_pLTServer->GetObjectPos(ht, &tp);
+        g_pLTServer->GetObjectDims(ht, &td);
+        g_pLTServer->GetObjectPos(hit, &dp);
+        const float dx = fabsf(p.x - tp.x) - td.x, dy = fabsf(p.y - tp.y) - td.y, dz = fabsf(p.z - tp.z) - td.z;
+        if (dx > kTouchReach || dy > kTouchReach || dz > kTouchReach)
+            continue;
+        // the trigger's side: the bot moves away from it, or stands in it
+        const bool inside = dx < dims.x && dy < dims.y && dz < dims.x;
+        // (a trigger that stands out from the door on the bot's side: a player steps into it, however wide the door is beside it)
+        const bool here = g_cfg.touchDoor && dy < dims.y && (dp - tp).Dot(dir) + fabsf(dir.x) * td.x + fabsf(dir.z) * td.z >= dims.x;
+        if (!inside && !here && (p - tp).Dot(dir) < 0.0f)
+            continue;
+        SendTriggerMsgToObject(ai, ht, "TRIGGER");   // the trigger keeps its own delay
+        ++g_touchAgain;
+        if (g_cfg.debug)
+            Log("TOUCHDOOR %s %s", b.name.c_str(), ObjectLabel(hit).c_str());
+        return true;
+    }
+    return false;
+}
+
+// debug: what stands in a pushing bot's way (rays at five heights along its move, three abreast) and who is near
+void LogPushWhy(const Bot& b, CAI* ai, const char* what)
+{
+    const LTVector p = ai->GetPosition();
+    const LTVector dims = ai->GetDims();
+    LTVector dest = p;
+    if (const CAIStrategyMove* mv = ai->GetMovePtr())
+        dest = mv->BotGetDest();
+    LTVector dir(dest.x - p.x, 0.0f, dest.z - p.z);
+    const float d = dir.Mag();
+    if (d > 0.1f)
+        dir = dir * (1.0f / d);
+    LTVector side(dir.z, 0.0f, -dir.x);
+    std::string hits;
+    char t[128];
+    const float hs[5] = {-dims.y + 4.0f, -dims.y + 28.0f, 0.0f, dims.y - 8.0f, dims.y + 6.0f};
+    for (int h = 0; h < 5; ++h)
+    {
+        hits += h ? " |" : "";
+        for (int s = -1; s <= 1; ++s)
+        {
+            IntersectQuery q;
+            IntersectInfo info;
+            q.m_From = p + side * (s * (dims.x - 1.0f));
+            q.m_From.y += hs[h];
+            q.m_To = q.m_From + dir * (dims.x + 24.0f);
+            q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+            q.m_FilterFn = NULL;
+            g_pLTServer->IntersectSegment(&q, &info) ? (sprintf(t, " %.0f/%.60s/%.2f", (info.m_Point - q.m_From).Mag(), ObjectLabel(info.m_hObject).c_str(), info.m_Plane.m_Normal.y), hits += t) : (hits += " -");
+        }
+    }
+    std::string nearBots, way;
+    for (size_t k = 0; k < b.pathNodes.size() && k < 400; ++k)
+        if (avp2bots::Dist(Vec3(p.x, p.y - dims.y, p.z), g_nav.Node(b.pathNodes[k]).pos) < 260.0f && way.size() < 100)
+            sprintf(t, "%s%d", way.empty() ? "" : ">", b.pathNodes[k]), way += t;
+    for (size_t i = 0; i < g_bots.size(); ++i)
+    {
+        CAI* o = g_bots[i].alive ? BotAI(g_bots[i]) : LTNULL;
+        if (o && o != ai && (o->GetPosition() - p).Mag() < 72.0f)
+            nearBots += " " + g_bots[i].name;
+    }
+    Log("PUSHWHY %s %s pos=%.0f %.0f %.0f dest=%.0f %.0f %.0f dims=%.0f %.0f state=%d up=%.2f path=%s near=%s hits%s", what, b.name.c_str(), p.x, p.y, p.z,
+        dest.x, dest.y, dest.z, dims.x, dims.y, (int)ai->GetMovement()->GetMovementState(), ai->GetUp().y, way.c_str(), nearBots.empty() ? "-" : nearBots.c_str(), hits.c_str());
+}
+
+// A Marine or Predator on the floor under the point it walks to (a jump that went past a parapet, a slip off a crate)
+// ran against the wall below it (0.6 s, a jump, 0.6 s more) and then blamed the link it had left: it takes a new path from
+// where it stands at once (UMP3 =sc=slaughterhouse 786 -> 2980, dm_bw.lv908short's crates). Only once in 4 s: when the new
+// path leads up there again, the pushing decides.
+namespace {
+const float kFellRise = 120.0f;                      // no step, jump or slope of a path rises that much; my choice
+const LTFLOAT kFellTime = 0.2f, kFellGap = 4.0f;     // my choices
+}
+
+bool FellBelow(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_cfg.dropClear || b.species == BOT_ALIEN || now - b.sjSince < kFellTime || now - b.fellAt < kFellGap ||
+        !ai->GetMovement()->IsStandingOn() || !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        return false;
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    if (!mv)
+        return false;
+    const LTVector& p = ai->GetPosition();
+    const LTVector& d = mv->BotGetDest();
+    if (d.y - p.y < kFellRise || (d.x - p.x) * (d.x - p.x) + (d.z - p.z) * (d.z - p.z) > 256.0f * 256.0f)
+        return false;
+    b.fellAt = now;
+    b.sjSince = 0.0f;
+    b.pathNodes.clear();
+    b.repathNow = b.fightRepath = true;
+    b.moveBreak = now + 0.5f;
+    Log("FELL %s at %.0f %.0f %.0f, %.0f under its path: new path", b.name.c_str(), p.x, p.y, p.z, d.y - p.y);
+    return true;
+}
+
+// bots.cfg cornerstep: the bodies are square boxes that never turn, and one that meets a wall's corner with a few units of its width
+// stands still as before the wall itself when its way runs along the other axis: the engine slides it along the wall only where
+// the way leans. The graph's points are often just as far from a corner as an Alien is wide (UMP3 dm_yellow_tox 744 205 788: a
+// climb beside a pillar, 1.3 units to spare): it pushed, jumped, and left link after link of a sound way. In the pushes of 184
+// debug matches one in six met something on one side of the body only. A player steps aside and runs on, so does the bot: to the
+// nearest place at most kCornerMax beside it, on the floor, from where the body gets on towards its point.
+namespace {
+const LTFLOAT kCornerTime = 0.15f, kCornerGo = 0.5f, kCornerGap = 4.0f;   // my choices
+const float kCornerMax = 28.0f;                                          // an Alien's half width and a bit
+}
+int g_cornerSteps = 0;   // NAVSTAT line
+
+// the way of a standing body from p by 'way' (level): rays from five places of its outline, every 20 units of its height from the
+// step it climbs (25) on
+bool BodyWayFree(CAI* ai, const LTVector& p, const LTVector& way)
+{
+    const LTVector dims = ai->GetDims();
+    const float w = dims.x - 0.5f, lo = 27.0f - dims.y, hi = dims.y - 2.0f;
+    const int n = (int)((hi - lo) / 20.0f) + 1;
+    for (int i = 0; i < 5; ++i)
+    {
+        const LTVector at = i < 4 ? LTVector(i & 1 ? w : -w, 0.0f, i & 2 ? w : -w)
+                                  : fabsf(way.x) > fabsf(way.z) ? LTVector(way.x > 0.0f ? w : -w, 0.0f, 0.0f) : LTVector(0.0f, 0.0f, way.z > 0.0f ? w : -w);
+        for (int k = 0; k <= n; ++k)
+        {
+            const LTVector from = p + at + LTVector(0.0f, k < n ? lo + (hi - lo) * k / n : hi, 0.0f);
+            if (RayHit(from, from + way, ai->m_hObject))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool CornerStep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_cfg.cornerStep || b.stage != 0 || now - b.sjSince < kCornerTime || ai->GetUp().y <= 0.9f || !ai->GetMovement()->IsStandingOn() ||
+        !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        return false;
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    const LTVector p = ai->GetPosition(), dims = ai->GetDims();
+    if (!mv || (now - b.csLast < kCornerGap && (p - b.csFrom).Mag() < 32.0f))
+        return false;   // it did not help here
+    const LTVector dest = mv->BotGetDest();
+    LTVector way(dest.x - p.x, 0.0f, dest.z - p.z);
+    const float dist = way.Mag();
+    if (dist < 4.0f || DoorAhead(ai, dest))
+        return false;
+    way = way * (1.0f / dist);
+    if (BodyWayFree(ai, p, way * (min)(dist, 12.0f)))
+        return false;   // something else holds it
+    // along the world's axes: so do the boxes slide
+    const LTVector axis = fabsf(way.x) > fabsf(way.z) ? LTVector(0.0f, 0.0f, 1.0f) : LTVector(1.0f, 0.0f, 0.0f);
+    for (float k = 3.0f; k <= kCornerMax; k += 3.0f)
+        for (int s = -1; s <= 1; s += 2)
+        {
+            const LTVector step = axis * (k * s), q = p + step;
+            LTVector on(dest.x - q.x, 0.0f, dest.z - q.z);
+            const float d = on.Mag();
+            if (d < 1.0f || !BodyWayFree(ai, p, step))
+                continue;
+            if (d > 2.0f * dims.x + 16.0f)
+                on = on * ((2.0f * dims.x + 16.0f) / d);
+            LTVector under = q;
+            under.y -= dims.y + 30.0f;
+            if (!BodyWayFree(ai, q, on) || !RayHit(q, under, ai->m_hObject))
+                continue;
+            b.csAt = q;
+            b.csFrom = p;
+            b.csUntil = now + kCornerGo;
+            b.csLast = now;
+            b.sjSince = 0.0f;
+            ++g_cornerSteps;
+            if (g_cfg.debug)
+                Log("CORNERSTEP %s at %.0f %.0f %.0f for %.0f %.0f %.0f: %.0f beside", b.name.c_str(), p.x, p.y, p.z, dest.x, dest.y, dest.z, k * s);
+            return true;
+        }
+    return false;
+}
+
+// its sidestep: the strafe keys, looking where it looked (BotMgr_FaceMove leaves its path move alone meanwhile)
+void CornerDrive(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (b.csUntil <= 0.0f)
+        return;
+    LTVector rel = b.csAt - ai->GetPosition();
+    rel.y = 0.0f;
+    if (now > b.csUntil || rel.Mag() < 1.0f || !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()) || !ai->GetMovement()->IsStandingOn())
+    {
+        b.csUntil = 0.0f;
+        b.sjSince = 0.0f;
+        return;
+    }
+    const float fr = ai->GetForward().Dot(rel), rr = ai->GetRight().Dot(rel);
+    if (rr > 0.5f)
+        ai->StrafeRight(b.csAt);
+    else if (rr < -0.5f)
+        ai->StrafeLeft(b.csAt);
+    if (fr > 0.5f)
+        ai->Forward(b.csAt);
+    else if (fr < -0.5f)
+        ai->Reverse(b.csAt);
+}
+
+int g_lowLands = 0;      // bots.cfg lowland (LowLanding)
+// bots.cfg liftleave: most lifts of the maps go back a second or a few after they have arrived. A bot in a fight stood and shot, one on
+// its way turned to its next point first: the lift took it back, and again (UMP3 fusionreactor, where every start is a lift: 41 bots in 4
+// matches rode up and down, 13 % of all bots' time; fu_zman: two Predators for a minute, shooting at each other from two lifts). A
+// player walks off as it stops, whatever he looks at. So does the bot: with the keys, to the floor point beside the platform its path
+// goes on by, else the nearest one it has a free way to; then a new path. Not when its path takes the lift to its other end.
+namespace { const LTFLOAT kLiftOffTry = 3.0f, kLiftOffGo = 2.5f; }   // my choices
+int g_liftLeaves = 0;   // BODYSTAT line
+void LiftLeave(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_cfg.liftLeave || g_lifts.empty() || b.stage != 0)
+        return;
+    const LTVector p = ai->GetPosition(), dims = ai->GetDims();
+    const Vec3 feet(p.x, p.y - dims.y, p.z);
+    if (b.llUntil > 0.0f)
+    {
+        LTVector rel = b.llAt - p;
+        rel.y = 0.0f;
+        const int k = LiftUnder(feet, 0);
+        const bool off = k != b.llRode && ai->GetMovement()->IsStandingOn();
+        if (off || rel.Mag() < 4.0f || now > b.llUntil || ai->GetUp().y <= 0.9f || ai->IsNetted() || ai->IsStunned() ||
+            (k >= 0 && LiftDoor(k) && !LiftIsAt(LiftDoor(k), 0) && !LiftIsAt(LiftDoor(k), 1)))
+        {
+            if (g_cfg.debug)
+                Log("LIFTLEAVE %s %s at %.0f %.0f %.0f", b.name.c_str(), off || k < 0 ? "is off" : "is still on it", feet.x, feet.y, feet.z);
+            b.llUntil = 0.0f;
+            b.llRode = -1;
+            b.liftStops.clear();
+            b.liftAt = -1;
+            b.liftRide = false;
+            b.pathNodes.clear();
+            b.repathNow = b.fightRepath = true;
+            return;
+        }
+        // (the two keys nearest to its way: with both down for a few units to the side it swung from one door post to the other)
+        const float fr = ai->GetForward().Dot(rel), rr = ai->GetRight().Dot(rel), least = 0.38f * rel.Mag();
+        if (rr > least)
+            ai->StrafeRight(b.llAt);
+        else if (rr < -least)
+            ai->StrafeLeft(b.llAt);
+        if (fr > least)
+            ai->Forward(b.llAt);
+        else if (fr < -least)
+            ai->Reverse(b.llAt);
+        return;
+    }
+    const int k = LiftUnder(feet, 0);
+    Door* door = LiftDoor(k);
+    if (!door)
+    {
+        b.llRode = -1;
+        return;
+    }
+    const int level = LiftIsAt(door, 0) ? 0 : LiftIsAt(door, 1) ? 1 : -1;
+    if (level < 0)
+    {
+        b.llRode = k;
+        b.llRest = 0.0f;
+        return;
+    }
+    if (b.llRode != k)
+        return;   // it stepped onto it here
+    if (b.llRest <= 0.0f)
+        b.llRest = now;
+    const avp2bots::LiftInfo& l = g_nav.Lifts()[k];
+    if (now - b.llRest > kLiftOffTry || l.node[level] < 0 || ai->GetUp().y <= 0.9f || !ai->GetMovement()->IsStandingOn() || ai->IsNetted() || ai->IsStunned())
+    {
+        if (now - b.llRest > kLiftOffTry)
+            b.llRode = -1;
+        return;
+    }
+    // where its path gets off, if that is here
+    int to = -1;
+    for (size_t i = b.liftStops.size(); i-- > 0;)
+        if (b.liftStops[i].lift == k)   // the last one: the stops of the ride so far are still in the list
+        {
+            if (b.liftStops[i].level != level)
+            {
+                b.llRode = -1;
+                return;   // to the other end
+            }
+            if (b.liftStops[i].kind == 2)
+                to = b.liftStops[i].to;
+            break;
+        }
+    const std::vector<avp2bots::NavLink>& ls = g_nav.Node(l.node[level]).links;
+    float best = 1e9f;
+    for (size_t i = 0; i < ls.size(); ++i)
+    {
+        if (ls[i].kind != avp2bots::NAV_LIFT || ls[i].to == l.node[1 - level] || ls[i].blocked || ls[i].portal.y > feet.y + 24.0f ||
+            ls[i].portal.y < feet.y - 300.0f)
+            continue;
+        const LTVector at(ls[i].portal.x, p.y, ls[i].portal.z);
+        const float d = (at - p).Mag() - (ls[i].to == to ? 1000.0f : 0.0f);
+        if (d >= best || !BodyWayFree(ai, p, at - p))
+            continue;
+        best = d;
+        b.llAt = at;
+    }
+    if (best > 1e8f)
+        return;   // (its doors are still shut)
+    b.llUntil = now + kLiftOffGo;
+    ++g_liftLeaves;
+    if (g_cfg.debug)
+        Log("LIFTLEAVE %s goes off %s at %.0f %.0f %.0f for %.0f %.0f, %.1f s after it stopped", b.name.c_str(), l.door.c_str(), feet.x, feet.y, feet.z,
+            b.llAt.x, b.llAt.z, (float)(now - b.llRest));
+}
+
+// bots.cfg cornerslip: a body is as wide as it is, and a point of its way counts as reached from 1.1 half-widths away: it cut the corner
+// and pushed with one shoulder against it, a unit or two too far over (a fifth of all pushes on the UMP3 Evac maps: the way before
+// its middle was free). A player steps aside. Returns the free side (-1 left, 1 right of its way), 0: something else holds it.
+const LTFLOAT kSlipTime = 0.35f;   // my choice
+float CornerSide(CAI* ai)
+{
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    if (!mv || ai->GetUp().y <= 0.9f)
+        return 0.0f;
+    const LTVector p = ai->GetPosition(), dims = ai->GetDims();
+    LTVector dir = mv->BotGetDest() - p;
+    dir.y = 0.0f;
+    if (dir.Mag() < 4.0f)
+        return 0.0f;
+    dir.Norm();
+    const LTVector side(dir.z, 0.0f, -dir.x);
+    bool held[3] = {false, false, false};
+    for (int s = 0; s < 3; ++s)
+        for (int h = 0; h < 3; ++h)
+        {
+            IntersectQuery q;
+            IntersectInfo info;
+            q.m_From = p + side * ((s - 1) * (dims.x - 0.5f));
+            q.m_From.y += h == 0 ? 28.0f - dims.y : h == 1 ? 0.0f : dims.y - 8.0f;
+            q.m_To = q.m_From + dir * (dims.x + (s == 1 ? 12.0f : 3.0f));
+            q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+            q.m_FilterFn = NULL;
+            if (!g_pLTServer->IntersectSegment(&q, &info))
+                continue;
+            if (info.m_hObject && dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(info.m_hObject)))
+                return 0.0f;
+            held[s] = true;
+        }
+    return held[1] || held[0] == held[2] ? 0.0f : held[0] ? 1.0f : -1.0f;
+}
+
+// bots.cfg overpath: a run off an edge goes far: over the shaft it should have dropped into and onto its other side (UMP3 lc_weyland-yutani_station
+// 6056 1456 1000, 400 over a hole 190 wide: every match), and the bot followed the lower floor's waypoints on the upper one into a wall, 0.6 s,
+// a jump, 0.6 s more. FellBelow's other half: the place it goes to lies 100 or more below its feet with a floor between, for kOverTime.
+bool OverPath(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const float kOverRise = 100.0f;                        // my choices, as FellBelow's
+    const LTFLOAT kOverTime = 0.4f, kOverGap = 4.0f;
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    CharacterMovement* m = ai->GetMovement();
+    if (!g_cfg.overPath || !mv || !m->IsStandingOn() || ai->GetUp().y < 0.9f || !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+    {
+        b.overAt = 0.0f;
+        return false;
+    }
+    const LTVector p = ai->GetPosition(), d = mv->BotGetDest();
+    const float feet = p.y - ai->GetDims().y;
+    LTVector hit;
+    if (d.y > feet - kOverRise + ai->GetDims().y || !RayHit(d, LTVector(d.x, feet + 4.0f, d.z), ai->m_hObject, &hit))
+    {
+        b.overAt = 0.0f;
+        return false;
+    }
+    if (b.overAt == 0.0f)
+        b.overAt = now;
+    if (now - b.overAt < kOverTime || now - b.fellAt < kOverGap)
+        return false;
+    b.fellAt = now;
+    b.overAt = b.sjSince = 0.0f;
+    b.pathNodes.clear();
+    b.repathNow = b.fightRepath = true;
+    b.moveBreak = now + 0.5f;
+    Log("OVERPATH %s at %.0f %.0f %.0f, its path is %.0f lower: new path", b.name.c_str(), p.x, p.y, p.z, p.y - d.y);
+    return true;
+}
+
+// bots.cfg slidehop: a low bank steeper than 45 degrees (UMP3 dm_jungle: 17 to 20 high, 62 degrees) is a step for the graph, but the engine
+// steps up upright faces only: the body ran up a little and slid back, for 10 s, and as it moved the push detector never spoke. A player
+// jumps: so does a bot that came no nearer to its waypoint for kSlideTime with such a slope at its feet; after two jumps the link is left.
+bool SlideHop(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const LTFLOAT kSlideTime = 0.7f;      // my choices
+    const float kSlideGain = 4.0f;
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    CharacterMovement* m = ai->GetMovement();
+    if (!g_cfg.slideHop || !mv || ai->GetUp().y < 0.9f || !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+    {
+        b.slAt = 0.0f;
+        return false;
+    }
+    const LTVector p = ai->GetPosition(), d = mv->BotGetDest(), dims = ai->GetDims();
+    LTVector dir(d.x - p.x, 0.0f, d.z - p.z);
+    const float far_ = dir.Mag();
+    const bool same = b.slAt > 0.0f && (d - b.slDest).MagSqr() < 64.0f;
+    if (!same || far_ < b.slBest - kSlideGain)
+    {
+        if (!same)
+            b.slHops = 0;
+        b.slDest = d;
+        b.slBest = far_;
+        b.slAt = now;
+        return false;
+    }
+    if (now - b.slAt < kSlideTime || !m->IsStandingOn() || far_ < 1.0f)
+        return false;
+    b.slAt = now;
+    dir = dir * (1.0f / far_);
+    const LTVector side(dir.z, 0.0f, -dir.x);
+    bool bank = false;
+    for (int s = -1; s <= 1 && !bank; ++s)
+    {
+        IntersectQuery q;
+        IntersectInfo info;
+        q.m_From = p + side * ((float)s * (dims.x - 1.0f)) + LTVector(0.0f, 4.0f - dims.y, 0.0f);
+        q.m_To = q.m_From + dir * (dims.x + 24.0f);
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        q.m_FilterFn = LegRayFilter;
+        q.m_pUserData = ai->m_hObject;
+        bank = g_pLTServer->IntersectSegment(&q, &info) && info.m_Plane.m_Normal.y > 0.2f && info.m_Plane.m_Normal.y < 0.7072f;
+    }
+    if (!bank)
+        return false;
+    Log("SLIDEHOP %s at %.0f %.0f %.0f: %s", b.name.c_str(), p.x, p.y, p.z, b.slHops < 2 ? "jump" : "new path");
+    if (++b.slHops > 2)
+    {
+        b.slHops = 0;
+        LeaveStuckLink(b, ai, now);
+        return true;
+    }
+    b.sjSince = 0.0f;
+    b.sjJumpUntil = now + kSjHold;
+    ArmJump(ai);
+    return true;
+}
+
+// bots.cfg wedgefree: the engine lets a body get a unit or two into a solid: pitchblack's double door drags a bot that stands against the
+// leaf along into the leaf's pocket (408 99 -518, a bot in 3 of 4 matches). It then falls without moving, faster and faster (33000 units a
+// second), can neither walk nor jump, holds the door, and was removed after 20 s. It is put beside the solid: the nearest place its body
+// fits, 24 units at most.
+void WedgeUpkeep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const LTFLOAT kWedgeTime = 0.5f;     // my choices: a fall this fast moves on 300 units in that time
+    const float kWedgeSpeed = 600.0f;
+    CharacterMovement* m = ai->GetMovement();
+    const LTVector p = ai->GetPosition();
+    if (!g_cfg.wedgeFree || m->IsStandingOn() || m->GetVelocity().y > -kWedgeSpeed || (p - b.wedgePos).MagSqr() > 4.0f || b.wedgeSince == 0.0f)
+    {
+        b.wedgePos = p;
+        b.wedgeSince = now;
+        return;
+    }
+    if (now - b.wedgeSince < kWedgeTime)
+        return;
+    b.wedgeSince = now;
+    const LTVector dims = ai->GetDims();
+    static const float away[] = {2.0f, 4.0f, 8.0f, 12.0f, 16.0f, 24.0f};
+    for (int r = 0; r < 6; ++r)
+        for (int k = 0; k < 9; ++k)
+        {
+            const float ang = (float)k * 3.14159265f / 4.0f;
+            const LTVector q = k == 8 ? p + LTVector(0.0f, away[r], 0.0f) : p + LTVector(cosf(ang) * away[r], 0.0f, sinf(ang) * away[r]);
+            bool fits = true;
+            for (int e = 0; e < 8 && fits; ++e)
+            {
+                // from the middle to the box's sides and corners, at five heights
+                const float ex = (e == 0 || e == 1 || e == 7) ? 1.0f : (e >= 3 && e <= 5) ? -1.0f : 0.0f;
+                const float ez = (e >= 1 && e <= 3) ? 1.0f : (e >= 5) ? -1.0f : 0.0f;
+                for (int h = -2; h <= 2 && fits; ++h)
+                {
+                    const LTVector c = q + LTVector(0.0f, 0.5f * (float)h * (dims.y - 1.0f), 0.0f);
+                    fits = !RayHit(c, c + LTVector(ex * dims.x, 0.0f, ez * dims.z), ai->m_hObject);
+                }
+            }
+            if (!fits || RayHit(q, q + LTVector(0.0f, dims.y - 1.0f, 0.0f), ai->m_hObject) || RayHit(q, q - LTVector(0.0f, dims.y - 1.0f, 0.0f), ai->m_hObject) ||
+                RayHit(p, q, ai->m_hObject))
+                continue;
+            LTVector to = q;
+            m->SetVelocity(LTVector(0.0f, 0.0f, 0.0f));
+            g_pLTServer->SetObjectPos(ai->m_hObject, &to);
+            b.repathNow = b.fightRepath = true;
+            Log("WEDGED %s at %.1f %.1f %.1f: moved to %.1f %.1f %.1f", b.name.c_str(), p.x, p.y, p.z, q.x, q.y, q.z);
+            return;
+        }
+    if (g_cfg.debug)
+        Log("WEDGED %s at %.1f %.1f %.1f: no room within 24", b.name.c_str(), p.x, p.y, p.z);
+}
+
+// bots.cfg lineback: a fight's side steps take a bot 40 to 90 units off its path, and its move goes on straight for its point,
+// up to 2000 units ahead: with a wall's corner in between it pushed 0.6 s, jumped, pushed 0.6 s more, and a sound link was blamed for
+// 60 s (UMP3: 74 of the 211 pushes measured on 2026-12-25). Or it slid off the edge a drop starts from and ran against
+// the ledge from below, the landing at its feet (dm_infestation 2416 1 2249). Held in place for kLineTime by something in its straight
+// way, a bot kLineOff or more beside its path's line, or whose next path starts further along the one it has, takes a new path at once
+// (its start waypoint is one it can walk to: StartNode); no link is blamed. Once in kLineGap: then the pushing decides.
+namespace {
+const LTFLOAT kLineTime = 0.2f, kLineGap = 4.0f;   // my choices
+const float kLineOff = 20.0f;                      // a waypoint's place in its 16-unit cell, and a bit
+}
+int g_lineBacks = 0;   // NAVSTAT line
+
+// something solid in a body's straight way (at the height of its knees and its middle, both sides), up to 'reach' of it
+bool BodyBlocked(CAI* ai, const LTVector& p, const LTVector& to, float reach)
+{
+    const LTVector dims = ai->GetDims();
+    LTVector way = to - p;
+    const float flat = sqrtf(way.x * way.x + way.z * way.z);
+    if (flat < 1.0f)
+        return false;
+    const LTVector side = LTVector(way.z, 0.0f, -way.x) * ((dims.x - 2.0f) / flat);
+    if (flat > reach)
+        way = way * (reach / flat);
+    for (int h = 0; h < 2; ++h)
+        for (int s = -1; s <= 1; s += 2)
+        {
+            const LTVector from = p + side * (float)s + LTVector(0.0f, h ? 0.0f : 40.0f - dims.y, 0.0f);
+            if (RayHit(from, from + way, ai->m_hObject))
+                return true;
+        }
+    return false;
+}
+
+bool LineBack(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_cfg.lineBack || b.stage != 0 || now - b.sjSince < kLineTime || now - b.lineAt < kLineGap || b.pathNodes.empty() ||
+        ai->GetUp().y <= 0.9f || !ai->GetMovement()->IsStandingOn() || !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        return false;
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    if (!mv)
+        return false;
+    const LTVector p = ai->GetPosition(), d = mv->BotGetDest();
+    // right under its point (it fell from there, or a step of its path's jumps was not reached): there is no way straight up
+    const bool under = (d.x - p.x) * (d.x - p.x) + (d.z - p.z) * (d.z - p.z) < 64.0f;
+    if (under && d.y - p.y < 60.0f)
+        return false;
+    // bots.cfg linejump: under a ledge of its way that a jump takes it up to, that jump comes first (UMP3 evac_london_sewer 4488 -2958
+    // -5265, a gutter 80 deep beside the way with no way out of it in the graph: a Marine without a path was in there for 100 to 238 s)
+    if (g_cfg.lineJump && b.species != BOT_ALIEN && !under && d.y - p.y > 40.0f && d.y - p.y < 88.0f &&
+        !(b.spushJumps > 0 && (p - b.spushPos).Mag() < kSpushSpot))
+        return false;
+    g_rayNoDoors = true;   // (a door in its way opens, or PushesDoor sees to it)
+    const bool wall = under || BodyBlocked(ai, p, LTVector(d.x, p.y, d.z), ai->GetDims().x + 40.0f);
+    g_rayNoDoors = false;
+    if (!wall)
+        return false;
+    int from = -1, to = -1;
+    float dist = 0.0f;
+    const bool off = !StuckLinkOf(b, ai, &from, &to, &dist) || dist >= kLineOff || under;
+    const int start = StartNode(ai);
+    bool ahead = false, seen = false;
+    for (size_t k = 0; k < b.pathNodes.size() && !off && !ahead; ++k)
+    {
+        seen = seen || b.pathNodes[k] == to;
+        ahead = seen && b.pathNodes[k] == start;
+    }
+    if (start < 0 || (!off && !ahead))
+        return false;
+    ++g_lineBacks;
+    if (g_cfg.debug)
+        Log("LINEBACK %s at %.0f %.0f %.0f for %.0f %.0f %.0f: %s %d -> %d by %.0f, new path from %d", b.name.c_str(), p.x, p.y, p.z,
+            d.x, d.y, d.z, off ? "beside" : "past", from, to, dist, start);
+    b.lineAt = now;
+    b.sjSince = 0.0f;
+    b.pathNodes.clear();
+    b.repathNow = b.fightRepath = true;
+    b.moveBreak = now + 0.5f;
+    return true;
+}
+
+// bots.cfg pointheld (hook pointheld, CAIStrategyMove::UpdateMoveTo): a point counts as reached within 1 unit of it. One as far from
+// a wall as an Alien is wide (24), with a ladder's frame or a sill in front of the wall, stays 2 to 6 units away for good: the
+// Alien pushed, jumped and left the link to the wall climb it stood at (dm_onestepcloser -408 -832 680: every match; one push in ten
+// on five maps). Held in place for kHeldTime within kHeldNear of its point, on its level, it is there.
+namespace { const LTFLOAT kHeldTime = 0.25f; const float kHeldNear = 10.0f; }   // my choices
+int g_pointHelds = 0;   // NAVSTAT line
+int g_clipWets = 0;     // NAVSTAT line: glides out of the water that ended as swimming (clipwet)
+int g_springHangs = 0;  // NAVSTAT line: spring jumps past an overhanging ledge (springhang)
+
+bool PointHeldUpkeep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_cfg.pointHeld || now - b.sjSince < kHeldTime || ai->GetUp().y <= 0.9f || !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        return false;
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    if (!mv)
+        return false;
+    const LTVector p = ai->GetPosition(), d = mv->BotGetDest();
+    if ((d.x - p.x) * (d.x - p.x) + (d.z - p.z) * (d.z - p.z) > kHeldNear * kHeldNear || fabsf(d.y - p.y) > 24.0f || LiftStopOf(b, ai, d))
+        return false;
+    b.heldAt = d;
+    b.heldUntil = now + 0.5f;
+    b.moveBreak = now + 0.5f;
+    b.sjSince = 0.0f;
+    ++g_pointHelds;
+    if (g_cfg.debug)
+        Log("POINTHELD %s at %.0f %.0f %.0f, %.1f from its point", b.name.c_str(), p.x, p.y, p.z, sqrtf((d.x - p.x) * (d.x - p.x) + (d.z - p.z) * (d.z - p.z)));
+    return true;
+}
+
+// bots.cfg smallstep: the engine takes a body up a step of 25 units (DEFAULT_STAIRSTEP_HEIGHT), but not one higher than half
+// the body: a facehugger or a chestburster (15 from its middle to the floor) stopped at every 16-unit step of ordinary
+// stairs until the stuck jump took it up one (2.7 s a step, UMP3 dm_labyrinth, dm_avppiramid). Players jump up the stairs or
+// crawl over them: so does the bot, as soon as such a step is right before it and there is room above it.
+namespace {
+const float kSmallBody = 25.0f;      // half height under the engine's step
+const float kSmallRise = 48.0f;      // higher ones are walls (its jump rises about 75); my choice
+const float kSmallAhead = 14.0f;     // my choice
+}
+
+bool SmallStep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const LTVector dims = ai->GetDims();
+    CharacterMovement* m = ai->GetMovement();
+    const CharacterMovementState cms = m->GetMovementState();
+    if (!g_cfg.smallStep || b.species != BOT_ALIEN || dims.y >= kSmallBody || now < b.sjNext || !m->IsStandingOn() || ai->GetUp().y < 0.9f ||
+        !(cms == CMS_RUNNING || cms == CMS_WALKING || cms == CMS_IDLE || cms == CMS_CRAWLING) ||
+        !(m->GetControlFlags() & CM_FLAG_DIRECTIONAL) || !dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        return false;
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    if (!mv)
+        return false;
+    const LTVector p = ai->GetPosition();
+    LTVector dir = mv->BotGetDest() - p;
+    dir.y = 0.0f;
+    if (dir.Mag() < 1.0f)
+        return false;
+    dir.Norm();
+    IntersectQuery q;
+    IntersectInfo info;
+    q.m_From = p;
+    q.m_From.y += -dims.y + (dims.y < 16.0f ? dims.y : 16.0f) - 1.0f;     // what is lower it walks up
+    q.m_To = q.m_From + dir * (dims.x + kSmallAhead);
+    q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+    q.m_FilterFn = NULL;
+    if (!g_pLTServer->IntersectSegment(&q, &info) || fabsf(info.m_Plane.m_Normal.y) > 0.3f ||
+        dynamic_cast<CCharacter*>(g_pLTServer->HandleToObject(info.m_hObject)) || dynamic_cast<Door*>(g_pLTServer->HandleToObject(info.m_hObject)))
+        return false;
+    q.m_From.y = p.y - dims.y + kSmallRise;
+    q.m_To = q.m_From + dir * (dims.x + kSmallAhead + 16.0f);
+    if (g_pLTServer->IntersectSegment(&q, &info))
+        return false;
+    b.sjNext = now + 0.3f;
+    b.sjSince = 0.0f;
+    b.sjJumpUntil = now + kSjHold;
+    ArmJump(ai);
+    if (g_cfg.debug)
+        Log("SMALLSTEP %s hops at %.0f %.0f %.0f dims %.0f %.0f", b.name.c_str(), p.x, p.y, p.z, dims.x, dims.y);
+    return true;
+}
+
+// what the STUCK report needs to know of the time between its looks (bots.cfg stuckfar)
+void StuckFarUpkeep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    const LTVector p = ai->GetPosition();
+    if (b.farFor != b.checkTime)
+    {
+        b.farFor = b.checkTime;
+        b.farMax = 0.0f;
+    }
+    const float d = (p - b.checkPos).Mag();
+    if (d > b.farMax)
+        b.farMax = d;
+    bool fights = b.feeding || ai->IsNetted() || ai->IsStunned();
+    if (!fights && ai->HasTarget())
+    {
+        fights = !IsAlien(ai);
+        if (HOBJECT h = fights ? LTNULL : ai->GetTarget().GetObject().GetHOBJECT())
+        {
+            LTVector t;   // (an Alien that stands with its enemy out of reach is stuck: the report's own rule)
+            g_pLTServer->GetObjectPos(h, &t);
+            fights = (t - p).MagSqr() <= 250.0f * 250.0f;
+        }
+    }
+    if (fights || b.calmFrom <= 0.0f || b.calmFrom > now)
+        b.calmFrom = now;
 }
 
 void StuckJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now)
 {
+    StuckFarUpkeep(b, ai, now);
     if (!g_cfg.stuckJump)
         return;
+    if (b.csUntil > 0.0f || b.llUntil > 0.0f)
+        return;
+    if (b.slipUntil > 0.0f)
+    {
+        const LTVector at = ai->GetPosition();
+        const float moved = (at - b.slipPos).Mag();
+        if (now < b.slipUntil && moved < 40.0f && CornerSide(ai) == b.slipSide)
+        {
+            LTVector dir = ai->GetMovePtr()->BotGetDest() - at;   // (CornerSide found one)
+            dir.y = 0.0f;
+            dir.Norm();
+            ai->GetRight().Dot(LTVector(dir.z, 0.0f, -dir.x) * b.slipSide) > 0.0f ? ai->StrafeRight() : ai->StrafeLeft();
+            return;
+        }
+        if (g_cfg.debug)
+            Log("CORNERSLIP %s at %.0f %.0f %.0f: %.0f units %s, %s", b.name.c_str(), b.slipPos.x, b.slipPos.y, b.slipPos.z, moved,
+                b.slipSide < 0.0f ? "left" : "right", now < b.slipUntil ? "free" : "still held");
+        if (now >= b.slipUntil)
+            b.sjNext = now;   // it did not help: no second lost
+        b.slipUntil = 0.0f;
+    }
+    if (b.liftHoldAt > 0.0f && now - b.liftHoldAt < 0.5f)
+    {
+        b.sjSince = 0.0f;   // waiting for a lift, or riding it
+        b.sjJumpUntil = 0.0f;
+        return;
+    }
     if (b.sjJumpUntil > 0.0f)
     {
         ai->Jump();
@@ -11808,6 +18823,8 @@ void StuckJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now)
             b.sjJumpUntil = 0.0f;
         return;
     }
+    if (SmallStep(b, ai, now) || OverPath(b, ai, now) || SlideHop(b, ai, now))
+        return;
     CharacterMovement* m = ai->GetMovement();
     const CharacterMovementState cms = m->GetMovementState();
     const LTVector& p = ai->GetPosition();
@@ -11823,19 +18840,39 @@ void StuckJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now)
         b.sjSince = now;
         return;
     }
+    if (PointHeldUpkeep(b, ai, now) || FellBelow(b, ai, now) || LineBack(b, ai, now) || CornerStep(b, ai, now))
+        return;
     if (now - b.sjSince < (g_cfg.stuckPush ? kSpushTime : kSjTime) || now < b.sjNext)
         return;
     b.sjSince = now;
     if (g_cfg.stuckPush)
     {
         b.sjNext = now + kSpushGap;
+        if (PushesDoor(b, ai, now) || WaitsForDoor(p) || LiftGateStart(b, ai, now))
+            return;
+        if (g_cfg.cornerSlip && ((p - b.slipPos).Mag() > 24.0f || now - b.slipAt > 5.0f))
+        {
+            const float side = CornerSide(ai);
+            if (side != 0.0f)
+            {
+                b.slipSide = side;
+                b.slipPos = p;
+                b.slipAt = now;
+                b.slipUntil = now + kSlipTime;
+                return;
+            }
+        }
         if (b.spushJumps > 0 && (p - b.spushPos).Mag() < kSpushSpot)
         {
             // the jump did not free it: this link cannot be passed
+            if (g_cfg.debug)
+                LogPushWhy(b, ai, "leave");
             b.spushJumps = 0;
             LeaveStuckLink(b, ai, now);
             return;
         }
+        if (g_cfg.debug)
+            LogPushWhy(b, ai, "first");
         b.spushPos = p;
         b.spushJumps = 1;
         ++g_spushJumps;
@@ -11963,6 +19000,42 @@ void TravelJumpUpkeep(Bot& b, CAI* ai, LTFLOAT now, const AIAction* act)
         Log("TJUMP %s class=%s leg=%.0f allow=%d", b.name.c_str(), ClassName(b), rel.Mag(), ai->GetMovement()->GetCharacterVars()->m_bAllowJump ? 1 : 0);
 }
 
+#include "BotVoid.inl"   // falls into a void (bots.cfg voidtrace, airaccel, glidestop, airsteer, edgebrake, pouncevoid)
+
+namespace {
+// bots.cfg acidout: in and out of a liquid that hurts. In: a new path at once, the old one goes on against the side of the pool
+void AcidTick(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_nav.HasAcid() || now < b.acidNext)
+        return;
+    b.acidNext = now + 0.2f;
+    const LTVector& p = ai->GetPosition();
+    if (BotMgr_AcidNode(ai) >= 0)
+    {
+        if (now - b.acidSeen > 2.0f)
+        {
+            b.acidAt = now;
+            const int out = BotMgr_AcidExit(ai);
+            Log("ACIDIN %s class=%s at %.0f %.0f %.0f, the way out is %d; it left the floor: %s", b.name.c_str(), ClassName(b), p.x, p.y, p.z, out, g_air[b.name].cause.c_str());
+            if (out >= 0)
+            {
+                b.pathNodes.clear();
+                b.swimOuts.clear();
+                b.repathNow = true;
+                b.fightRepath = true;
+            }
+        }
+        b.acidSeen = now;
+    }
+    else if (b.acidAt > 0.0f && now - b.acidSeen > 1.0f)
+    {
+        if (now - b.acidSeen < 3.0f)
+            Log("ACIDOUT %s class=%s after %.1f s at %.0f %.0f %.0f", b.name.c_str(), ClassName(b), (float)(b.acidSeen - b.acidAt), p.x, p.y, p.z);
+        b.acidAt = 0.0f;
+    }
+}
+} // namespace
+
 void BotMgr_CombatMove(CAI* pAI)
 {
     if (!g_navLoaded || !pAI)
@@ -11974,6 +19047,11 @@ void BotMgr_CombatMove(CAI* pAI)
     CombatMove& c = b.cm;
     const LTFLOAT now = g_pLTServer->GetTime();
     float dt = c.lastTime > 0.0f ? (float)(now - c.lastTime) : 0.0f;
+    NoWayUpkeep(b, pAI, now);
+    LiftFree(b, pAI, now);
+    AcidTick(b, pAI, now);
+    SwimUpkeep(b, pAI, now);
+    WedgeUpkeep(b, pAI, now);
     SpringUpkeep(b, pAI, now);
     // (bots.cfg stuckpush: a bot whose move heads for a ledge top it cannot spring onto from where it stands, as one
     // fallen under it far from the jump's floor point, is no longer left pushing: reachlevel keeps that point)
@@ -11984,6 +19062,8 @@ void BotMgr_CombatMove(CAI* pAI)
         CrouchJumpUpkeep(b, pAI, now, dt);
         StuckJumpUpkeep(b, pAI, now);
     }
+    CornerDrive(b, pAI, now);
+    LiftLeave(b, pAI, now);
     if (dt < 0.0f)
         dt = 0.0f;
     if (dt > 0.25f)
@@ -12028,6 +19108,51 @@ void BotMgr_CombatMove(CAI* pAI)
 // than kFaceBack behind the bot's back when it cannot run backward keeps the stock turn.
 const float kFaceMin = 150.0f;   // my choice: closer, the path leads at the target anyway
 
+// bots.cfg faceedge: with the keys a body runs in eight directions only: a leg at 10 degrees from the enemy is run at 45 until the sideways part
+// is done, up to 250 units beside the line, and off a bridge (UMP3 sniperzone 2: Predators and Marines left it 20 to 36 degrees off their way).
+// There a player looks where he runs: so does the bot, to the end of that leg or for a second.
+bool FaceOverEdge(Bot& b, CAI* ai, const LTVector& pos, const LTVector& face, const LTVector& rel, bool canBack, const LTVector& vDest)
+{
+    if (!g_cfg.faceEdge)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if (now < b.feUntil && fabsf(b.feX - vDest.x) + fabsf(b.feZ - vDest.z) < 8.0f)
+        return true;
+    const LTVector right(face.z, 0.0f, -face.x);
+    const float fr = face.Dot(rel), rr = right.Dot(rel), len = rel.Mag();
+    LTVector d(0.0f, 0.0f, 0.0f);
+    if (fabsf(rr) > 2.0f)
+        d += right * (rr > 0.0f ? 1.0f : -1.0f);
+    if (fr > 2.0f || (canBack && fr < -2.0f))
+        d += face * (fr > 0.0f ? 1.0f : -1.0f);
+    const float m = d.Mag();
+    if (m < 1.1f)                        // (one key: straight on, or nearly)
+        return false;
+    d /= m;
+    const LTVector way = rel / len;
+    if (d.Dot(way) > 0.995f)
+        return false;
+    const float most = Min(Min(fabsf(rr), fabsf(fr)) * 1.414f, len);   // so far both keys are down
+    for (int i = 1; i <= 3; ++i)
+    {
+        const float t = 40.0f * i;
+        if (t > most + 39.0f)
+            break;
+        const float s = Min(t, most);
+        if (FloorUnder(ai, pos + d * s) || RayHit(pos, pos + d * s, ai->m_hObject))
+            continue;
+        if (!FloorUnder(ai, pos) || !FloorUnder(ai, pos + way * s) || RayHit(pos, pos + way * s, ai->m_hObject))
+            return false;                // (the way itself goes over an edge: a drop)
+        b.feX = vDest.x;
+        b.feZ = vDest.z;
+        b.feUntil = now + 1.0f;
+        if (g_cfg.voidTrace || g_cfg.debug)
+            Log("FACEEDGE %s at %.0f %.0f %.0f: %.0f degrees off its way to %.0f %.0f", b.name.c_str(), pos.x, pos.y, pos.z, acosf(Max(-1.0f, Min(1.0f, d.Dot(way)))) * 57.3f, vDest.x, vDest.z);
+        return true;
+    }
+    return false;
+}
+
 bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
 {
     if (!pAI || g_bots.empty())
@@ -12039,7 +19164,8 @@ bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
         pb->fmWhy = 0;
     }
     // bots.cfg dodgejump: a dodging bot's path move leaves it alone (it would turn it and cap its sideways speed)
-    if (pb && pb->dodgeUntil > 0.0f)
+    // (nor one that steps aside past a corner: bots.cfg cornerstep)
+    if (pb && (pb->dodgeUntil > 0.0f || pb->csUntil > 0.0f || pb->llUntil > 0.0f))
     {
         pb->fmWhy = 1;
         return true;
@@ -12073,6 +19199,8 @@ bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
     face.Norm();
     // without a run-backward the leg must not point behind the bot (more than 100 degrees from the target)
     if (!canBack && face.Dot(rel) < -0.17f * relLen)
+        return false;
+    if (FaceOverEdge(*pb, pAI, pos, face, rel, canBack, vDest))
         return false;
     pAI->SnapTurn(face);
     const float fr = pAI->GetForward().Dot(rel);
@@ -12119,6 +19247,8 @@ bool BotMgr_FaceMove(CAI* pAI, const LTVector& vDest, bool bReverse)
 // whose path goes on with another move-to point keeps its speed and thinks on the next frame (the AI's next leg turns
 // it; AIActionMoveTo caps the sideways speed). A path's end and the legs before a jump, drop or ladder keep the stop.
 int g_pathFlows = 0, g_flowEdges = 0;   // AMBSTAT line
+int g_startWalls = 0;   // StartNode: AMBSTAT line
+int g_skipKept = 0;     // skipclear: NAVSTAT line
 
 // bots.cfg flowedge: the floor ends within a body past the point along the bot's way in (a walkway's corner, a ladder's
 // shaft): the bot would carry its speed over the edge while it turns onto the next leg. 2026-12-19 A/B (4 maps x 6
@@ -12139,6 +19269,20 @@ bool FlowEdge(CAI* pAI, const LTVector& md)
     return !RayHit(probe, LTVector(probe.x, md.y - dims.y - 72.0f, probe.z), pAI->m_hObject);
 }
 
+bool BotMgr_CrawlStep(CAI* pAI, const LTVector& vDest)
+{
+    if (!g_cfg.crawlReach || !pAI || g_bots.empty())
+        return false;
+    const Bot* b = FindBot(pAI->m_hObject);
+    if (!b)
+        return false;
+    const Vec3 d(vDest.x, vDest.y, vDest.z);
+    for (size_t i = 0; i < b->crawlSteps.size(); ++i)
+        if (avp2bots::DistXZ(d, b->crawlSteps[i]) < 4.0f)
+            return true;
+    return false;
+}
+
 bool BotMgr_PathFlow(CAI* pAI)
 {
     if (!g_cfg.pathFlow || !pAI || g_bots.empty())
@@ -12155,7 +19299,8 @@ bool BotMgr_PathFlow(CAI* pAI)
     const LTVector& md = mv->BotGetDest();
     const Vec3 dest(md.x, md.y, md.z);
     for (size_t i = 0; i < pb->drops.size(); ++i)
-        if (avp2bots::DistXZ(dest, pb->drops[i].first) < 8.0f)
+        if (avp2bots::DistXZ(dest, pb->drops[i].first) < 8.0f ||
+            (g_cfg.dropTurn && i < pb->dropsBack.size() && pb->dropsBack[i] && avp2bots::DistXZ(dest, pb->drops[i].second) < 8.0f))
             return false;
     if (g_cfg.flowEdge && FlowEdge(pAI, md))
     {
@@ -12238,7 +19383,7 @@ bool BotMgr_ZigZag(CAI* pAI, LTVector& vDest)
     return false;
 }
 
-extern int g_pathFlows, g_dodges, g_dodgeAir, g_dodgeFail, g_spushJumps, g_spushLeaves, g_reachHolds, g_reachRepaths, g_popWalks;   // (AMBSTAT line, below)
+extern int g_dropTurns, g_pathFlows, g_dodges, g_dodgeAir, g_dodgeFail, g_spushJumps, g_spushLeaves, g_reachHolds, g_reachRepaths, g_popWalks;   // (AMBSTAT line, below)
 
 namespace {
 
@@ -12256,6 +19401,9 @@ struct AmbushSpot
     Vec3 enter;      // floor point in front of the wall
     Vec3 wall;       // the point on the wall face (below the lip)
     Vec3 normal;     // the wall's normal (horizontal)
+    int to;          // the ledge's waypoint
+    bool leap;       // no wall at the foot: a leap to it, at height lowY
+    float lowY;
 };
 std::vector<AmbushSpot> g_ambushSpots;
 std::vector<LTVector> g_startPos;   // every start point (busy places; chestbursters hide away from them)
@@ -12268,6 +19416,7 @@ int g_approachBiased = 0, g_approachClimbs = 0;
 int g_springTries = 0, g_springUp = 0, g_springLow = 0;   // bots.cfg springjump (AMBSTAT line)
 int g_highDropPaths = 0;   // bots.cfg highdrop: paths taking at least one high drop (AMBSTAT line)
 extern int g_jumpArmed, g_jumpRefused;
+extern int g_meetTrips, g_meetStale;   // bots.cfg meet
 
 const float kTrafficCell = 128.0f;
 // a spot's wall point is above a standing Predator (DefaultDims y 60: 120 units tall) and at most 480 above the
@@ -12291,6 +19440,34 @@ void AddTraffic(const Vec3& p, float w)
     g_traffic[TrafficKey(p.x, p.y, p.z)] += w;
 }
 
+void FindLowBrims()
+{
+    g_lowBrims.clear();
+    for (int i = 0; g_cfg.brimLow && g_navLoaded && i < g_nav.NodeCount(); ++i)
+    {
+        const std::vector<avp2bots::NavLink>& ls = g_nav.Node(i).links;
+        for (size_t k = 0; k < ls.size(); ++k)
+        {
+            if (ls[k].kind != avp2bots::NAV_DROP || ls[k].high || ls[k].head >= 144.0f)
+                continue;
+            const Vec3& at = ls[k].portal;
+            IntersectQuery q;
+            IntersectInfo info;
+            q.m_From = LTVector(at.x, at.y + 40.0f, at.z);
+            q.m_To = LTVector(at.x, at.y + 160.0f, at.z);
+            q.m_Flags = IGNORE_NONSOLID;
+            q.m_FilterFn = NULL;
+            const float clear = g_pLTServer->IntersectSegment(&q, &info) ? info.m_Point.y - at.y : 160.0f;
+            if (clear < ls[k].head + 12.0f)
+                continue;   // the ceiling is low at the edge already: it comes there crouched
+            LowBrim lb = {std::make_pair(i, ls[k].to), ls[k].head};
+            g_lowBrims.push_back(lb);
+        }
+    }
+    if (!g_lowBrims.empty())
+        Log("LOWBRIM %d drops over a rail under a low ceiling: not for tall Aliens", (int)g_lowBrims.size());
+}
+
 void BuildAmbushData()
 {
     g_ambushSpots.clear();
@@ -12302,7 +19479,13 @@ void BuildAmbushData()
     g_approachBiased = g_approachClimbs = 0;
     g_springTries = g_springUp = g_springLow = 0;
     g_highDropPaths = 0;
-    g_pathFlows = g_animForced = g_dodges = g_dodgeAir = g_dodgeFail = g_spushJumps = g_spushLeaves = g_reachHolds = g_reachRepaths = g_jumpStands = g_flowEdges = g_popWalks = 0;
+    ResetVoidStats();
+    g_deafHolds = g_deafDetours = g_deafTurned = g_ladRounds = 0;
+    g_cornerSteps = g_liftLeaves = g_roamOuts = g_lowLands = 0;
+    g_meleeStales = g_setFixes = g_stuckFalse = g_wallForbid = 0;
+    g_sidePress = g_sideRounds = 0;
+    g_lineBacks = g_skipKept = g_dropTurns = g_pointHelds = g_springHangs = g_clipWets = 0;
+    g_pathFlows = g_animForced = g_dodges = g_dodgeAir = g_dodgeFail = g_spushJumps = g_spushLeaves = g_reachHolds = g_reachRepaths = g_jumpStands = g_flowEdges = g_popWalks = g_doorShuts = g_touchAgain = g_startWalls = g_lowPaths = g_lowCrouches = 0;
     g_jumpArmed = g_jumpRefused = 0;
     g_nearMiss = g_nearMissTurn = 0;
     if (!g_navLoaded)
@@ -12318,7 +19501,7 @@ void BuildAmbushData()
             const float h = l.portal.y - l.enter.y;
             if (h < kAmbushMinHeight || h > kAmbushMaxHeight)
                 continue;
-            AmbushSpot s = {i, l.enter, l.portal, l.normal};
+            AmbushSpot s = {i, l.enter, l.portal, l.normal, l.to, l.across, l.lowY};
             g_ambushSpots.push_back(s);
         }
     }
@@ -12405,10 +19588,21 @@ float SpotScore(const AmbushSpot& s)
 
 void LogAmbushStats()
 {
-    Log("AMBSTAT started=%d waits=%d sprung=%d timeout=%d failed=%d approachpaths=%d approachclimbs=%d springs=%d up=%d low=%d jumpguard=%d rearmed=%d nearmiss=%d turned=%d highdroppaths=%d pathflows=%d animforced=%d dodges=%d dodgeair=%d dodgefail=%d stuckpushjumps=%d stuckpushleaves=%d reachholds=%d reachrepaths=%d jumpstands=%d flowedges=%d popwalks=%d",
+    Log("STILLSTAT meleestales=%d setfixes=%d stuckfalse=%d wallforbid=%d", g_meleeStales, g_setFixes, g_stuckFalse, g_wallForbid);
+    Log("NAVSTAT linebacks=%d skipkept=%d dropturns=%d pointhelds=%d springhangs=%d clipwets=%d", g_lineBacks, g_skipKept, g_dropTurns, g_pointHelds, g_springHangs, g_clipWets);
+    LogSwimStats();
+    LogBreakStats();
+    if (g_sidePress || g_sideRounds)
+        Log("SIDESTAT presses=%d repaths=%d", g_sidePress, g_sideRounds);
+    if (g_deafHolds || g_deafDetours || g_deafTurned || g_ladRounds)
+        Log("DEAFSTAT waits=%d detours=%d turned=%d ladderrounds=%d", g_deafHolds, g_deafDetours, g_deafTurned, g_ladRounds);
+    Log("BODYSTAT cornersteps=%d liftleaves=%d roamouts=%d lowlands=%d", g_cornerSteps, g_liftLeaves, g_roamOuts, g_lowLands);
+    Log("AMBSTAT started=%d waits=%d sprung=%d timeout=%d failed=%d approachpaths=%d approachclimbs=%d springs=%d up=%d low=%d jumpguard=%d rearmed=%d nearmiss=%d turned=%d highdroppaths=%d pathflows=%d animforced=%d dodges=%d dodgeair=%d dodgefail=%d stuckpushjumps=%d stuckpushleaves=%d reachholds=%d reachrepaths=%d jumpstands=%d flowedges=%d popwalks=%d doorshuts=%d touchagain=%d startwalls=%d lowpaths=%d lowcrouches=%d meettrips=%d meetstale=%d",
         g_ambStarted, g_ambWaits, g_ambSprung, g_ambTimeout, g_ambFailed, g_approachBiased, g_approachClimbs, g_springTries,
         g_springUp, g_springLow, g_jumpRefused, g_jumpArmed, g_nearMiss, g_nearMissTurn, g_highDropPaths, g_pathFlows,
-        g_animForced, g_dodges, g_dodgeAir, g_dodgeFail, g_spushJumps, g_spushLeaves, g_reachHolds, g_reachRepaths, g_jumpStands, g_flowEdges, g_popWalks);
+        g_animForced, g_dodges, g_dodgeAir, g_dodgeFail, g_spushJumps, g_spushLeaves, g_reachHolds, g_reachRepaths, g_jumpStands, g_flowEdges, g_popWalks,
+        g_doorShuts, g_touchAgain, g_startWalls, g_lowPaths, g_lowCrouches,
+        g_meetTrips, g_meetStale);
 }
 
 void AmbushEnd(Bot& b, const char* why, bool sprung)
@@ -12776,6 +19970,15 @@ bool BotMgr_CanWallWalk(CAI* pAI)
     return pAI && g_cfg.wallwalk && pAI->GetMovement()->GetCharacterButes()->m_bWallWalk;
 }
 
+float BotMgr_AgentWidth(CAI* pAI)
+{
+    // (its standing body: a crouched Alien is a cube as wide or wider)
+    if (!pAI || !g_cfg.wideBody || !IsAlien(pAI) || !g_nav.NarrowLinks())
+        return 0.0f;
+    const float w = pAI->GetMovement()->GetDimsSetting(CM_DIMS_DEFAULT).x;
+    return w > 20.0f ? w + 0.4f : 0.0f;   // flush with a corner it does not pass
+}
+
 bool BotMgr_AmbushPick(CAI* pAI, LTVector* pDest)
 {
     if (!g_cfg.wallAmbush || !g_cfg.wallwalk || !g_navLoaded || !pAI || !pDest || g_ambushSpots.empty())
@@ -12796,11 +19999,14 @@ bool BotMgr_AmbushPick(CAI* pAI, LTVector* pDest)
     const LTVector& pos = pAI->GetPosition();
     int best = -1;
     float bestScore = 0.0f;
+    std::vector<char> seen;   // bots.cfg goalreach: only a wall whose foot it gets to
+    if (g_cfg.goalReach)
+        MeetReach(pAI, pb, seen);
     for (int k = 0; k < 32; ++k)
     {
         const int i = GetRandom(0, (int)g_ambushSpots.size() - 1);
         const AmbushSpot& s = g_ambushSpots[i];
-        if (g_nav.IsBlocked(s.from))
+        if (g_nav.IsBlocked(s.from) || (s.from >= 0 && s.from < (int)seen.size() && !seen[s.from]))
             continue;
         // a bot taller than the clear height at the wall's foot does not start a climb there (a crawling Predalien
         // went for evac_colony's ladder shaft under a 128 ceiling and stayed at its foot)
@@ -12871,6 +20077,8 @@ int BotMgr_AmbushUpdate(CAI* pAI, bool following, bool pathDone)
                 // how long a person waits is unknown: 10-20 s (my choice)
                 a.until = now + GetRandom(10.0f, 20.0f);
                 a.waitPos = pos;
+                if (g_cfg.ambushLeap && a.spot >= 0 && a.spot < (int)g_ambushSpots.size())
+                    b.onClimb = std::make_pair(g_ambushSpots[a.spot].from, g_ambushSpots[a.spot].to);
                 ++g_ambWaits;
                 Log("AMBUSH WAIT %s at=%.0f %.0f %.0f wall=%.0f up=%.2f %.2f %.2f cms=%s", b.name.c_str(), pos.x, pos.y,
                     pos.z, d, pAI->GetUp().x, pAI->GetUp().y, pAI->GetUp().z,
@@ -12992,6 +20200,33 @@ void LogPounceReach()
         len += sprintf(buf + len, " %s=%.0f(speed %.0f)", kSets[i], PounceReach(v), v);
     }
     Log("%s", buf);
+    // the bodies of the classes the bots play, from the game data (the rules on width, height and speed read these)
+    for (int i = 0; g_cfg.debug && i < kClassCount; ++i)
+    {
+        const int set = g_pCharacterButeMgr->GetSetFromModelType(kClasses[i].mpSet);
+        if (set < 0)
+        {
+            Log("BODY %s %s missing", kClasses[i].name, kClasses[i].mpSet);
+            continue;
+        }
+        const CharacterButes c = g_pCharacterButeMgr->GetCharacterButes(set);
+        Log("BODY %s %s half %.0f %.0f %.0f pounce %.0f %.0f %.0f run %.0f walk %.0f crouch %.0f ladder %.0f jump %.0f/%.0f "
+            "fall %.0f/%.0f hp %.0f armor %.0f wallwalk %d", kClasses[i].name, kClasses[i].mpSet, c.m_vDims.x, c.m_vDims.y,
+            c.m_vDims.z, c.m_vPouncingDims.x, c.m_vPouncingDims.y, c.m_vPouncingDims.z, c.m_fBaseRunSpeed, c.m_fBaseWalkSpeed,
+            c.m_fBaseCrouchSpeed, c.m_fBaseLadderSpeed, c.m_fBaseJumpSpeed, c.m_fBaseRunJumpSpeed, c.m_fFallDistanceSafe,
+            c.m_fFallDistanceDeath, c.m_fMaxHitPoints, c.m_fMaxArmorPoints, c.m_bWallWalk ? 1 : 0);
+    }
+    // the players' crouched sets that BotMgr_CrouchSet names
+    const char* const kPieces[] = {"MMP_WKNI", "MMP_WPIS", "MMP_WPUL", "MMP_WSMA", "MMP_WSAD", "PMP_PWRI", "PMP_PSPE",
+                                   "PMP_PPIS", "PMP_PSPG", "PMP_PCAN", "PMP_PDIS", "PMP_PNET"};
+    for (size_t i = 0; g_cfg.debug && i < sizeof(kPieces) / sizeof(kPieces[0]); ++i)
+        for (int back = 0; back < 2; ++back)
+        {
+            char set[64];
+            sprintf(set, "TrackerSet_%s_%s_NA", kPieces[i], back ? "CRB" : "CRF");
+            if (g_pAnimationButeMgr->GetTrackerSetIndex(set) == ANIMATION_BUTE_MGR_INVALID)
+                Log("CROUCHSET %s is not in the game data", set);
+        }
 }
 } // namespace
 
@@ -13005,6 +20240,7 @@ bool BotMgr_PounceRule(CAI* pAI)
 
 namespace {
 bool FlightBlocked(CAI* pAI, const LTVector& aim, float speed);   // (with the pounce flight, below)
+bool PounceMissSafe(CAI* pAI, const LTVector& aim, float speed);  // (the same)
 }
 
 bool BotMgr_PounceNow(CAI* pAI)
@@ -13078,6 +20314,11 @@ bool BotMgr_PounceNow(CAI* pAI)
         }
         return false;
     }
+    if (g_cfg.pounceVoid && !PounceMissSafe(pAI, aim, speed))
+    {
+        b->pounceSeenSince = now;   // looked at again after another reaction time
+        return false;
+    }
     b->pounceDecision = dist;
     b->pounceWaited = (float)(now - b->pounceSeenSince);
     return true;
@@ -13091,6 +20332,7 @@ void BotMgr_PounceStarted(CAI* pAI)
     b->pounceReadyAt = g_pLTServer->GetTime() + kPounceCooldown;
     b->pounceSeenSince = 0.0f;
     b->travelPending = false;   // this pounce goes at the target
+    b->travelLen = 0.0f;
     ProtectEnd(*b, pAI, "pounced");
     if (g_cfg.debug)
     {
@@ -13138,17 +20380,27 @@ bool FlightSegment(const LTVector& a, const LTVector& b, IntersectInfo* ii)
 }
 
 // where a flight from p with velocity v under acceleration a first meets the world (world geometry and world models)
-bool FlightImpact(LTVector p, LTVector v, const LTVector& a, LTVector* hit, LTVector* normal)
+bool FlightImpact(LTVector p, LTVector v, const LTVector& a, LTVector* hit, LTVector* normal, LTVector* vEnd = 0)
 {
     const float dt = 0.05f;
     for (float t = 0.0f; t < kFlightMax; t += dt)
     {
-        const LTVector q = p + v * dt + a * (0.5f * dt * dt);
+        LTVector q = p + v * dt + a * (0.5f * dt * dt), cur;
+        bool water;
+        if (g_cfg.pounceVoid)
+        {
+            // a volume's current adds one update's worth of speed to the flight (BotMgr_PounceFlight sets it anew each time)
+            if (!CurrentAt(p, &cur, &water))
+                return false;            // a volume that kills
+            q += cur * (0.1f * dt);
+        }
         IntersectInfo ii;
         if (FlightSegment(p, q, &ii))
         {
             *hit = ii.m_Point;
             *normal = ii.m_Plane.m_Normal;
+            if (vEnd)
+                *vEnd = v;
             return true;
         }
         v += a * dt;
@@ -13230,6 +20482,62 @@ bool LandingOnGraph(const LTVector& hit, const LTVector& normal, LTVector* floor
     return n >= 0 && avp2bots::Dist(f, g_nav.Node(n).pos) < 160.0f;   // the lunge check's tolerance
 }
 
+// bots.cfg pouncevoid: where the bot ends up when the pounce misses. The player's flight comes down on the graph; else the
+// AI's flight (BotMgr_PounceFlight keeps it then) ends at the aim point with its speed, and falls on from there.
+int g_pounceVoid = 0, g_pounceOff = 0;
+
+// after the hit: on a floor the body slides on for v / 12.5 (the ground's friction), off a wall it falls along it
+bool PounceEndSafe(CAI* pAI, const LTVector& hit, const LTVector& normal, const LTVector& v, float topY)
+{
+    LTVector floor;
+    if (!LandingOnGraph(hit, normal, &floor))
+        return false;
+    const LTVector up(0.0f, 1.0f, 0.0f);
+    if (normal.y < 0.5f)
+    {
+        LTVector along = v;
+        const float into = v.Dot(normal);
+        if (into < 0.0f)
+            along -= normal * into;
+        return FlightLands(pAI, hit + normal * 24.0f, along, topY);
+    }
+    LTVector d(v.x, 0.0f, v.z);
+    const float s = d.Mag();
+    if (s < 1.0f)
+        return true;
+    d /= s;
+    IntersectInfo ii;
+    for (float k = 32.0f; k < s / 12.5f + 32.0f; k += 32.0f)
+    {
+        const LTVector q = hit + up * 40.0f + d * k;
+        if (FlightSegment(q - d * 32.0f, q, &ii))
+            return true;    // a wall stops it
+        if (!FlightSegment(q, q - up * 120.0f, &ii))
+            return false;
+    }
+    return true;
+}
+
+bool PounceMissSafe(CAI* pAI, const LTVector& aim, float speed)
+{
+    CharacterMovement* m = pAI->GetMovement();
+    const LTVector pd = m->GetDimsSetting(CM_DIMS_POUNCING);
+    const LTVector up = m->GetUp();
+    const LTVector start = pAI->GetPosition() + up * ((pd.y - pAI->GetDims().y) * 1.1f);
+    LTVector vel, hit, normal, end;
+    if (g_cfg.pounceFlight && PlayerPounceVelocity(aim - start, up, speed, &vel, 0) &&
+        FlightImpact(start, vel, HalfGravity(), &hit, &normal, &end) && PounceEndSafe(pAI, hit, normal, end, start.y))
+        return true;
+    LTVector dir = aim - start;
+    if (dir.MagSqr() > 1.0f)
+        dir.Norm();
+    dir.y = 0.0f;
+    if (FlightLands(pAI, aim, dir * m->GetMaxSpeed(CMS_RUNNING), start.y))   // (AirWatch ends the arc at a run's speed)
+        return true;
+    ++g_pounceVoid;
+    return false;
+}
+
 void EndFlight(CharacterMovement* m, CharacterVars* cv, const LTVector& vel)
 {
     // as CharacterMovementState_Pouncing ends (upright, flags back), always onto the floor: no wall walking after
@@ -13253,6 +20561,19 @@ void EndFlight(CharacterMovement* m, CharacterVars* cv, const LTVector& vel)
 }
 } // namespace
 
+// bots.cfg alienladder 0: a ladder's volume takes hold of whoever runs, falls or crouches in it, Aliens too, and Alien bots
+// that climbed the wall beside a ladder hung there (their paths have wall climbs only; hook 'alienladder')
+bool BotMgr_NoLadder(HOBJECT hChar)
+{
+    if (g_bots.empty())
+        return false;
+    const Bot* b = FindBot(hChar);
+    if (!b)
+        return false;
+    const LTFLOAT left = b->ladderOff - g_pLTServer->GetTime();   // (the clock starts again with a new map)
+    return (b->species == BOT_ALIEN && !g_cfg.alienLadder) || (left > 0.0f && left < 2.0f);
+}
+
 bool BotMgr_PounceFlight(CharacterMovement* m)
 {
     if (!m)
@@ -13274,9 +20595,27 @@ bool BotMgr_PounceFlight(CharacterMovement* m)
         float lift = 0.0f;
         if (!PlayerPounceVelocity(cv->m_vDestination - cv->m_vStart, cv->m_vUp, speed, &vel, &lift))
             return false;
-        LTVector hit, normal, floor;
-        const bool lands = FlightImpact(cv->m_vPos, vel, HalfGravity(), &hit, &normal);
-        const bool safe = lands && LandingOnGraph(hit, normal, &floor);
+        LTVector hit, normal, floor, end;
+        const bool lands = FlightImpact(cv->m_vPos, vel, HalfGravity(), &hit, &normal, &end);
+        bool safe = lands && LandingOnGraph(hit, normal, &floor);
+        // bots.cfg pouncevoid: neither this flight nor the AI's arc to its point ends on a floor: called off
+        CAI* pAI = dynamic_cast<CAI*>(g_pLTServer->HandleToObject(m->GetObject()));
+        if (g_cfg.pounceVoid && pAI && !hug && !(safe && PounceEndSafe(pAI, hit, normal, end, cv->m_vStart.y)))
+        {
+            safe = false;
+            LTVector d = cv->m_vDestination - cv->m_vStart;
+            d.y = 0.0f;
+            if (d.MagSqr() > 1.0f)
+                d.Norm();
+            if (!FlightLands(pAI, cv->m_vDestination, d * m->GetMaxSpeed(CMS_RUNNING), cv->m_vStart.y))
+            {
+                ++g_pounceOff;
+                cv->m_fStampTime = -1.0f;
+                m->SetVelocity(LTVector(0.0f, 0.0f, 0.0f));
+                EndFlight(m, cv, d);
+                return true;
+            }
+        }
         if (g_cfg.debug)
             Log("POUNCEFLIGHT %s class=%s mode=%s lift=%.1f miss_lands=%.0f %.0f %.0f%s", b->name.c_str(), ClassName(*b),
                 safe ? "player" : "ai", lift, lands ? floor.x : 0.0f, lands ? floor.y : 0.0f,
@@ -13501,6 +20840,25 @@ static bool PredTravelJump(Bot& b, CAI* pAI, const CAIPathWaypoint& current, CAI
     return over;
 }
 
+// bots.cfg pouncewide: the flight was traced for the body's middle alone. 295 of 1512 travel pounces on the UMP3 Evac maps ended within a
+// quarter of a second, a shoulder on a corner or the head under a lintel; the waypoints flown over were gone from the path by then, and the
+// bot ran straight on for its landing, against the wall it had hit (evac_industry 5170 -1293 -712). Both sides and the head as well.
+static bool FlightWide(const LTVector& start, const LTVector& vel, const LTVector& dir, const LTVector& half, float len)
+{
+    const LTVector side = LTVector(dir.z, 0.0f, -dir.x) * (half.x - 1.0f);
+    const LTVector off[3] = {side, side * -1.0f, LTVector(0.0f, half.y - 1.0f, 0.0f)};
+    for (int i = 0; i < 3; ++i)
+    {
+        LTVector hit, normal;
+        if (!FlightImpact(start + off[i], vel, HalfGravity(), &hit, &normal))
+            continue;
+        const float flown = LenXZ(start + off[i], hit);
+        if (flown < (normal.y >= 0.7f ? 0.6f * len : len - half.x - 24.0f))
+            return false;
+    }
+    return true;
+}
+
 bool BotMgr_TravelPounce(CAI* pAI, const CAIPathWaypoint& current, CAIPath& path)
 {
     if (g_navLoaded && pAI)
@@ -13607,6 +20965,8 @@ bool BotMgr_TravelPounce(CAI* pAI, const CAIPathWaypoint& current, CAIPath& path
         LTVector normal, floor;
         if (!FlightImpact(start, vel, HalfGravity(), &hit, &normal) || normal.y < 0.7f || !LandingOnGraph(hit, normal, &floor))
             continue;
+        if (g_cfg.pounceWide && !FlightWide(start, vel, dir, pd, LenXZ(start, hit)))
+            continue;
 
         // the landing: on the path's floor, far enough, short of its limit; and the path runs along the flight's line
         // (a cut: the farthest stretch of the route whose floor it lands on; else the nearest stretch, read as far as
@@ -13652,6 +21012,8 @@ bool BotMgr_TravelPounce(CAI* pAI, const CAIPathWaypoint& current, CAIPath& path
         return false;
     b->travelPending = true;
     b->travelDest = start + dir * LenXZ(pos, hit);
+    b->travelFrom = pos;
+    b->travelLen = LenXZ(pos, hit);
     b->pounceReadyAt = now + kPounceCooldown;
     b->pounceSeenSince = 0.0f;
     // the waypoints flown over go; the caller drops the current one, so it is put back when the flight ends short of it
@@ -13693,6 +21055,355 @@ bool BotMgr_TravelPounceLaunch(CAI* pAI)
     m->SetAcceleration(zero);
     m->SetMovementState(CMS_POUNCING);
     m->SetPos(start);   // after the state, so that a touch from the move is a pounce's touch (as MID_FORCE_POUNCE)
+    return true;
+}
+
+// A bot whose LadderTo does not move it any more: a post or a rail beside the ladder's top stands between it and the
+// climb (UMP3 avp2world, ladder 734-696: Predators at -117 1400 -704 until their stuck checks removed them). The action
+// has no end of its own and stuckpush only looks at walking bots: after kLadHang the climb is over, its link is avoided
+// for 60 s and the bot finds its path again.
+const LTFLOAT kLadHang = 2.0f;   // my choice
+const LTFLOAT kLadSway = 6.0f;   // LadderSlide's and LadderRound's tries take up to that long
+int g_ladHangs = 0;   // AMBSTAT line
+bool LadderHangs(CAI* pAI)
+{
+    Bot* b = pAI && g_cfg.stuckPush ? FindBot(pAI->m_hObject) : 0;
+    if (!b)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const LTVector& p = pAI->GetPosition();
+    if (now - b->lhSeen > 0.5f || (p - b->lhPos).Mag() > 8.0f || pAI->IsNetted() || pAI->IsStunned() ||
+        b->siftUntil > 0.0f || b->mediUntil > 0.0f)   // (a Predator recharging or healing on its ladder stands still)
+    {
+        if (now - b->lhSeen > 0.5f || fabsf(p.y - b->lhY) > 16.0f || (p - b->lhPos).Mag() <= 8.0f)   // (netted, healing: it stands still)
+        {
+            b->lhY = p.y;
+            b->lhYAt = now;
+        }
+        b->lhPos = p;
+        b->lhSince = now;
+    }
+    b->lhSeen = now;
+    // (bots.cfg ladderturn: swaying to and fro at one height is no way up either. UMP3 devastaion 4796 -3129 -2657: under a deck beside the
+    // ladder's shaft, 26 s)
+    if (now - b->lhSince < kLadHang && !(g_cfg.ladderTurn && now - b->lhYAt > kLadSway && now > b->lhYAt))
+        return false;
+    b->lhSince = b->lhYAt = now;
+    b->lhY = p.y;
+    ++g_ladHangs;
+    // (rising under something, on its way up to an exit far from its ladder)
+    if (g_cfg.ladderUpright && b->slantFar && now - b->slantAt < 15.0f && avp2bots::DistXZ(Vec3(p.x, 0.0f, p.z), Vec3(b->slantExit.x, 0.0f, b->slantExit.z)) < (g_cfg.ladderTurn ? 64.0f : 24.0f) &&
+        g_upright.size() < 64)
+    {
+        g_upright.push_back(b->slantExit);
+        b->slantFar = false;
+        Log("LADDERUPRIGHT %s at %.0f %.0f %.0f under its exit %.0f %.0f %.0f: climbed upright from now on", b->name.c_str(),
+            p.x, p.y, p.z, b->slantExit.x, b->slantExit.y, b->slantExit.z);
+    }
+    {
+        LTVector v;
+        g_pLTServer->GetVelocity(pAI->m_hObject, &v);
+        const LTVector& d = pAI->GetDims();
+        Log("LADDERSTATE %s state=%d trans=%d moveok=%d v=%.0f %.0f %.0f dims=%.0f %.0f %.0f standing=%d", b->name.c_str(),
+            (int)pAI->GetMovement()->GetMovementState(), pAI->GetAnimation()->UsingTransAnim() ? 1 : 0,
+            pAI->GetAnimation()->MovementAllowed() ? 1 : 0, v.x, v.y, v.z, d.x, d.y, d.z, pAI->GetMovement()->IsStandingOn() ? 1 : 0);
+    }
+    if (b->lxRef >= 0 && b->lxRef < (int)g_ladderRefs.size())
+    {
+        const LadderRef& r = g_ladderRefs[b->lxRef];
+        b->avoidLinks.push_back(b->lxUp ? std::make_pair(r.a, r.b) : std::make_pair(r.b, r.a));
+        b->avoidUntil.push_back(now + 60.0f);
+        b->lhRef = b->lxRef;
+        b->lhUp = b->lxUp;
+        b->lhTurn = now + 8.0f;   // my choice: 1400 units of ladder
+        Log("LADDERHANG %s at %.0f %.0f %.0f: ladder link %d-%d %s avoided for 60 s", b->name.c_str(), p.x, p.y, p.z, r.a, r.b,
+            b->lxUp ? "up" : "down");
+    }
+    else
+        Log("LADDERHANG %s at %.0f %.0f %.0f: new path", b->name.c_str(), p.x, p.y, p.z);
+    b->pathNodes.clear();
+    b->repathNow = true;
+    b->fightRepath = true;
+    b->blockedAt = now;
+    return true;
+}
+
+// bots.cfg ladderjump: a ladder whose lower end is above a player's head (dm_playground: 128 units above the floor).
+// AIActionLadderTo makes the body count as on a ladder wherever it is (m_nForceContainerType), so a bot floated up from
+// the floor to the rungs, and down from them. A player jumps under it, the ladder takes hold of him in the air, and lets
+// go at the lower end. The same here: the forced container is off until the body really is in a ladder's volume, off
+// again under the volume on the way down. 0 = climb on, 2 = the climb is over (landed; or not reached in kLjTries jumps).
+static int LadderJump(CAI* pAI, Bot* b)
+{
+    if (!g_cfg.ladderJump || b->lxRef < 0 || b->lxRef >= (int)g_ladderRefs.size())
+        return 0;
+    const LadderRef& r = g_ladderRefs[b->lxRef];
+    if (!r.hop && !r.fall)
+        return 0;
+    const int kLjTries = 4;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    CharacterMovement* m = pAI->GetMovement();
+    CharacterVars* v = m->GetCharacterVars();
+    const LTVector p = pAI->GetPosition();
+    const float feet = p.y - pAI->GetDims().y;
+    const bool standing = m->IsStandingOn() ? true : false;
+    v->m_nForceContainerType = -1;
+    const bool in = m->IsInContainerType(CC_LADDER) ? true : false;   // the map's own volumes
+    if (b->ljStart != b->lxStart)
+    {
+        b->ljStart = b->lxStart;
+        b->ljHold = b->ljNext = b->ljFree = 0.0f;
+        b->ljTries = 0;
+        b->ljOn = m->GetMovementState() == CMS_CLIMBING && !standing;   // a new path on the ladder
+    }
+    if (in && b->ljFree <= 0.0f)
+        b->ljOn = true;
+    if (b->lxUp)
+    {
+        if (b->ljOn)
+        {
+            v->m_nForceContainerType = CC_LADDER;
+            return 0;
+        }
+        const float dx = r.portal.x - p.x, dz = r.portal.z - p.z;
+        if (standing && now >= b->ljNext && dx * dx + dz * dz < 10.0f * 10.0f)
+        {
+            if (b->ljTries >= kLjTries)
+            {
+                Log("LADDERJUMP %s link %d-%d: not reached in %d jumps, avoided for 60 s", b->name.c_str(), r.a, r.b, b->ljTries);
+                b->avoidLinks.push_back(std::make_pair(r.a, r.b));
+                b->avoidUntil.push_back(now + 60.0f);
+                b->pathNodes.clear();
+                b->repathNow = true;
+                b->fightRepath = true;
+                return 2;
+            }
+            ++b->ljTries;
+            b->ljHold = now + 0.15f;
+            b->ljNext = now + 1.0f;
+            ArmJump(pAI);
+            Log("LADDERJUMP %s link %d-%d try %d at %.0f %.0f %.0f", b->name.c_str(), r.a, r.b, b->ljTries, p.x, feet, p.z);
+        }
+        if (now < b->ljHold)
+            pAI->Jump();
+        return 0;
+    }
+    if (b->ljFree > 0.0f)
+        return standing || feet < r.foot.y + 16.0f || now - b->ljFree > 3.0f ? 2 : 0;
+    if (b->ljOn && !in && feet < 0.5f * (r.foot.y + r.top.y))
+    {
+        // under the lower end: let go
+        b->ljFree = now;
+        if (g_cfg.debug)
+            Log("LADDERFALL %s link %d-%d from %.0f to %.0f", b->name.c_str(), r.a, r.b, feet, r.foot.y);
+        return 0;
+    }
+    v->m_nForceContainerType = CC_LADDER;
+    return 0;
+}
+
+// (hook ladderhold, AIActionLadderTo::Update) the hatch on a bot's ladder: see LadderHold
+int BotMgr_LadderHold(CAI* pAI, const LTVector& vLadderDest)
+{
+    // bots.cfg ladderstand: the crouch flag left over from a spring or crouch jump (it goes when the bot stands on the
+    // ground again, see JumpStand: never on a ladder) and the climb's jump flag are 'down' and 'up' on a ladder: the bot
+    // hung there for good (dm_overwatch: a Predator that takes the ladder from the ledge it sprang onto, ctrl=280)
+    Bot* bot = pAI ? FindBot(pAI->m_hObject) : 0;
+    if (g_cfg.ladderStand && bot)
+        pAI->StandUp();
+    int n = LadderHold(pAI, vLadderDest);
+    if (n == 0 && bot)
+        n = LadderJump(pAI, bot);
+    if (n == 1)
+    {
+        if (Bot* b = FindBot(pAI->m_hObject))
+            b->lhSeen = 0.0f;   // waiting for its hatch
+        return n;
+    }
+    return n == 0 && LadderHangs(pAI) ? 2 : n;
+}
+
+// How far 'at' is from the line of a leaning ladder ('ladderslant'), at its own height; 1e9 for an upright one, or above or
+// below it.
+float LeanDist(const Vec3& a, const Vec3& b, const Vec3& at)
+{
+    if (!g_cfg.ladderSlant || avp2bots::DistXZ(a, b) < 110.0f || fabsf(a.y - b.y) < 32.0f)
+        return 1e9f;
+    const float t = (at.y - a.y) / (b.y - a.y);
+    if (t < 0.0f || t > 1.0f)
+        return 1e9f;
+    return avp2bots::DistXZ(Vec3(a.x + (b.x - a.x) * t, at.y, a.z + (b.z - a.z) * t), at);
+}
+
+// The AI walks round characters, props and explosions, each a circle round the object's box (ObstacleMgr). Where there is no
+// way round it stands still: half a second for other AIs, for good for a prop or a player (UMP3 =arc=hadleyshope Prop3, a
+// chair between two tables; weyland, skm_tarbaby: 11 of 60 STUCKs). For a bot these are like the other AIs: half a second,
+// then it goes straight on, and slides along the object's box or is stopped by it, as a player is.
+bool BotMgr_PropGo(HOBJECT hSelf, HOBJECT hObstacle)
+{
+    return g_cfg.propGo && BotMgr_IsBot(hSelf) && !dynamic_cast<Explosion*>(g_pLTServer->HandleToObject(hObstacle));
+}
+
+// The way to a ladder's spot goes round a corner of its frame (evac_axp_acid_reflux: the rungs stand 8 units into the
+// shaft): the bot pushed straight at the spot, against the corner, for good. After 0.4 s without moving it goes along one
+// axis at a time, the shorter one first. Hook 'ladderslide'; true: walk along *pvWay.
+// bots.cfg ladderround: a ladder with a solid panel for its rungs, and the place to stand before it beside or behind the
+// panel (dm_bw.salvage ladder66, lk_vertigo_station 2): straight on, or the shorter axis first, the bot comes to stand
+// (or to sway: 20 s at dm_bw.salvage) behind the panel. After a second there it goes back along one axis to where it stood,
+// then along the other as far as the climb's spot, then the rest: round the panel. At the climb's end it goes to the exit
+// along one axis, then the other. Where the floor is a steep slope that holds it (vertigo's bowls) it climbs up a little
+// meanwhile. Twice for each climb.
+bool LadderRound(CAI* pAI, Bot* b, const LTVector& p, const LTVector& vRel, LTVector* pvWay, LTFLOAT now)
+{
+    if (b->lrStart != b->lxStart)
+    {
+        b->lrStart = b->lxStart;
+        b->lrPhase = b->lrTries = 0;
+    }
+    const float rel[2] = {vRel.x, vRel.z}, at[2] = {p.x, p.z};
+    // (bots.cfg ladderstraight) no nearer to its point for a second: behind the panel it swayed 45 units along it, which counted as
+    // getting on (dm_bw.lv908 -4755 37 2570, a Predator, 20 s)
+    const float gap = sqrtf(vRel.x * vRel.x + vRel.z * vRel.z);
+    if (now - b->lrSeen > 0.5f || now < b->lrSeen ||
+        (g_cfg.ladderStraight ? gap < b->lrBest - 8.0f || gap > b->lrGap + 24.0f : (p - b->lrPos).Mag() > 24.0f))
+    {
+        b->lrPos = p;
+        b->lrSince = now;
+        b->lrBest = gap;
+    }
+    b->lrGap = gap;
+    b->lrSeen = now;
+    if (b->lrPhase == 0)
+    {
+        if (b->lrTries >= 2 || b->lxRef < 0 || b->lxRef >= (int)g_ladderRefs.size() || now - b->lrSince < 1.0f ||
+            max(fabsf(rel[0]), fabsf(rel[1])) < 16.0f)
+            return false;
+        const LadderRef& r = g_ladderRefs[b->lxRef];
+        const float feet = p.y - b->lrHalf, y0 = b->lxUp ? r.foot.y : r.top.y, y1 = b->lxUp ? r.top.y : r.foot.y;
+        const bool start = fabsf(feet - y0) <= fabsf(feet - y1);
+        if (fabsf(feet - (start ? y0 : y1)) > 60.0f)
+            return false;
+        b->lrFar = !start;
+        if (start)
+        {
+            const Vec3& from = b->lxUp ? r.foot : r.top;
+            const float d[2] = {from.x - at[0], from.z - at[1]};
+            b->lrAxis = fabsf(d[1]) > fabsf(d[0]) ? 1 : 0;
+            // (bots.cfg roundalt: the way in is beside a wall, so the other way round (rc_devils_reach_station's Ladder2, 0 of 7 climbs))
+            if (g_cfg.roundAlt && b->lrTries == 1 && fabsf(d[1 - b->lrAxis]) >= 4.0f && fabsf(d[1 - b->lrAxis]) <= 96.0f)
+                b->lrAxis = 1 - b->lrAxis;
+            if (fabsf(d[b->lrAxis]) < 4.0f || fabsf(d[b->lrAxis]) > 96.0f)
+                return false;
+            b->lrBack = b->lrAxis ? from.z : from.x;
+            b->lrPhase = 1;
+            b->lrUntil = now + 0.8f;
+        }
+        else
+        {
+            b->lrAxis = (fabsf(rel[1]) > fabsf(rel[0])) == (b->lrTries == 0) ? 0 : 1;   // (the other one goes first)
+            b->lrPhase = 2;
+            b->lrUntil = now + 1.2f;
+        }
+        b->lrY = p.y;
+        b->lrLast = LTVector(p.x, -1e6f, p.z);
+        b->lrSince = now + 1.0f;   // (its next try)
+        ++b->lrTries;
+        ++g_ladRounds;
+        if (g_cfg.debug)
+            Log("LADDERROUND %s link %d-%d at %.0f %.0f %.0f: %s along %s, %.0f %.0f to go", b->name.c_str(), r.a, r.b, p.x, p.y,
+                p.z, start ? "back" : "on", (b->lrAxis != 0) == start ? "z" : "x", vRel.x, vRel.z);
+    }
+    // held by a slope: up it, 40 at most
+    if ((b->lrFar || b->lxUp) && p.y < b->lrY + 40.0f && fabsf(p.x - b->lrLast.x) + fabsf(p.z - b->lrLast.z) < 1.0f && b->lrLast.y > -1e5f)
+        pAI->Jump();
+    b->lrLast = p;
+    const int a = b->lrAxis;
+    if (b->lrPhase == 1)
+    {
+        const float back = b->lrBack - at[a];
+        if (fabsf(back) >= 2.0f && now < b->lrUntil)
+        {
+            *pvWay = a ? LTVector(0.0f, 0.0f, back) : LTVector(back, 0.0f, 0.0f);
+            return true;
+        }
+        b->lrPhase = 2;
+        b->lrUntil = now + 1.2f;
+    }
+    if (fabsf(rel[1 - a]) >= 2.0f && now < b->lrUntil)
+    {
+        *pvWay = a ? LTVector(rel[0], 0.0f, 0.0f) : LTVector(0.0f, 0.0f, rel[1]);
+        return true;
+    }
+    b->lrPhase = 0;
+    return false;
+}
+
+bool BotMgr_LadderSlide(CAI* pAI, const LTVector& vRel, LTVector* pvWay)
+{
+    Bot* b = g_cfg.ladderSlide && pAI ? FindBot(pAI->m_hObject) : 0;
+    if (!b)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const LTVector p = pAI->GetPosition();
+    b->lrHalf = pAI->GetDims().y;
+    if (g_cfg.ladderRound && LadderRound(pAI, b, p, vRel, pvWay, now))
+    {
+        b->lsSeen = now;
+        b->lsPos = p;
+        b->lsAt = now;
+        b->lsUntil = 0.0f;
+        return true;
+    }
+    if (now - b->lsSeen > 0.3f || now < b->lsSeen || (p - b->lsPos).Mag() > 1.5f)
+    {
+        if (now - b->lsSeen > 0.3f || now < b->lsSeen)
+            b->lsUntil = 0.0f;
+        b->lsPos = p;
+        b->lsAt = now;
+    }
+    b->lsSeen = now;
+    const float ax = fabsf(vRel.x), az = fabsf(vRel.z);
+    if (now >= b->lsUntil)
+    {
+        if (now - b->lsAt < 0.4f)
+        {
+            // (bots.cfg ladderstraight) the action steers with "forward" and "aside", each at full speed, whichever way the body
+            // faces: off the line to the ladder's spot, along the edge of its panel and behind it. Not over the spot, where it
+            // climbs, nor with its gun on a target (BotMgr_LadderFire turns it)
+            if (!g_cfg.ladderStraight || ax * ax + az * az < 24.0f * 24.0f || (pAI->HasTarget() && pAI->GetTarget().IsPartiallyVisible()))
+                return false;
+            *pvWay = LTVector(vRel.x, 0.0f, vRel.z);
+            return true;
+        }
+        if (ax < 1.0f || az < 1.0f)
+        {
+            // a leaning ladder's far end lies beyond its shaft's back wall: the body stood on that wall's edge (8 units, UMP3
+            // toxic feud's chute) for good. A step back, over the shaft, and it goes down
+            if (!g_cfg.ladderSlant || max(ax, az) < 60.0f)
+                return false;
+            b->lsAxis = 2;
+            b->lsUntil = b->lsAt = now + 0.3f;
+            Log("LADDERBACK %s at %.0f %.0f %.0f: %.0f %.0f to go", b->name.c_str(), p.x, p.y, p.z, vRel.x, vRel.z);
+            *pvWay = LTVector(-vRel.x, 0.0f, -vRel.z);
+            return true;
+        }
+        b->lsAxis = b->lsAxis != 2 && b->lsUntil > 0.0f && now - b->lsUntil < 1.0f ? 1 - b->lsAxis : (ax < az ? 0 : 1);
+        b->lsUntil = now + 0.6f;
+        b->lsAt = now + 0.6f;
+        Log("LADDERSLIDE %s at %.0f %.0f %.0f: %.0f %.0f to go, %s first", b->name.c_str(), p.x, p.y, p.z, vRel.x, vRel.z,
+            b->lsAxis ? "z" : "x");
+    }
+    if (b->lsAxis == 2)
+    {
+        *pvWay = LTVector(-vRel.x, 0.0f, -vRel.z);
+        return true;
+    }
+    if ((b->lsAxis ? az : ax) < 1.0f)
+    {
+        b->lsUntil = now;
+        return false;
+    }
+    *pvWay = b->lsAxis ? LTVector(0.0f, 0.0f, vRel.z) : LTVector(vRel.x, 0.0f, 0.0f);
     return true;
 }
 
@@ -13981,6 +21692,53 @@ void BotMgr_HugStarted(CAI* pAI)
     }
 }
 
+// Low passages (bots.cfg lowways): a Marine, Corporate or Predator bot is held crouched (the AI's own crouch lock) from 72
+// units before a leg of its path under a ceiling lower than it stands, until that leg is behind it and there is room to
+// stand. (Aliens go through as a crawl: wall-walk steps, BotMgr_FindPath.)
+void LowUpkeep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (b.lowOn && !ai->GetMustCrawl())
+        b.lowOn = false;   // a new body
+    if (b.lowLegs.empty() && !b.lowOn)
+        return;
+    const LTVector& p = ai->GetPosition();
+    const float feet = p.y - ai->GetDims().y;
+    bool near_ = false;
+    for (size_t i = 0; i < b.lowLegs.size() && !near_; ++i)
+    {
+        const Vec3& s = b.lowLegs[i].first;
+        const Vec3& e = b.lowLegs[i].second;
+        if (feet < (s.y < e.y ? s.y : e.y) - 40.0f || feet > (s.y > e.y ? s.y : e.y) + 40.0f)
+            continue;
+        const float dx = e.x - s.x, dz = e.z - s.z, l2 = dx * dx + dz * dz;
+        float t = l2 > 1.0f ? ((p.x - s.x) * dx + (p.z - s.z) * dz) / l2 : 0.0f;
+        t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+        const float ex = s.x + dx * t - p.x, ez = s.z + dz * t - p.z;
+        near_ = ex * ex + ez * ez < 40.0f * 40.0f;
+    }
+    if (near_ && !b.lowOn)
+    {
+        b.lowOn = true;   // (first: BotMgr_CrouchSet asks for it)
+        ai->BotCrouchLock(LTTRUE);
+        ai->Crouch();
+        ++g_lowCrouches;
+        if (g_cfg.debug)
+            Log("LOWWAY %s crouches at %.0f %.0f %.0f", b.name.c_str(), p.x, feet, p.z);
+    }
+    else if (!near_ && b.lowOn && now >= b.lowCheckAt)
+    {
+        b.lowCheckAt = now + 0.2f;
+        CharacterMovement* m = ai->GetMovement();
+        if (!m->CheckDimsSpace(m->GetDimsSetting(CM_DIMS_STANDING)))
+            return;
+        ai->BotCrouchLock(LTFALSE);
+        ai->StandUp();
+        b.lowOn = false;
+        if (g_cfg.debug)
+            Log("LOWWAY %s stands up at %.0f %.0f %.0f", b.name.c_str(), p.x, feet, p.z);
+    }
+}
+
 // A drop the game does not have: the graph saw a floor's edge where the world goes on (a grating, a ledge wider than
 // its collision), so a bot walked the lower floor's waypoints on the upper one (a MoveTo ignores height) into a wall:
 // dm_bunker -407 568 -2991, the drop at -719 288 -3064 (prod: on four servers). When the bot's move goes on from one of
@@ -13989,7 +21747,57 @@ void BotMgr_HugStarted(CAI* pAI)
 // way (BotMgr_TakeRepath). (Judged at once until 2026-12-19: the move puts the bot on the landing, past the edge, and
 // goes on in the same frame, before the fall: its standing state was the last frame's; 55 % of the high drops and a
 // quarter of the ordinary ones it blocked were bots that went down.)
-namespace { const LTFLOAT kFakeDropWait = 0.35f; }   // a 100-unit drop lands by then; a higher one is still falling
+namespace
+{
+// bots.cfg dropbar: BlockDropsNear keeps a drop that is the only way out of a place, for a bot that starts there. Where the graph leads
+// to the place as well (UMP3 dm_[blitz]-bastards-, a ledge half-way down over a window's frame: the same Marine six times in a match,
+// each time pushing against the frame until the link was avoided for a minute) the links to it are barred for the map.
+int g_dropBars = 0;
+void BarDropLedge(const Vec3& portal, float radius, bool highOnly)
+{
+    for (int i = 0; i < g_nav.NodeCount(); ++i)
+    {
+        const std::vector<avp2bots::NavLink>& own = g_nav.Node(i).links;
+        bool kept = false;
+        for (size_t k = 0; k < own.size() && !kept; ++k)
+            kept = own[k].kind == avp2bots::NAV_DROP && !own[k].blocked && (!highOnly || own[k].high) && avp2bots::Dist(own[k].portal, portal) <= radius;
+        if (!kept)
+            continue;
+        std::set<int> place;   // what a human gets to from there without a drop
+        std::vector<int> todo(1, i);
+        place.insert(i);
+        while (!todo.empty() && place.size() < 60)
+        {
+            const std::vector<avp2bots::NavLink>& ls = g_nav.Node(todo.back()).links;
+            todo.pop_back();
+            for (size_t k = 0; k < ls.size(); ++k)
+                if (!ls[k].blocked && ls[k].kind != avp2bots::NAV_DROP && ls[k].kind != avp2bots::NAV_CLIMB && ls[k].kind != avp2bots::NAV_CLIMBDOWN &&
+                    ls[k].kind != avp2bots::NAV_SPRING && place.insert(ls[k].to).second)
+                    todo.push_back(ls[k].to);
+        }
+        if (place.size() >= 60)
+            continue;
+        int n = 0;
+        for (int j = 0; j < g_nav.NodeCount(); ++j)
+        {
+            const std::vector<avp2bots::NavLink>& ls = g_nav.Node(j).links;
+            for (size_t k = 0; k < ls.size() && !place.count(j); ++k)
+                if (place.count(ls[k].to) && std::find(g_barredLinks.begin(), g_barredLinks.end(), std::make_pair(j, ls[k].to)) == g_barredLinks.end())
+                {
+                    g_barredLinks.push_back(std::make_pair(j, ls[k].to));
+                    ++n;
+                }
+        }
+        if (n)
+        {
+            ++g_dropBars;
+            const Vec3& q = g_nav.Node(i).pos;
+            Log("DROPBAR %d at %.0f %.0f %.0f: no way on, %d link(s) to it barred for this map", i, q.x, q.y, q.z, n);
+        }
+    }
+}
+const LTFLOAT kFakeDropWait = 0.35f;
+}   // a 100-unit drop lands by then; a higher one is still falling
 void FakeDropUpkeep(Bot& b, CAI* ai)
 {
     const LTFLOAT now = g_pLTServer->GetTime();
@@ -14001,7 +21809,52 @@ void FakeDropUpkeep(Bot& b, CAI* ai)
         const LTVector& p = ai->GetPosition();
         const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z);
         const Vec3& land = b.dropCheckLand;
-        if (m->IsStandingOn() && (cms == CMS_IDLE || cms == CMS_WALKING || cms == CMS_RUNNING) && feet.y > land.y + 64.0f &&
+        // (a later look, bots.cfg dropwatch) a bot that falls grazes ledges and counts as standing for a moment (dm_verloc:
+        // a drop of 900 blocked, the Predator landed 0.6 s later): only one that stays there is caught
+        bool resting = true;
+        if (b.dropLooks > 0)
+        {
+            const LTVector f(feet.x, feet.y, feet.z);
+            if (!m->IsStandingOn() || b.dropRestAt <= 0.0f || (f - b.dropRest).Mag() > 24.0f)
+            {
+                b.dropRest = f;
+                b.dropRestAt = now;
+            }
+            resting = now - b.dropRestAt >= 0.6f;
+        }
+        // (bots.cfg dropcrawl) crouched, it goes slowly: its box still stands on the edge when the landing counts as reached, and it
+        // crawled on upstairs along the lower floor's path (UMP3 mikeys_hope: Predaliens under a low ceiling, until UNSTICK). Or the
+        // path goes on as a wall walk, and that carries it over the hole, 62 wide (evac_london_sewer's manhole 9523 -2476 -5827).
+        // The drop is sound for the others: only this bot leaves it out for a minute, and takes a new path from where it is
+        const bool over = cms == CMS_CRAWLING ? m->IsStandingOn() != 0 : cms == CMS_WALLWALKING && ai->GetUp().y > 0.9f;
+        if (g_cfg.dropCrawl && over && feet.y > land.y + 64.0f &&
+            avp2bots::DistXZ(feet, land) < 64.0f + 300.0f * kFakeDropWait)
+        {
+            const Vec3& at = b.dropCheckPortal;
+            int left = 0;
+            for (int i = 0; i < g_nav.NodeCount(); ++i)
+            {
+                if (avp2bots::DistXZ(g_nav.Node(i).pos, at) > 96.0f || fabsf(g_nav.Node(i).pos.y - at.y) > 64.0f)
+                    continue;
+                const std::vector<avp2bots::NavLink>& ls = g_nav.Node(i).links;
+                for (size_t k = 0; k < ls.size(); ++k)
+                    if (ls[k].kind == avp2bots::NAV_DROP && avp2bots::DistXZ(ls[k].portal, at) < 8.0f && fabsf(ls[k].portal.y - at.y) < 8.0f)
+                    {
+                        b.avoidLinks.push_back(std::make_pair(i, ls[k].to));
+                        b.avoidUntil.push_back(now + 60.0f);
+                        ++left;
+                    }
+            }
+            Log("DROPCRAWL %s crawls at %.0f %.0f %.0f above the landing %.0f %.0f %.0f: %d drop link(s) left out for 60 s",
+                b.name.c_str(), feet.x, feet.y, feet.z, land.x, land.y, land.z, left);
+            b.drops.clear();
+            b.dropsHigh.clear();
+            b.dropWatch = -1;
+            b.repathNow = true;
+            b.fightRepath = true;
+            return;
+        }
+        if (resting && m->IsStandingOn() && (cms == CMS_IDLE || cms == CMS_WALKING || cms == CMS_RUNNING) && feet.y > land.y + 64.0f &&
             avp2bots::DistXZ(feet, land) < 64.0f + 300.0f * kFakeDropWait)
         {
             // the same edge: its neighbouring drops too; a high drop (hd, Predators and aliens) only itself: a ledge
@@ -14011,6 +21864,8 @@ void FakeDropUpkeep(Bot& b, CAI* ai)
             const int n = g_nav.BlockDropsNear(b.dropCheckPortal, high ? 8.0f : 96.0f, high);
             Log("FAKEDROP %s stands at %.0f %.0f %.0f above the landing %.0f %.0f %.0f: %d %sdrop link(s) blocked for this map",
                 b.name.c_str(), feet.x, feet.y, feet.z, land.x, land.y, land.z, n, high ? "high " : "");
+            if (g_cfg.dropBar)
+                BarDropLedge(b.dropCheckPortal, high ? 8.0f : 96.0f, high);
             b.drops.clear();
             b.dropsHigh.clear();
             b.dropWatch = -1;
@@ -14019,6 +21874,14 @@ void FakeDropUpkeep(Bot& b, CAI* ai)
             b.blockedAt = now;
             g_pathFails.clear();
             return;
+        }
+        // (bots.cfg dropwatch) still falling, from high up: a ledge may catch it yet (dm_bw.lv908, 635 down: an Alien stood
+        // 10 s on a ledge 276 lower and ran against the slope behind it)
+        if (g_cfg.dropWatch && (!m->IsStandingOn() || !resting) && cms != CMS_WALLWALKING && cms != CMS_CLIMBING &&
+            cms != CMS_SWIMMING && feet.y > land.y + 64.0f && now < b.dropLeftAt + 3.0f)
+        {
+            b.dropCheckAt = now + 0.1f;
+            ++b.dropLooks;
         }
     }
     if (b.drops.empty())
@@ -14043,6 +21906,9 @@ void FakeDropUpkeep(Bot& b, CAI* ai)
     if (avp2bots::DistXZ(feet, b.drops[i].second) < 64.0f && feet.y > b.drops[i].second.y + 64.0f)
     {
         b.dropCheckAt = now + kFakeDropWait;
+        b.dropLeftAt = now;
+        b.dropLooks = 0;
+        b.dropRestAt = 0.0f;
         b.dropCheckPortal = b.drops[i].first;
         b.dropCheckLand = b.drops[i].second;
         b.dropCheckHigh = i < b.dropsHigh.size() && b.dropsHigh[i] != 0;
@@ -14112,7 +21978,18 @@ void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now)
         b.spMinXZ = dxz < b.spMinXZ ? dxz : b.spMinXZ;
         if (!standing)
         {
+            if (!b.spAirSeen)
+                b.spOffAt = now;
             b.spAirSeen = true;
+            if (leg.hang)
+            {
+                // in over the lip with the forward key, as a player steers: AirAccel 500 from a stand, no faster than it runs
+                const float t = (float)(now - b.spOffAt), s = dxz < 4.0f ? 0.0f : min(500.0f * t, 200.0f);
+                LTVector v = m->GetVelocity();
+                v.x = dxz < 4.0f ? 0.0f : (leg.exit.x - feet.x) / dxz * s;
+                v.z = dxz < 4.0f ? 0.0f : (leg.exit.z - feet.z) / dxz * s;
+                m->SetVelocity(v);
+            }
             return;
         }
         if (!b.spAirSeen && now - b.spStart < kSpCrouch + 0.5f)
@@ -14162,13 +22039,37 @@ void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now)
     if (heading != b.spWatch)
     {
         b.spWatch = heading;
-        b.spTries = 0;
+        // (bots.cfg springhang: a new path to the same jump goes on counting. It began again at 1, for good: dm_infestation 2496 192 2182)
+        if (!g_cfg.springHang || (heading >= 0 && (b.springs[heading].from != b.spAirLeg.from || b.springs[heading].to != b.spAirLeg.to ||
+                                                   now - b.spStart > 15.0f)))
+            b.spTries = 0;
     }
     if (heading < 0 || !standing)
         return;
     const Bot::SpringLeg& leg = b.springs[heading];
     if (feet.y >= leg.exit.y - 24.0f)
         return;   // up already (the move goes on)
+    if (leg.hang)
+    {
+        // from its spot only, standing still (SpringHold): a run-up carried it under the ledge
+        const LTVector v = m->GetVelocity();
+        const float off = avp2bots::DistXZ(feet, leg.enter);
+        const bool goes = dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()) != 0;
+        if (off <= 14.0f && goes)
+            b.moveBreak = now + 0.5f;   // (it goes on to the ledge's point without asking: SpringHold)
+        if (off > 14.0f && now - b.spHangAt > 1.0f && fabsf(feet.y - leg.enter.y) <= 40.0f)
+        {
+            b.spHangAt = now;   // back to it
+            b.pathNodes.clear();
+            b.repathNow = b.fightRepath = true;
+            b.blockedAt = now;
+        }
+        if (off > 14.0f || goes || v.x * v.x + v.z * v.z > 30.0f * 30.0f)
+        {
+            b.spNear = off <= 14.0f;
+            return;
+        }
+    }
     b.spNear = avp2bots::DistXZ(feet, leg.enter) <= kSpNear && fabsf(feet.y - leg.enter.y) <= 40.0f && leg.exit.y - feet.y <= kSpMaxRise;
     if (!b.spNear || now < b.spNext || ai->IsNetted() || ai->IsStunned())
         return;
@@ -14176,12 +22077,512 @@ void SpringUpkeep(Bot& b, CAI* ai, LTFLOAT now)
     ++g_springTries;
     b.spLeg = heading;
     b.spAirLeg = leg;
+    g_springHangs += leg.hang ? 1 : 0;
     b.spStart = now;
     b.spNext = now + kSpGap;
     b.spCrouchUntil = now + kSpCrouch;
     if (g_cfg.debug)
         Log("SPRING %s try %d at %.0f %.0f %.0f onto %.0f %.0f %.0f (rise %.0f) allow=%d", b.name.c_str(), b.spTries, feet.x, feet.y,
             feet.z, leg.exit.x, leg.exit.y, leg.exit.z, leg.exit.y - feet.y, m->GetCharacterVars()->m_bAllowJump ? 1 : 0);
+}
+
+// bots.cfg swim: bots swim (the nav's swim waypoints and links: 'sn' / 'sw' lines). The movement is the game's own
+// (CharacterMovementState_Swimming, shared by players and the AI):
+// - a character whose waist point (0.75 x camera height above its centre) is in a liquid swims: no gravity, it moves
+//   where it faces at its class's LiquidSpeed (BaseHuman 165, BasePredator 175, BaseAlien 225), up with the jump key,
+//   down with the crouch key. The AI's own move pushes forward, so a bot crossed water before when it had a path;
+//   nothing kept its height.
+// - its head point in a liquid costs air (CCharacter::UpdateAirLevel: AirSupplyTime 60 s for humans, 180 s for
+//   Predators, x3 while swimming, then choke damage; aliens never drown). So a bot swims at the surface, its waist
+//   point kSwimSink under it and its head out, as players do. It does not dive: the nav has swim waypoints only
+//   where there is air over the water.
+// - the keys alone lift an AI character at about 30 units a second, whatever its class (measured 2026-12-24,
+//   dm_dodgeball and celtic-battle: 57 units in 2 s with the jump key held, the forward key giving the full 140 to
+//   165 at the same time), and nothing holds it at the surface: an AI's movement state is updated with the AI, 4 to
+//   10 times a second, and a swimmer whose waist point leaves the water falls under gravity until the next update.
+//   SwimLift sets its vertical speed at each update: toward the wanted height, at most what a player's keys give
+//   (0.7 x LiquidSpeed). bots.cfg swimlift 0: the keys only.
+// - out of the water onto a floor above its feet: a 'swimout' link (a rim) always, a floor under the water (a walk
+//   link from a swim waypoint) when a step holds the swimmer up. Up to the surface with the jump key held: there the
+//   swimming state ends, and a standing character with the jump key down jumps at once, on the ground or not
+//   (CharacterMovementState_Idle tests the key before the ground): the players' jump out of a pool. kSwimOutTries
+//   jumps that fell back, or kSwimOutTime, and the link is avoided for 60 s (a rim too high for that class).
+// - a swimmer that does not get on for kSwimStuck leaves its link (LeaveStuckLink).
+// No swim animation: the players' (SwF_Rf1, SF_Wb1, SF_A1_CL...) are in the multiplayer models only (CharacterButes
+// MultiModel); AI characters have the default model (hook ailayers) and the game refuses the tracker sets
+// (PlayTrackerSet of TrackerSet_MMP_WPUL_SF_NA, _PMP_PWRI_SF_NA, _AMP_ACLAW_SF: no such animation, tried 2026-12-24).
+// A swimming bot plays its run or walk animation.
+namespace {
+// The waist point this far under the surface. A human's head point is a quarter of its camera height above its waist
+// point, 11 units: between the two the head is out and the character swims. Out of the water with its waist point a
+// swimmer falls (gravity is back until its next movement update, an AI update later: 200 to 500 units/s down,
+// measured), so it stays under it.
+const float kSwimSink = 5.0f;
+const float kSwimTick = 0.25f;       // an AI update's longest usual interval (my estimate): no faster up than the
+                                     // room under the surface in this time
+const float kSwimCatchY = 24.0f;     // a waist point this far over the surface at most is a bob, not a way out
+const LTFLOAT kSwimCatchTime = 0.6f; // ... for this long at most
+const LTFLOAT kSwimBedHold = 0.5f;   // its height left alone for this long after its feet touched the bed (my choice)
+const float kSwimHopNear = 300.0f;   // a swimmer held up this near a way out of the water jumps (my choices)
+const LTFLOAT kSwimHopTime = 0.8f, kSwimHopGap = 2.0f;
+const LTFLOAT kSwimStuck = 3.0f;     // my choice
+const float kSwimStuckMove = 32.0f;
+const float kSwimStuckSpot = 64.0f;  // the third SWIMSTUCK in a row within this: the bot is removed (my choice)
+const float kSwimOutNear = 128.0f;   // the jump out begins this close to the floor point (my choice: two waypoints)
+const int kSwimOutTries = 3;         // my choice
+const LTFLOAT kSwimOutTime = 12.0f;  // my choice (from the first try at the link, other paths in between included)
+const LTFLOAT kSwimProg = 0.4f;      // a swimmer that made less than kSwimProgMove in this time is held up
+const float kSwimProgMove = 16.0f;   // (LiquidSpeed 165 to 225: 66 to 90 units in that time)
+const LTFLOAT kSwimLand = 0.3f;      // on the ground and out of the liquid this long: the swim is over
+const LTFLOAT kSwimMin = 1.0f;       // a swim counts (SWIMEND, SWIMSTAT) from this time in the water, or kSwimMinDist:
+const float kSwimMinDist = 96.0f;    // a character wading through water as deep as its waist goes in and out of it
+// The highest floor above the surface a class jumps onto from the water (the nav's 'swimout' links reach 16).
+// Measured 2026-12-24 (dm_dodgeball, shipyard, tpb_fy_pool_day_avp2, waterygrave; SWIMOUT / SWIMOUTFAIL lines): a
+// human's feet reach 30 under the surface at the top of that jump (7 tries at rims 4 and 18 under it, none out);
+// Predators got out at 46 under to 15 over (16 of 21), aliens at every height tried, to 15 over (6 of 6).
+const float kSwimRimHuman = -36.0f, kSwimRimOther = 16.0f;
+const float kBedJump = 48.0f;   // a standing jump rises 62
+float SwimRimMax(const Bot* b)
+{
+    return b && (b->species == BOT_PREDATOR || b->species == BOT_ALIEN) && b->stage == 0 ? kSwimRimOther : kSwimRimHuman;
+}
+int g_swims = 0, g_swimEnds = 0, g_swimDeaths = 0, g_swimDrowned = 0, g_swimOutTries = 0, g_swimOuts = 0, g_swimOutFails = 0, g_swimStucks = 0;
+float g_swimDist = 0.0f, g_swimTime = 0.0f, g_swimUnder = 0.0f;
+
+// the surface of the liquid at the character's waist point
+bool LiquidSurface(CharacterMovement* m, float* top)
+{
+    const CharacterVars* v = m->GetCharacterVars();
+    bool found = false;
+    for (uint32 j = 0; j < v->m_pContainers[CM_CONTAINER_MID].m_nNumContainers; ++j)
+    {
+        HOBJECT h = v->m_pContainers[CM_CONTAINER_MID].m_hContainers[j];
+        uint16 code = 0;
+        if (!h || !g_pLTServer->GetContainerCode(h, &code) || !IsLiquid((ContainerCode)code))
+            continue;
+        LTVector cp, cd;
+        g_pLTServer->GetObjectPos(h, &cp);
+        g_pLTServer->GetObjectDims(h, &cd);
+        if (!found || cp.y + cd.y > *top)
+            *top = cp.y + cd.y;
+        found = true;
+    }
+    return found;
+}
+
+// up or down in the water toward a height 'dy' away, at the speed a player's keys give at most (see above), and
+// never through the surface before the next update ('room': the waist point's depth)
+void SwimLift(Bot& b, CAI* ai, CharacterMovement* m, float dy, float room)
+{
+    if (!g_cfg.swimLift)
+        return;
+    const float top = m->GetCharacterButes()->m_fBaseLiquidSpeed * 0.7f;   // with the forward key held: 0.7 each way
+    float v = dy * 4.0f;
+    if (v > top) v = top;
+    if (v < -top) v = -top;
+    const float up = room > 1.5f ? (room - 1.5f) / kSwimTick : 0.0f;
+    if (v > up) v = up;
+    LTVector vel;
+    g_pLTServer->Physics()->GetVelocity(ai->m_hObject, &vel);
+    // what the water and the keys added to the last speed set (the forward key pushes along the aim, up or down;
+    // friction) comes again before the next update: half of it taken off, so that the mean speed is the wanted one
+    float set = v;
+    if (b.sw.liftHave)
+    {
+        float drift = vel.y - b.sw.liftSet;
+        if (drift > 60.0f) drift = 60.0f;
+        if (drift < -60.0f) drift = -60.0f;
+        set -= 0.5f * drift;
+        if (set > top) set = top;
+        if (set < -top) set = -top;
+    }
+    if (fabsf(vel.y - set) > 3.0f)
+    {
+        vel.y = set;
+        m->SetVelocity(vel);
+    }
+    b.sw.liftHave = true;
+    b.sw.liftSet = set;
+}
+
+// A bob through the surface: the swim state ended with the waist point out of the water, gravity is back and gives
+// 200 to 500 units/s down before the next update, a dive of 20 to 80 units each time (measured). For this update no
+// gravity and a slow sink back; the falling state takes the swimmer back into the swim state in the water
+// (CharacterMovementState_Fall), which owns the gravity flag again.
+void SwimUncatch(Bot& b, CharacterMovement* m)
+{
+    if (!b.sw.noGrav)
+        return;
+    b.sw.noGrav = false;
+    const CharacterMovementState cms = m->GetMovementState();
+    if (cms == CMS_IDLE || cms == CMS_PRE_FALLING || cms == CMS_STAND_FALL || cms == CMS_WALK_FALL || cms == CMS_RUN_FALL ||
+        cms == CMS_WALKING || cms == CMS_RUNNING)
+        m->SetObjectFlags(OFT_Flags, m->GetCharacterVars()->m_dwFlags, LTFALSE);
+}
+
+bool SwimCatch(Bot& b, CAI* ai, CharacterMovement* m, LTFLOAT now)
+{
+    const CharacterMovementState cms = m->GetMovementState();
+    const LTVector p = ai->GetPosition();
+    const float waist = p.y + 0.75f * m->GetObjectDims().y * m->GetCharacterButes()->m_fCameraHeightPercent;
+    if (!g_cfg.swimLift || b.sw.outNear || now - b.sw.hopAt < kSwimHopTime + 0.5f || !b.sw.haveSurf || m->IsStandingOn() ||
+        now - b.sw.lastWet > kSwimCatchTime ||
+        waist < b.sw.surf - 4.0f || waist > b.sw.surf + kSwimCatchY ||
+        (cms != CMS_IDLE && cms != CMS_PRE_FALLING && cms != CMS_STAND_FALL && cms != CMS_WALK_FALL && cms != CMS_RUN_FALL))
+    {
+        SwimUncatch(b, m);
+        return false;
+    }
+    if (cms == CMS_IDLE || cms == CMS_PRE_FALLING)
+    {
+        // (the idle state gives the flags back at each update; as CharacterMovementState_Pre_Falling: the fall's
+        // start, for the damage of the landing)
+        m->GetCharacterVars()->m_vStampPos = m->GetCharacterVars()->m_vPos;
+        m->SetMovementState(CMS_STAND_FALL);
+    }
+    m->SetObjectFlags(OFT_Flags, m->GetCharacterVars()->m_dwFlags & ~FLAG_GRAVITY, LTFALSE);
+    if (!b.sw.noGrav)
+        ++b.sw.bobs;
+    b.sw.noGrav = true;
+    LTVector vel;
+    g_pLTServer->Physics()->GetVelocity(ai->m_hObject, &vel);
+    vel.y = -40.0f;
+    m->SetVelocity(vel);
+    b.sw.liftHave = false;
+    return true;
+}
+
+bool SwimCounts(const Bot& b, LTFLOAT now)
+{
+    return now - b.sw.since >= kSwimMin || b.sw.dist >= kSwimMinDist;
+}
+
+void SwimTotals(const Bot& b, LTFLOAT now)
+{
+    ++g_swims;
+    g_swimDist += b.sw.dist;
+    g_swimTime += (float)(now - b.sw.since);
+    g_swimUnder += b.sw.under;
+}
+
+void SwimEnd(Bot& b, CAI* ai, LTFLOAT now, const char* how)
+{
+    const LTVector& p = ai->GetPosition();
+    ai->GetMovement()->AllowJump(LTTRUE);   // (ours to give back: cleared at the surface, SwimUpkeep)
+    SwimUncatch(b, ai->GetMovement());
+    if (SwimCounts(b, now))
+    {
+        SwimTotals(b, now);
+        ++g_swimEnds;
+        Log("SWIMEND %s class=%s %s at %.0f %.0f %.0f after %.1f s, %.0f units, under %.1f s", b.name.c_str(), ClassName(b), how,
+            p.x, p.y, p.z, (float)(now - b.sw.since), b.sw.dist, b.sw.under);
+    }
+    b.sw.Reset();
+}
+
+void BotMgr_SwimDeath(Bot& b, LTFLOAT now, int deathType)
+{
+    if (!b.sw.in)
+        return;
+    if (SwimCounts(b, now) || deathType == DT_CHOKE)
+    {
+        SwimTotals(b, now);
+        ++g_swimDeaths;
+        if (deathType == DT_CHOKE)
+            ++g_swimDrowned;
+        Log("SWIMDEAD %s class=%s type=%d%s after %.1f s in the water, %.0f units, under %.1f s", b.name.c_str(), ClassName(b),
+            deathType, deathType == DT_CHOKE ? " (drowned)" : "", (float)(now - b.sw.since), b.sw.dist, b.sw.under);
+    }
+    b.sw.Reset();
+}
+
+int g_swimStatLogged = 0;
+void LogSwimStats()
+{
+    if (!g_swims && !g_swimStatLogged)
+        return;
+    g_swimStatLogged = 1;
+    Log("SWIMSTAT swims=%d out=%d dead=%d drowned=%d outtries=%d outs=%d outfails=%d stuck=%d dist=%.0f time=%.0f under=%.0f", g_swims,
+        g_swimEnds, g_swimDeaths, g_swimDrowned, g_swimOutTries, g_swimOuts, g_swimOutFails, g_swimStucks, g_swimDist, g_swimTime,
+        g_swimUnder);
+}
+}
+
+void SwimUpkeep(Bot& b, CAI* ai, LTFLOAT now)
+{
+    if (!g_cfg.swim)
+        return;
+    CharacterMovement* m = ai->GetMovement();
+    const CharacterMovementState cms = m->GetMovementState();
+    const bool wet = cms == CMS_SWIMMING;
+    if (!wet && !b.sw.in)
+        return;
+    if (g_cfg.swimClimb && b.species == BOT_ALIEN && (dynamic_cast<const AIActionWWJumpTo*>(ai->GetCurrentAction()) ||
+                                                      dynamic_cast<const AIActionBezierTo*>(ai->GetCurrentAction())))
+        return;   // its leap out of the water onto the wall (the nav's climbs out of a pool)
+    const LTVector p = ai->GetPosition();
+    const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z);
+    // where its move goes, and the way out of the water it heads for
+    const CAIStrategyMove* mv = ai->GetMovePtr();
+    const bool moving = mv && dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()) != 0;
+    int heading = -1;
+    LTVector md(p);
+    if (mv)
+    {
+        md = mv->BotGetDest();
+        const Vec3 dest(md.x, md.y, md.z);
+        for (size_t i = 0; moving && i < b.swimOuts.size() && heading < 0; ++i)
+            if (avp2bots::DistXZ(dest, b.swimOuts[i].land) < 8.0f || (!b.swimOuts[i].rim && avp2bots::DistXZ(dest, b.swimOuts[i].portal) < 8.0f))
+                heading = (int)i;
+    }
+    if (!wet)
+    {
+        // out of the liquid: on the ground the swim is over; in the air it goes on (the jump out, a bob at the surface)
+        if (SwimCatch(b, ai, m, now))
+            return;
+        if (b.sw.outNear)
+        {
+            b.sw.outAirSeen = true;
+            if (feet.y > b.sw.outMaxY)
+                b.sw.outMaxY = feet.y;
+        }
+        if (m->IsStandingOn())
+        {
+            if (b.sw.landAt <= 0.0f)
+                b.sw.landAt = now;
+            if (now - b.sw.landAt >= kSwimLand)
+            {
+                if (b.sw.outNear)
+                {
+                    ++g_swimOuts;
+                    Log("SWIMOUT %s class=%s out at %.0f %.0f %.0f rim=%.0f%s try %d", b.name.c_str(), ClassName(b), feet.x, feet.y,
+                        feet.z, b.sw.outRim, b.sw.outIsRim ? "" : " (step)", b.sw.outTries);
+                }
+                SwimEnd(b, ai, now, "out");
+            }
+            return;
+        }
+        b.sw.landAt = 0.0f;
+        if (now - b.sw.lastWet > 4.0f)
+        {
+            SwimEnd(b, ai, now, "left");   // a fall out of the water's volume, a ladder, a lift
+            return;
+        }
+        if (b.sw.outNear || now - b.sw.hopAt < kSwimHopTime)
+        {
+            // the jump out: the key stays down through the surface and the jump (the move pushes over the rim)
+            m->AllowJump(LTTRUE);
+            ai->Jump();
+        }
+        return;
+    }
+    float surface = p.y + 1000.0f;
+    const bool haveSurface = LiquidSurface(m, &surface);
+    if (!b.sw.in)
+    {
+        b.sw.Reset();
+        b.sw.in = true;
+        b.sw.since = now;
+        b.sw.lastWet = now;
+        b.sw.last = p;
+        b.sw.stuckPos = p;
+        b.sw.stuckSince = now;
+        b.sw.progPos = p;
+        b.sw.progAt = now;
+        if (g_cfg.debug)
+            Log("SWIM %s class=%s in at %.0f %.0f %.0f surface=%.0f", b.name.c_str(), ClassName(b), p.x, p.y, p.z, surface);
+    }
+    const float dt = (float)(now - b.sw.lastWet);
+    b.sw.lastWet = now;
+    b.sw.landAt = 0.0f;
+    b.sw.noGrav = false;   // (the swim state has the gravity flag off)
+    b.sw.haveSurf = haveSurface;
+    b.sw.surf = surface;
+    b.sw.dist += (p - b.sw.last).Mag();
+    b.sw.last = p;
+    const float camH = m->GetObjectDims().y * m->GetCharacterButes()->m_fCameraHeightPercent;
+    if (haveSurface && p.y + camH < surface && dt > 0.0f && dt < 0.5f)
+        b.sw.under += dt;   // head under water (air is used)
+    if (g_cfg.swimDebug && now - b.sw.dbgAt > 0.5f)
+    {
+        b.sw.dbgAt = now;
+        LTVector v;
+        g_pLTServer->Physics()->GetVelocity(ai->m_hObject, &v);
+        Log("SWIMDBG %s y=%.0f surface=%.0f head=%.0f vel=%.0f %.0f %.0f ctrl=%08x dest=%.0f %.0f %.0f heading=%d moving=%d out=%d bobs=%d dt=%.2f", b.name.c_str(),
+            p.y, surface, p.y + camH - surface, v.x, v.y, v.z, (unsigned)m->GetControlFlags(), md.x, md.y, md.z, heading, moving ? 1 : 0,
+            b.sw.outNear ? 1 : 0, b.sw.bobs, dt);
+    }
+
+    // the wanted height of its centre: the waist point just under the surface (no dive: the nav's swim waypoints
+    // have air over them)
+    const float want = haveSurface ? surface - 0.75f * camH - kSwimSink : p.y;
+    if (now - b.sw.progAt >= kSwimProg)
+    {
+        b.sw.slow = moving && (p - b.sw.progPos).Mag() < kSwimProgMove;
+        b.sw.progPos = p;
+        b.sw.progAt = now;
+    }
+    // a jump out that fell back into the water
+    if (b.sw.outNear && b.sw.outAirSeen)
+    {
+        b.sw.outAirSeen = false;
+        ++b.sw.outTries;
+        ++g_swimOutTries;
+        if (g_cfg.debug)
+            Log("SWIMOUTTRY %s class=%s try %d back in the water at %.0f %.0f %.0f rim=%.0f%s top=%.0f", b.name.c_str(), ClassName(b),
+                b.sw.outTries, feet.x, feet.y, feet.z, b.sw.outRim, b.sw.outIsRim ? "" : " (step)",
+                b.sw.outMaxY - (haveSurface ? surface : p.y));
+        b.sw.outMaxY = -1e9f;
+    }
+    if (b.sw.outNear && (b.sw.outTries >= kSwimOutTries || now - b.sw.outSince > kSwimOutTime))
+    {
+        ++g_swimOutFails;
+        Log("SWIMOUTFAIL %s class=%s at %.0f %.0f %.0f rim=%.0f%s tries=%d after %.1f s: link %d -> %d avoided for 60 s", b.name.c_str(),
+            ClassName(b), feet.x, feet.y, feet.z, b.sw.outRim, b.sw.outIsRim ? "" : " (step)", b.sw.outTries,
+            (float)(now - b.sw.outSince), b.sw.outFrom, b.sw.outTo);
+        b.avoidLinks.push_back(std::make_pair(b.sw.outFrom, b.sw.outTo));
+        b.avoidUntil.push_back(now + 60.0f);
+        // from new, should it be the only way out; the third time the bot is taken out and spawns again
+        b.sw.outFrom = b.sw.outTo = -1;
+        b.sw.outTries = 0;
+        b.sw.outFails = now - b.sw.outFailAt < 60.0f ? b.sw.outFails + 1 : 1;
+        b.sw.outFailAt = now;
+        if (b.sw.outFails >= 3)
+            b.sw.giveUp = true;
+        b.sw.outNear = false;
+        b.sw.outLeg = -1;
+        b.pathNodes.clear();
+        b.swimOuts.clear();
+        b.repathNow = true;
+        b.fightRepath = true;
+        b.blockedAt = now;
+        b.sw.stuckPos = p;
+        b.sw.stuckSince = now;
+        return;
+    }
+    // a floor above its feet: a 'swimout' link's always, a floor under the water (a walk link) when a step holds it up
+    // (a beach's slope lifts a swimmer by itself); once begun, to the end
+    const bool out = heading >= 0 && feet.y < b.swimOuts[heading].land.y - 4.0f &&
+                     avp2bots::DistXZ(feet, b.swimOuts[heading].land) < kSwimOutNear &&
+                     (b.swimOuts[heading].rim || b.sw.slow || (b.sw.outNear && b.sw.outLeg == heading));
+    if (out)
+    {
+        // the way out: up with the jump key, which jumps at the surface
+        if (!b.sw.outNear || b.sw.outLeg != heading)
+        {
+            // (the same link again within 10 s, after a new path or a fight: its tries and time go on)
+            const bool again = b.sw.outFrom == b.swimOuts[heading].from && b.sw.outTo == b.swimOuts[heading].to &&
+                               now - b.sw.outLast < 10.0f;
+            b.sw.outNear = true;
+            b.sw.outLeg = heading;
+            if (!again)
+            {
+                b.sw.outSince = now;
+                b.sw.outTries = 0;
+            }
+            b.sw.outAirSeen = false;
+            b.sw.outMaxY = -1e9f;
+            b.sw.outFrom = b.swimOuts[heading].from;
+            b.sw.outTo = b.swimOuts[heading].to;
+            b.sw.outIsRim = b.swimOuts[heading].rim;
+            b.sw.outRim = b.swimOuts[heading].land.y - (haveSurface ? surface : p.y);
+        }
+        b.sw.outLast = now;
+        m->AllowJump(LTTRUE);
+        ai->Jump();
+        if (haveSurface)
+            SwimLift(b, ai, m, surface - 0.75f * camH + 8.0f - p.y, 1e9f);   // (its waist point out of the water)
+    }
+    else
+    {
+        if (b.sw.outNear)
+            b.sw.outNear = false;   // its path goes another way now
+        const float dy = want - p.y;
+        // Over a bed its feet touch (water a little deeper than the wading depth: a swimmer's feet are 87 to 98 units
+        // under the surface) its height is left to the engine: held at its swim height, a swimmer pressed onto a
+        // rising bed stopped (dm_island's beaches: a Marine spawned in 80 units of water did not move, 10 to 16
+        // SWIMSTUCK a match). It slides up the bed until its waist point is out of the water and it walks.
+        if (m->IsStandingOn())
+            b.sw.bedAt = now;
+        const bool onBed = dy <= 0.0f && now - b.sw.bedAt < kSwimBedHold;
+        // ... and where that does not get it on (a step in the bed, a bank), near a way out of the water: a jump, as
+        // out of the water (below)
+        bool nearOut = false;
+        for (size_t i = 0; i < b.swimOuts.size() && !nearOut; ++i)
+            nearOut = avp2bots::DistXZ(feet, b.swimOuts[i].land) < kSwimHopNear;
+        if (moving && b.sw.slow && (nearOut || now - b.sw.bedAt < 1.0f) && now - b.sw.hopAt > kSwimHopGap)
+        {
+            b.sw.hopAt = now;
+            ++b.sw.hops;
+            if (g_cfg.debug)
+                Log("SWIMHOP %s class=%s at %.0f %.0f %.0f heading for %.0f %.0f %.0f", b.name.c_str(), ClassName(b), p.x, p.y, p.z,
+                    md.x, md.y, md.z);
+        }
+        if (now - b.sw.hopAt < kSwimHopTime)
+        {
+            m->AllowJump(LTTRUE);
+            ai->Jump();
+            if (haveSurface)
+                SwimLift(b, ai, m, surface - 0.75f * camH + 8.0f - p.y, 1e9f);
+        }
+        else
+        {
+            // no jump at the surface: the jump key still down when the waist point comes out is the jump out of the
+            // water
+            m->AllowJump(LTFALSE);
+            if (dy > 16.0f)
+                ai->Jump();   // the up key (and the forward key level whatever the aim)
+            if (onBed)
+                b.sw.liftHave = false;
+            else if (haveSurface)
+                SwimLift(b, ai, m, dy, surface - (p.y + 0.75f * camH));
+        }
+    }
+    // (bots.cfg wetstart) fallen into the water off a wall or a rim, its path goes on up there, with no way out of the water in it: a new
+    // one from here, at once (it pushed against the pool's wall for 4 s first)
+    if (g_cfg.wetStart && !b.sw.fellAsked && now - b.sw.since > 0.3f)
+    {
+        b.sw.fellAsked = true;
+        if (moving && heading < 0 && haveSurface && md.y > surface + 10.0f && avp2bots::DistXZ(feet, Vec3(md.x, md.y, md.z)) > 8.0f)
+        {
+            if (g_cfg.debug)
+                Log("SWIMFELL %s class=%s at %.0f %.0f %.0f heading for %.0f %.0f %.0f: new path", b.name.c_str(), ClassName(b), p.x, p.y, p.z,
+                    md.x, md.y, md.z);
+            b.pathNodes.clear();
+            b.repathNow = true;
+            b.fightRepath = true;
+        }
+    }
+    // no way on
+    if (!moving || ai->IsNetted() || ai->IsStunned() || (p - b.sw.stuckPos).Mag() > kSwimStuckMove)
+    {
+        b.sw.stuckPos = p;
+        b.sw.stuckSince = now;
+    }
+    else if (now - b.sw.stuckSince > kSwimStuck && !b.sw.outNear)
+    {
+        b.sw.stuckPos = p;
+        b.sw.stuckSince = now;
+        ++g_swimStucks;
+        if (b.sw.stuckN > 0 && (p - b.sw.stuckAt).Mag() < kSwimStuckSpot)
+            ++b.sw.stuckN;
+        else
+        {
+            b.sw.stuckN = 1;
+            b.sw.stuckAt = p;
+        }
+        Log("SWIMSTUCK %s class=%s at %.0f %.0f %.0f heading for %.0f %.0f %.0f (%d here)", b.name.c_str(), ClassName(b), p.x, p.y,
+            p.z, md.x, md.y, md.z, b.sw.stuckN);
+        // a new path twice; the third time nothing here works (seen: an Attack goal without a target keeps its move's
+        // point, 48 s in the water at one place): the bot is taken out and spawns again
+        // (bots.cfg pullwater: a pit of water with a current of 500 downwards, UMP3 dm_dodgeball: the generator swims nowhere in it, so there is no
+        // way out of it but by luck, within the first report: a bot that fell in pressed against the bank for 25 s: taken out at the second report)
+        const float pull = m->GetCharacterVars()->m_pContainers[CM_CONTAINER_MID].m_vCurrent.y;
+        if (b.sw.stuckN >= (g_cfg.pullWater && pull < -100.0f ? 2 : 3))
+            b.sw.giveUp = true;
+        else
+            LeaveStuckLink(b, ai, now);
+    }
 }
 
 bool BotMgr_TakeRepath(CAI* pAI)
@@ -14245,6 +22646,26 @@ bool BotMgr_PopShort(CAI* pAI, const LTVector& vDest, LTVector& vStartDir)
         return false;
     vStartDir = to / dist;
     ++g_popWalks;
+    // bots.cfg popagain: 272 of 376 such pops came again at the same point: a Marine just past it, below the edge it had
+    // come over (UMP3 evac_jungle_password 2020 2300: 16 units, no way back up), its next step free before it, and the others
+    // of its group behind it for up to 14 s. From the second one on it takes a new path from where it stands.
+    if (g_cfg.popAgain)
+    {
+        const LTFLOAT now = g_pLTServer->GetTime();
+        const bool same = fabsf(vDest.x - b->popX) < 1.0f && fabsf(vDest.z - b->popZ) < 1.0f && now - b->popAt < 4.0f;
+        b->popN = same ? b->popN + 1 : 1;
+        b->popX = vDest.x;
+        b->popZ = vDest.z;
+        b->popAt = now;
+        if (b->popN >= 2 && now - b->popNew > 1.0f)
+        {
+            b->popNew = now;
+            b->repathNow = b->fightRepath = true;
+            b->moveBreak = now + 0.5f;   // (Investigate looks for a path only when its move ends)
+            if (g_cfg.debug)
+                Log("POPAGAIN %s new path", b->name.c_str());
+        }
+    }
     if (g_cfg.debug)
         Log("POPWALK %s %.0f units short of its point %.0f %.0f %.0f", b->name.c_str(), dist, vDest.x, vDest.y, vDest.z);
     return true;
@@ -14261,11 +22682,733 @@ void BotMgr_RoamTrace(CAI* pAI, int branch)
     }
 }
 
+// the lift stop of the bot's path its move heads for (0: none)
+const Bot::LiftStop* LiftStopOf(const Bot& b, CAI* ai, const LTVector& vDest)
+{
+    const Bot::LiftStop* best = 0;
+    const float y = vDest.y - ai->GetDims().y;
+    float bestDy = 80.0f;
+    for (size_t i = 0; i < b.liftStops.size(); ++i)
+    {
+        const Bot::LiftStop& s = b.liftStops[i];
+        const float dy = fabsf(s.pos.y - y);
+        if (fabsf(s.pos.x - vDest.x) < 2.0f && fabsf(s.pos.z - vDest.z) < 2.0f && dy < bestDy)
+        {
+            bestDy = dy;
+            best = &s;
+        }
+    }
+    return best;
+}
+
+void BreakEnd(Bot& b, CAI* ai)
+{
+    if (b.brkWay >= 0)
+    {
+        ai->ClearAim();
+        if (b.species == BOT_ALIEN)
+            SetWeaponAnim(ai, 0);
+    }
+    b.brkWay = -1;
+}
+
+// what a bot breaks with at arm's length: an Alien's Tear on an AlienTearDoor, else its claws, blades or knife
+const WEAPON* BreakBlade(const Bot& b, bool tear, const BARREL** barrel)
+{
+    const BotClass* cls = b.lifeClass ? b.lifeClass : b.cls;
+    const int set = tear && cls && cls->mpSet ? g_pCharacterButeMgr->GetSetFromModelType(cls->mpSet) : -1;
+    WEAPON_SET* ws = set >= 0 ? g_pWeaponMgr->GetWeaponSet((int)g_pCharacterButeMgr->GetMPClassWeaponSet(set)) : 0;
+    for (int i = 0; ws && i < ws->nNumWeapons; ++i)
+    {
+        WEAPON* w = g_pWeaponMgr->GetWeapon(ws->szWeaponName[i]);
+        const BARREL* bd = w ? g_pWeaponMgr->GetBarrel(w->aBarrelTypes[0]) : 0;
+        const AMMO* ad = bd ? g_pWeaponMgr->GetAmmo(bd->nAmmoType) : 0;
+        if (ad && ad->eInstDamageType == DT_TEAR)
+        {
+            *barrel = bd;
+            return w;
+        }
+    }
+    return NetCutter(b, barrel);
+}
+
+namespace {
+// true = the bot stands still and breaks what shuts its way (see BreakRun). walking: called for a walk it can hold back
+bool BreakHold(Bot& b, CAI* ai, bool walking)
+{
+    const LTFLOAT now = g_pLTServer->GetTime();
+    b.brkTick = now;
+    // (also when its path changed meanwhile, or something else needs it: the aim must not stay on the object)
+    if (b.brkWay >= 0 && (!BreakShut(b.brkWay) || now - b.brkSeen > 1.0f))
+    {
+        if (!BreakShut(b.brkWay))
+        {
+            ++g_brkOk;
+            Log("BREAKWAY %s class=%s broke %s in %.1f s, %d strikes", b.name.c_str(), ClassName(b),
+                g_nav.Breaks()[b.brkWay].names[0].c_str(), now - b.brkSince, b.brkStrikes);
+            if (!walking)
+                b.repathNow = b.fightRepath = true;
+        }
+        BreakEnd(b, ai);
+    }
+    if (b.breakLegs.empty() || b.stage != 0 || ai->IsDead() || ai->IsNetted() || ai->IsStunned())
+        return false;
+    const LTVector& me = ai->GetPosition();
+    const LTVector dims = ai->GetDims();
+    const bool human = HumanBot(b.species);
+    // an enemy in sight comes first; one far behind the window an Alien has to reach does not
+    if (ai->HasTarget() && ai->GetTarget().IsValid() && ai->GetTarget().IsPartiallyVisible() &&
+        (b.species != BOT_ALIEN || (ai->GetTarget().GetPosition() - me).MagSqr() < 300.0f * 300.0f))
+    {
+        BreakEnd(b, ai);
+        return false;
+    }
+    const AIWBM_AIWeapon* wb = ai->GetCurrentWeaponButesPtr();
+    // (Predators their blades, their gun only for what hangs out of their reach)
+    bool above = false;
+    for (size_t j = 0; j < b.breakLegs.size(); ++j)
+        above = above || OpensDoor(b.breakLegs[j]);
+    CWeapon* gun = human || (above && b.species == BOT_PREDATOR) ? ai->GetCurrentWeaponPtr() : LTNULL;
+    const AMMO* ammo = gun && wb && !wb->bMeleeWeapon ? gun->GetAmmoData() : LTNULL;
+    const bool blast = ammo && ammo->nAreaDamage > 0 && ammo->nAreaDamageRadius > 0;
+    if (!ammo || ammo->nInstDamage <= 0 || ai->OutOfAmmo() || (b.usesPipes && b.pipes <= 0 && !_stricmp(wb->Name.c_str(), kLauncher)))
+        gun = LTNULL;
+    int way = -1;
+    HOBJECT h = LTNULL;
+    LTVector aim, d;
+    float flat = 0.0f;
+    for (size_t j = 0; j < b.breakLegs.size() && way < 0; ++j)
+    {
+        const int k = b.breakLegs[j];
+        const BotNav::BreakWay& w = g_nav.Breaks()[k];
+        if (w.open || w.dead || !(h = BreakShut(k)))
+            continue;
+        if (Door* door = dynamic_cast<Door*>(g_pLTServer->HandleToObject(h)))
+            if (door->GetState() == DOORSTATE_OPENING)
+            {
+                b.liftHoldAt = now;   // what held it is broken: wait for it
+                continue;
+            }
+        LTVector at, od;
+        g_pLTServer->GetObjectPos(h, &at);
+        g_pLTServer->GetObjectDims(h, &od);
+        // (a little inside its edges; a grate in a floor lies flat: its middle height)
+        const LTVector in(max(0.0f, od.x - 8.0f), max(0.0f, od.y - 6.0f), max(0.0f, od.z - 8.0f));
+        aim = LTVector(Clamp(w.portal.x, at.x - in.x, at.x + in.x), Clamp(me.y + dims.y * 0.4f, at.y - in.y, at.y + in.y),
+                       Clamp(w.portal.z, at.z - in.z, at.z + in.z));
+        d = aim - me;
+        flat = sqrtf(d.x * d.x + d.z * d.z);
+        const float blade = 90.0f + dims.x - 16.0f;
+        // with an explosive gun from outside its blast, with another one from a few steps, with blades at arm's length
+        const bool shoot = gun && human && (blast ? flat > (float)ammo->nAreaDamageRadius + 100.0f && flat < 700.0f : flat < 360.0f);
+        if ((!shoot && flat > blade) || fabsf(d.y) > 160.0f)
+            continue;
+        // in plain view: the object (or another one of the same way) is the first thing on the line
+        IntersectQuery q;
+        IntersectInfo info;
+        LTVector dir = d;
+        if (dir.MagSqr() < 1.0f)
+            dir = ai->GetForward();
+        dir.Norm();
+        q.m_From = me;
+        q.m_To = aim + dir * 32.0f;
+        q.m_Flags = INTERSECT_OBJECTS | IGNORE_NONSOLID;
+        q.m_FilterFn = LegRayFilter;
+        q.m_pUserData = ai->m_hObject;
+        const bool hit = g_pLTServer->IntersectSegment(&q, &info) != LTFALSE;
+        // (the door that its end opens, which nothing breaks, stands before it: a player looks up at the rubble)
+        bool upAt = false;
+        if (OpensDoor(k) && !NeverBreaks(h) && (!hit || info.m_hObject != h))
+        {
+            for (int n = 0; n < 50 && !upAt; ++n)
+            {
+                const LTVector to(at.x + od.x * 0.4f * (float)(n % 5 - 2), at.y - (n < 25 ? 0.0f : od.y * 0.5f), at.z + od.z * 0.4f * (float)(n / 5 % 5 - 2));
+                dir = to - me;
+                dir.Norm();
+                q.m_To = to + dir * 200.0f;
+                if (!g_pLTServer->IntersectSegment(&q, &info) || info.m_hObject != h)
+                    continue;
+                d = info.m_Point - me;
+                flat = sqrtf(d.x * d.x + d.z * d.z);
+                upAt = gun && (blast ? flat > (float)ammo->nAreaDamageRadius + 100.0f : d.Mag() < 600.0f);
+                if (!upAt && d.Mag() <= blade)
+                {
+                    upAt = true;
+                    gun = LTNULL;
+                }
+                aim = info.m_Point + dir * 4.0f;
+            }
+            if (!upAt)
+                continue;
+        }
+        else if (!hit)
+            continue;
+        for (size_t i = 0; i < g_breaks[k].objs.size(); ++i)
+            if (info.m_hObject && g_breaks[k].objs[i].GetHOBJECT() == info.m_hObject)
+            {
+                way = k;
+                h = info.m_hObject;
+                if (!shoot && !upAt)
+                    gun = LTNULL;
+            }
+    }
+    if (way < 0)
+        return false;
+    const BotNav::BreakWay& w = g_nav.Breaks()[way];
+    BreakRun& r = g_breaks[way];
+    if (b.brkWay != way || now - b.brkSeen > 3.0f)
+    {
+        b.brkWay = way;
+        b.brkSince = now;
+        b.brkNext = now + 0.2f;
+        b.brkStrikes = 0;
+        b.brkReload = 0.0f;
+        ++g_brkTries;
+    }
+    b.brkSeen = now;
+    if (now - b.brkSince > (g_cfg.breakLong ? kBreakLong : kBreakWait) || now - max(b.brkSince, r.hurtAt) > kBreakStall)
+    {
+        ++g_brkFails;
+        ++r.fails;
+        Door* stands = dynamic_cast<Door*>(g_pLTServer->HandleToObject(h));
+        Log("BREAKWAYFAIL %s class=%s %s (door state %d) stands after %.1f s, %d strikes (%s, %.0f away, took %.0f): link %d -> %d avoided for 60 s%s",
+            b.name.c_str(), ClassName(b), ObjectLabel(h).c_str(), stands ? (int)stands->GetState() : -1, now - b.brkSince, b.brkStrikes, gun ? wb->Name.c_str() : "blades", flat,
+            r.hurt, w.from, w.to, r.fails >= kBreakFails ? ", given up for the map" : "");
+        const std::string name = w.names[0];
+        const int fails = r.fails;
+        for (size_t k = 0; k < g_breaks.size(); ++k)   // (one opening is several links)
+        {
+            const BotNav::BreakWay& o = g_nav.Breaks()[k];
+            if (o.names[0] != name)
+                continue;
+            b.avoidLinks.push_back(std::make_pair(o.from, o.to));
+            b.avoidUntil.push_back(now + 60.0f);
+            b.avoidLinks.push_back(std::make_pair(o.to, o.from));
+            b.avoidUntil.push_back(now + 60.0f);
+            g_breaks[k].fails = fails;
+            if (fails >= kBreakFails)
+                g_nav.SetBreakOpen((int)k, false, true);
+        }
+        BreakEnd(b, ai);
+        b.breakLegs.clear();
+        b.pathNodes.clear();
+        b.repathNow = b.fightRepath = true;
+        return false;
+    }
+    b.liftHoldAt = now;   // (stands still on purpose: no STUCK, no stuck jump)
+    if (walking && ai->CanDoNewAction() && dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+    {
+        ai->Stop();
+        ai->SetNextAction(CAI::ACTION_IDLE);
+    }
+    if (walking && d.x * d.x + d.z * d.z > 1.0f)
+        ai->SnapTurn(LTVector(d.x, 0.0f, d.z));
+    if (!gun)
+    {
+        const BARREL* bd = 0;
+        const bool tear = b.species == BOT_ALIEN && dynamic_cast<AlienTearDoor*>(g_pLTServer->HandleToObject(h)) != 0;
+        const WEAPON* wd = BreakBlade(b, tear, &bd);
+        if (b.species == BOT_ALIEN)
+            SetWeaponAnim(ai, "Claws");
+        if (wd && now >= b.brkNext)
+        {
+            Strike(ai, wd, bd, LTNULL, aim, "Breakway");
+            ++b.brkStrikes;
+            b.brkNext = now + GetRandom(0.4f, 0.6f);   // a player's strike rate (NetEscapeUpkeep)
+        }
+        return true;
+    }
+    ai->AimAt(aim);
+    if (now < b.weaponReadyAt)
+        return true;
+    if (ai->EmptyClip() || NeedReload(*gun, *wb))
+    {
+        if (b.brkReload <= 0.0f)
+            b.brkReload = now + 2.0f;   // about the guns' reload time
+        else if (now >= b.brkReload)
+        {
+            gun->ReloadClip();
+            b.brkReload = 0.0f;
+        }
+        return true;
+    }
+    b.brkReload = 0.0f;
+    const LTVector firePos = ai->GetWeaponPosition(gun);
+    LTVector path = aim - firePos;
+    if (path.MagSqr() < 1.0f)
+        path = d;
+    path.Norm();
+    if (blast && !BotMgr_SplashSafe(ai->m_hObject, firePos, path))
+        return true;
+    const LTFLOAT interval = blast || wb->fBurstSpeed <= 0.0f ? 1.2f : max(0.05f, 1.0f / wb->fBurstSpeed);
+    for (int n = 0; n < 3 && now >= b.brkNext; ++n)
+    {
+        WFireInfo fi;
+        fi.hFiredFrom = ai->m_hObject;
+        fi.hTestObj = LTNULL;
+        fi.vFirePos = firePos;
+        fi.vFlashPos = firePos;
+        fi.vPath = path;
+        fi.nSeed = (DBYTE)GetRandom(2, 255);
+        fi.fPerturbR = fi.fPerturbU = 1.0f - BotMgr_BotAccuracy(ai->m_hObject);
+        fi.fDamageMultiplier = g_cfg.damageScale;
+        if (!gun->Fire(fi))
+            break;
+        ++b.brkStrikes;
+        b.lastShot = now;
+        if (b.usesPipes && !_stricmp(wb->Name.c_str(), kLauncher))
+        {
+            --b.pipes;
+            b.pipeLastShot = now;
+        }
+        b.brkNext = max(b.brkNext, now - 2.0f * interval) + interval;
+    }
+    return true;
+}
+} // namespace
+
+// bots.cfg dropturn: a drop's landing lies just past the edge, and the path may go on back under the ledge. The move puts the bot
+// on the landing (a MoveTo ignores height) and turned it round in the same frame, before it had fallen further than a step is
+// high: it was back on the ledge, ran against the wall above its way and its drop was taken for one the game does not have
+// (FAKEDROP; dm_bw.lab4 998 237 -202: 14 of 24 matches). It turns once it is kDropBelow under the edge, as a player who looks down.
+namespace { const float kDropBelow = 40.0f; const LTFLOAT kDropTurnMax = 0.8f; }   // a step is 32 high at most; the fall takes 0.2-0.3 s
+int g_dropTurns = 0;   // NAVSTAT line
+
+// from a drop's landing, the way to 'next' leads back under the edge, or, across a narrow shaft, on to a ledge as high as the edge
+bool DropBack(const Vec3& e, const Vec3& l, const Vec3& next, HOBJECT self)
+{
+    const float dx = next.x - l.x, dz = next.z - l.z, d = sqrtf(dx * dx + dz * dz);
+    if (d < 1.0f || e.y < l.y + kDropBelow)
+        return false;
+    if ((l.x - e.x) * dx + (l.z - e.z) * dz < 0.0f)
+        return true;
+    for (float t = 16.0f; t <= 96.0f; t += 16.0f)
+    {
+        const LTVector q(l.x + dx / d * t, e.y + 40.0f, l.z + dz / d * t);
+        if (RayHit(q, LTVector(q.x, e.y - kDropBelow, q.z), self))
+            return true;
+    }
+    return false;
+}
+
+bool DropTurnHold(Bot& b, CAI* ai, const LTVector& vDest)
+{
+    if (!g_cfg.dropTurn || (b.drops.empty() && b.dtUntil <= 0.0f))
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const LTVector& p = ai->GetPosition();
+    const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z), dest(vDest.x, vDest.y, vDest.z);
+    if (b.dtUntil <= 0.0f)
+    {
+        int at = -1;
+        for (size_t i = 0; i < b.drops.size() && at < 0; ++i)
+            if (avp2bots::DistXZ(dest, b.drops[i].second) < 8.0f)
+                at = (int)i;
+        const int was = b.dtDrop;
+        b.dtDrop = at;
+        if (was < 0 || at == was || was >= (int)b.drops.size())
+            return false;
+        const Vec3 &e = b.drops[was].first, &l = b.drops[was].second;
+        if (avp2bots::DistXZ(feet, l) > 48.0f || feet.y < l.y + kDropBelow || feet.y < e.y - kDropBelow || ai->GetUp().y <= 0.9f ||
+            !DropBack(e, l, dest, ai->m_hObject))
+            return false;
+        b.dtPortal = e;
+        b.dtLand = l;
+        b.dtUntil = now + kDropTurnMax;
+        b.dtStand = 0.0f;
+        ++g_dropTurns;
+    }
+    // down, or it stands there all the same (no drop: FakeDropUpkeep judges it)
+    if (!ai->GetMovement()->IsStandingOn())
+        b.dtStand = 0.0f;
+    else if (b.dtStand <= 0.0f)
+        b.dtStand = now;
+    if (now >= b.dtUntil || feet.y < b.dtPortal.y - kDropBelow || (b.dtStand > 0.0f && now - b.dtStand > 0.3f))
+    {
+        b.dtUntil = 0.0f;
+        b.dtDrop = -1;
+        return false;
+    }
+    if (ai->CanDoNewAction() && dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+    {
+        ai->Stop();
+        ai->SetNextAction(CAI::ACTION_IDLE);
+    }
+    return true;
+}
+
+// bots.cfg springhang: before a spring jump past a ledge that hangs over open floor the bot stands still, until it is off the ground
+bool SpringHold(Bot& b, CAI* ai, const LTVector& vDest)
+{
+    if (b.species != BOT_PREDATOR)
+        return false;
+    if ((b.spCrouchUntil > 0.0f || b.spJumpUntil > 0.0f || b.spAir) && b.spAirLeg.hang && g_pLTServer->GetTime() - b.spStart < 3.0f)
+    {
+        b.liftHoldAt = g_pLTServer->GetTime();   // crouched, in the air: whatever its new path says (SpringUpkeep steers it)
+        return true;
+    }
+    if (b.springs.empty())
+        return false;
+    const LTVector& p = ai->GetPosition();
+    const Vec3 feet(p.x, p.y - ai->GetDims().y, p.z);
+    for (size_t i = 0; i < b.springs.size(); ++i)
+    {
+        const Bot::SpringLeg& leg = b.springs[i];
+        if (!leg.hang || avp2bots::DistXZ(Vec3(vDest.x, 0.0f, vDest.z), leg.exit) >= 8.0f || feet.y >= leg.exit.y - 24.0f ||
+            fabsf(feet.y - leg.enter.y) > 40.0f || avp2bots::DistXZ(feet, leg.enter) > 14.0f)
+            continue;
+        b.liftHoldAt = g_pLTServer->GetTime();   // (stands still on purpose)
+        if (ai->CanDoNewAction() && dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        {
+            ai->Stop();
+            ai->SetNextAction(CAI::ACTION_IDLE);
+        }
+        return true;
+    }
+    return false;
+}
+
+// bots.cfg liftmid: the platform's middle is reached when the body is over the platform on every side: a rider 24 wide that started its
+// lift 19 off the middle of a platform 86 wide met the lip of the shaft half-way up and held the lift there for the match
+// (dm_bw.lab4's hatch beside Ladder0: 3 of 11 rides arrived, and nobody passed on the ladder in the same shaft).
+bool OverLift(CAI* ai, const avp2bots::LiftInfo& l, const Vec3& mid)
+{
+    const LTVector& p = ai->GetPosition();
+    const float h = ai->GetDims().x + 1.0f;
+    return ((p.x - h >= l.x0 && p.x + h <= l.x1) || fabsf(p.x - mid.x) <= 4.0f) &&
+           ((p.z - h >= l.z0 && p.z + h <= l.z1) || fabsf(p.z - mid.z) <= 4.0f);
+}
+
+// bots.cfg lifts: a bot whose path takes a lift walks to the floor beside the platform and waits there until the platform
+// is at rest at that level (calling it: LiftRequest), walks to its middle, sends it off, stands still until it is at rest at
+// the other level (the engine carries what stands on a moving world model) and walks off. A wait that lasts far longer than
+// the travel is given up: the link is avoided for 60 s and the bot finds another way.
+// bots.cfg leafstep: the engine moves a body along with a leaf it leans on. pitchblack's Door7 (98 wide, slides 98) took Marines 40 units
+// aside while it opened, against its frame, and had shut again by the time they were back in the doorway: 26 s and more at one door
+// (1520 114 -370); its double door dragged a Runner into the leaf's pocket (408 99 -518, WedgeUpkeep). As players do: a step back, and through
+// once the leaf is out of the way.
+namespace {
+const float kLeafClear = 8.0f;        // my choices
+const LTFLOAT kLeafWait = 4.0f;       // a leaf that is still on its way then is stuck itself
+const LTFLOAT kLeafShut = 1.5f;       // ... and one that has not begun to move by then does not open like that
+int g_leafHolds = 0, g_leafSteps = 0;
+
+bool GraphDoor(HOBJECT hd)
+{
+    for (size_t i = 0; i < g_doors.size(); ++i)
+        if (g_doors[i].hDoor.GetHOBJECT() == hd)
+            return !g_doors[i].hatch && g_doors[i].lid < 0;
+    for (size_t i = 0; i < g_touchDoors.size(); ++i)
+        if (g_touchDoors[i].hDoor.GetHOBJECT() == hd)
+            return true;
+    return false;
+}
+}
+
+bool LeafHold(Bot& b, CAI* ai, const LTVector& vDest)
+{
+    if (!g_cfg.leafStep || g_allDoors.empty() || ai->GetUp().y <= 0.9f || !ai->GetMovement()->IsStandingOn())
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const LTVector p = ai->GetPosition(), dims = ai->GetDims();
+    for (size_t k = 0; k < g_allDoors.size(); ++k)
+    {
+        HOBJECT hd = g_allDoors[k].GetHOBJECT();
+        if (!hd)
+            continue;
+        LTVector c, d;
+        g_pLTServer->GetObjectPos(hd, &c);
+        if (fabsf(c.x - p.x) > 512.0f || fabsf(c.z - p.z) > 512.0f)
+            continue;
+        g_pLTServer->GetObjectDims(hd, &d);
+        const float gx = fabsf(p.x - c.x) - d.x - dims.x, gy = fabsf(p.y - c.y) - d.y - dims.y, gz = fabsf(p.z - c.z) - d.z - dims.z;
+        if (gy > -4.0f || gx > kLeafClear || gz > kLeafClear)
+            continue;
+        Door* door = dynamic_cast<Door*>(g_pLTServer->HandleToObject(hd));
+        if (!door || door->GetState() == DOORSTATE_OPEN || dynamic_cast<RotatingDoor*>(door) || dynamic_cast<Switch*>(door))
+            continue;
+        // (a shut leaf begins to slide in the frame it is pressed: the one that leans on it is caught at once)
+        const bool shut = door->GetState() == DOORSTATE_CLOSED;
+        if (shut && !GraphDoor(hd))
+            continue;
+        const LTVector way = DoorWait::Way(door);
+        const bool faceX = gx > gz;   // it stands beside the leaf's x side: a leaf that slides along z takes it along
+        if (fabsf(way.y) > 0.3f || fabsf(faceX ? way.x : way.z) > 0.3f || (faceX ? gz : gx) > -1.0f)
+            continue;
+        const float side = faceX ? (p.x > c.x ? 1.0f : -1.0f) : (p.z > c.z ? 1.0f : -1.0f);
+        if ((faceX ? vDest.x - p.x : vDest.z - p.z) * side > 0.0f)
+            continue;   // on its way away from it
+        if (shut && ((faceX ? vDest.x - c.x : vDest.z - c.z) * side > 0.0f))
+            continue;   // to a place in front of it
+        if (now - b.leafAt > 1.0f)
+        {
+            b.leafSince = now;
+            ++g_leafHolds;
+            if (g_cfg.debug)
+                Log("LEAFSTEP %s at %.0f %.0f %.0f waits for %s", b.name.c_str(), p.x, p.y, p.z, ObjectLabel(hd).c_str());
+        }
+        b.leafAt = now;
+        if (now - b.leafSince > (shut ? kLeafShut : kLeafWait))
+            return false;
+        const float gap = faceX ? gx : gz;
+        if (gap < 2.0f)
+        {
+            // off the leaf: it stands in it by a unit or so
+            const LTVector off = faceX ? LTVector(side, 0.0f, 0.0f) : LTVector(0.0f, 0.0f, side);
+            LTVector to = p + off * (3.0f - gap);
+            if (gap > -8.0f && !RayHit(p, p + off * (dims.x + 4.0f - gap), ai->m_hObject))
+            {
+                g_pLTServer->MoveObject(ai->m_hObject, &to);
+                ++g_leafSteps;
+            }
+        }
+        b.liftHoldAt = now;   // (stands still on purpose: no STUCK, no stuck jump)
+        if (ai->CanDoNewAction() && dynamic_cast<const AIActionMoveTo*>(ai->GetCurrentAction()))
+        {
+            ai->Stop();
+            ai->SetNextAction(CAI::ACTION_IDLE);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool BotMgr_LiftHold(CAI* pAI, const LTVector& vDest)
+{
+    if (g_cfg.leafStep && pAI)
+        if (Bot* lb = FindBot(pAI->m_hObject))
+            if (LeafHold(*lb, pAI, vDest))
+                return true;
+    if (!g_breaks.empty() && pAI)
+        if (Bot* bb = FindBot(pAI->m_hObject))
+            if (BreakHold(*bb, pAI, true))
+                return true;
+    if (g_cfg.doorDeaf && !g_doors.empty() && pAI)
+        if (Bot* db = FindBot(pAI->m_hObject))
+            if (DoorHold(*db, pAI, vDest))
+                return true;
+    if (g_cfg.dropTurn && pAI && !g_bots.empty())
+        if (Bot* tb = FindBot(pAI->m_hObject))
+            if (DropTurnHold(*tb, pAI, vDest))
+                return true;
+    if (g_cfg.springHang && pAI && !g_bots.empty())
+        if (Bot* sb = FindBot(pAI->m_hObject))
+            if (SpringHold(*sb, pAI, vDest))
+                return true;
+    if (g_lifts.empty() || !pAI || g_bots.empty())
+        return false;
+    Bot* b = FindBot(pAI->m_hObject);
+    if (b && LiftGateHold(*b, pAI, vDest, g_pLTServer->GetTime()))
+    {
+        if (pAI->CanDoNewAction() && dynamic_cast<const AIActionMoveTo*>(pAI->GetCurrentAction()))
+        {
+            pAI->Stop();
+            pAI->SetNextAction(CAI::ACTION_IDLE);
+        }
+        return true;
+    }
+    if (!b || b->liftStops.empty())
+        return false;
+    const Bot::LiftStop* s = LiftStopOf(*b, pAI, vDest);
+    Door* door = s ? LiftDoor(s->lift) : LTNULL;
+    if (!door)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    const LTVector& p = pAI->GetPosition();
+    const Vec3 feet(p.x, p.y - pAI->GetDims().y, p.z);
+    const bool on = LiftUnder(feet, 0) == s->lift;
+    const avp2bots::LiftInfo& info = g_nav.Lifts()[s->lift];
+    if (LiftIsAt(door, s->level))
+    {
+        if (b->liftRide && on && s->kind != 0)
+        {
+            ++g_liftDone;
+            b->liftDoneAt = now;
+            Log("LIFTDONE %s %s level %d after %.1f s", b->name.c_str(), info.door.c_str(), s->level, (float)(now - b->liftSince));
+        }
+        b->liftRide = false;
+        b->liftAt = -1;
+        return false;
+    }
+    if (s->kind == 0 && avp2bots::DistXZ(feet, s->pos) > 40.0f)
+        return false;   // still on its way to the lift
+    // bots.cfg liftwait: it got to its waiting place at a run, slid 50 on under the platform, ran back past the place and so on, until the
+    // platform came down on it (UMP3 sw_deathstar_v2 Door3: 6 of 8 matches). It goes on until its body is clear of the shaft, and stops there
+    if (g_cfg.liftWait && s->kind == 0 && !on)
+    {
+        const LTVector dims = pAI->GetDims();
+        if (avp2bots::DistXZ(feet, s->pos) > 8.0f && p.x + dims.x > info.x0 && p.x - dims.x < info.x1 && p.z + dims.z > info.z0 && p.z - dims.z < info.z1)
+            return false;
+        CharacterMovement* m = pAI->GetMovement();
+        const LTVector v = m->GetVelocity();
+        if (m->IsStandingOn() && v.x * v.x + v.z * v.z > 900.0f)
+            m->SetVelocity(LTVector(0.0f, v.y, 0.0f));
+    }
+    if (s->kind == 0 && b->liftAt < 0 && g_nav.HomeSize(s->from, g_cfg.ladders && !IsAlien(pAI), IsAlien(pAI) && BotMgr_CanWallWalk(pAI)) >= BotNav::kLiftHome)
+        for (size_t i = 0; i < g_bots.size(); ++i)
+        {
+            const Bot& o = g_bots[i];
+            if (!o.alive || &o == b || o.liftAt < 0 || o.liftAt / 8 != s->lift || now - o.liftHoldAt > 1.0f)
+                continue;
+            // somebody waits here already: not a crowd at one platform
+            Log("LIFTBUSY %s leaves %s to %s", b->name.c_str(), info.door.c_str(), o.name.c_str());
+            b->avoidLinks.push_back(std::make_pair(s->from, s->to));
+            b->avoidUntil.push_back(now + 20.0f);
+            b->liftStops.clear();
+            b->pathNodes.clear();
+            b->repathNow = b->fightRepath = true;
+            return false;
+        }
+    if (s->kind == 2 && !on)
+        return false;   // off it already
+    if (s->kind == 1 && !on && feet.x > info.x0 && feet.x < info.x1 && feet.z > info.z0 && feet.z < info.z1 &&
+        fabsf(feet.y - info.at[s->level].y) > 60.0f)
+    {
+        // in its shaft, not on it: from there, another path
+        b->liftStops.clear();
+        b->repathNow = b->fightRepath = true;
+        return false;
+    }
+    // to the platform's middle first, also while it moves: a rider at its edge was caught by the lip of the shaft (fu_zman)
+    // (for 3 s at most: somebody or a prop may stand there)
+    const int at = s->lift * 8 + s->level * 4 + s->kind;
+    if (at != b->liftAt || now - b->liftHoldAt > 3.0f)
+    {
+        b->liftAt = at;
+        b->liftSince = now;
+    }
+    if (s->kind == 1 && on && now - b->liftSince < 3.0f &&
+        (avp2bots::DistXZ(feet, s->pos) > 28.0f || (g_cfg.liftMid && !OverLift(pAI, info, s->pos))))
+    {
+        b->liftHoldAt = now;
+        return false;
+    }
+    if (on && !b->liftRide)
+    {
+        b->liftRide = true;
+        ++g_liftRides;
+        if (g_cfg.debug)
+            Log("LIFTRIDE %s %s to level %d", b->name.c_str(), info.door.c_str(), s->level);
+    }
+    b->liftHoldAt = now;
+    float limit = 15.0f + fabsf(info.at[1].y - info.at[0].y) / 50.0f;
+    if (limit > 45.0f)
+        limit = 45.0f;
+    if (now - b->liftSince > limit)
+    {
+        ++g_liftFails;
+        Log("LIFTFAIL %s %s level %d %s at %.0f %.0f %.0f, state %d: link %d -> %d avoided for 60 s", b->name.c_str(), info.door.c_str(),
+            s->level, on ? "aboard" : "waiting", feet.x, feet.y, feet.z, (int)door->GetState(), s->from, s->to);
+        b->avoidLinks.push_back(std::make_pair(s->from, s->to));
+        b->avoidUntil.push_back(now + 60.0f);
+        b->liftStops.clear();
+        b->pathNodes.clear();
+        b->liftAt = -1;
+        b->liftRide = false;
+        b->repathNow = b->fightRepath = true;
+        return false;
+    }
+    LiftRequest(*b, pAI, s->lift, s->level, now);
+    // stand still: the move under way is dropped
+    if (pAI->CanDoNewAction() && dynamic_cast<const AIActionMoveTo*>(pAI->GetCurrentAction()))
+    {
+        pAI->Stop();
+        pAI->SetNextAction(CAI::ACTION_IDLE);
+    }
+    return true;
+}
+
+// The path smoothing skips a point when the AI, it and the next one are on one line seen from above, also when the path
+// turns back there: over a floor's edge and back under it (dm_avppiramid -280 -704 3672), the bot skipped the drop and
+// pushed against the wall upstairs. A point where a bot's path turns back to another level is not skipped.
+bool BotMgr_TurnsBack(CAI* pAI, const LTVector& vDest, const LTVector& vNext)
+{
+    Bot* tb = pAI && !g_bots.empty() ? FindBot(pAI->m_hObject) : 0;
+    if (!tb || pAI->GetUp().y <= 0.9f)
+        return false;
+    // a lift's stops are gone to, one by one
+    if (LiftStopOf(*tb, pAI, vDest))
+        return true;
+    if (!g_cfg.reachLevel)
+        return false;
+    const LTVector p = pAI->GetPosition();
+    return (vDest.x - p.x) * (vNext.x - vDest.x) + (vDest.z - p.z) * (vNext.z - vDest.z) < 0.0f
+        && fabsf(vNext.y - p.y) > kReachAbove;
+}
+
+// bots.cfg dropexact: the move strategy counts a point reached from 1.1 half-widths away, or skips it when the next one lies straight
+// behind it. For a landing under a hatch the body's own width is most of the room there is (UMP3 over_terraform, evac_terraform_alphaclan:
+// 72 x 80, an Alien is 48 wide): it stopped with its feet on the edge, or ran over the hole, and went on upstairs along the lower
+// floor's path (FAKEDROP then took the drop out for everyone). Not reached until the feet are under the edge, for kDropHold beside it
+// at most.
+const LTFLOAT kDropHold = 0.8f;   // my choice
+bool DropHold(CAI* pAI, const LTVector& vDest)
+{
+    Bot* b = g_cfg.dropExact && pAI && !g_bots.empty() ? FindBot(pAI->m_hObject) : 0;
+    if (!b || b->stage != 0 || b->drops.empty() || pAI->GetUp().y <= 0.9f)
+        return false;
+    const LTVector& p = pAI->GetPosition();
+    const float feet = p.y - pAI->GetDims().y;
+    const Vec3 dest(vDest.x, vDest.y, vDest.z);
+    int k = -1;
+    for (size_t i = 0; i < b->drops.size() && k < 0; ++i)
+        if (avp2bots::DistXZ(dest, b->drops[i].second) < 4.0f && fabsf(vDest.y - b->drops[i].second.y) < 110.0f)
+            k = (int)i;
+    if (k < 0 || feet < b->drops[k].first.y - 20.0f || feet > b->drops[k].first.y + 80.0f || feet < b->drops[k].second.y + 48.0f)
+        return false;
+    const LTFLOAT now = g_pLTServer->GetTime();
+    if ((vDest - b->dhDest).MagSqr() > 1.0f || now - b->dhLast > 0.5f || avp2bots::DistXZ(Vec3(p.x, feet, p.z), dest) > 64.0f)
+    {
+        b->dhDest = vDest;
+        b->dhSince = now;
+    }
+    b->dhLast = now;
+    return now - b->dhSince < kDropHold;
+}
+
+// An Alien's leap out of the water (a nav climb that begins in it) ends 40 units above the surface, on the wall. The game asks there
+// whether the body is in the water, but its containers are those of the frame before (CharacterMovement::UpdateContainers runs ahead of
+// the state's function): with the last step long enough to come out of the water (a pounce's speed, 25 frames a second) the Alien was
+// set swimming on the wall, sank back and swam against it for up to 10 s (AIActionWWForward cannot be interrupted): UMP3
+// dm_harbourhall 216 -117 -216 (bots.cfg clipwet)
+bool BotMgr_ClipWet(HOBJECT hObj, bool bWet)
+{
+    if (!bWet || !g_cfg.clipWet || !FindBot(hObj))
+        return bWet;
+    LTVector p;
+    g_pLTServer->GetObjectPos(hObj, &p);
+    if (InLiquid(p))
+        return true;
+    ++g_clipWets;
+    if (g_cfg.debug)
+        Log("CLIPWET %s on the wall at %.0f %.0f %.0f", FindBot(hObj)->name.c_str(), p.x, p.y, p.z);
+    return false;
+}
+
+// the point its body keeps it a few units from (PointHeldUpkeep): reached
+bool BotMgr_PointHeld(CAI* pAI, const LTVector& vDest)
+{
+    if (!g_cfg.pointHeld || !pAI || g_bots.empty())
+        return false;
+    Bot* b = FindBot(pAI->m_hObject);
+    if (!b || g_pLTServer->GetTime() >= b->heldUntil)
+        return false;
+    b->heldUntil = 0.0f;
+    return (vDest - b->heldAt).MagSqr() < 4.0f;
+}
+
 bool BotMgr_DestAbove(CAI* pAI, const LTVector& vDest)
 {
+    if (DropHold(pAI, vDest))
+        return true;
     if (g_cfg.debug && pAI && !g_bots.empty())
         if (Bot* tb = FindBot(pAI->m_hObject))
             tb->smAt = g_pLTServer->GetTime();
+    if (g_cfg.liftMid && pAI && !g_lifts.empty() && !g_bots.empty())
+        if (Bot* lb = FindBot(pAI->m_hObject))
+            if (const Bot::LiftStop* s = LiftStopOf(*lb, pAI, vDest))
+                if (s->kind == 1 && lb->liftAt >= 0 && g_pLTServer->GetTime() - lb->liftSince < 3.0f && !OverLift(pAI, g_nav.Lifts()[s->lift], s->pos))
+                    return true;   // (a point within its width of a bot that stands is reached: not this one)
     if (!g_cfg.reachLevel || !pAI || g_bots.empty() || vDest.y - pAI->GetPosition().y <= kReachAbove)
         return false;
     Bot* b = FindBot(pAI->m_hObject);
@@ -14281,8 +23424,8 @@ bool BotMgr_DestAbove(CAI* pAI, const LTVector& vDest)
         ++g_reachHolds;
     }
     b->rlLast = now;
-    if (b->spNear || now - b->rlSince < kReachHold)
-        return true;
+    if (b->spNear || b->sw.outNear || now - b->rlSince < kReachHold)
+        return true;   // (sw.outNear: its jump out of the water is being tried, SwimUpkeep gives it up)
     if (!b->rlGiven)
     {
         b->rlGiven = true;
@@ -14351,9 +23494,14 @@ bool BotMgr_RetreatDest(CAI* pAI, LTVector* pDest)
 
 bool BotMgr_KillMove(CAI* pAI)
 {
-    if (!g_cfg.killMove || !pAI || pAI->HasTarget())
+    if (!pAI || pAI->HasTarget())
         return false;
     const Bot* b = FindBot(pAI->m_hObject);
+    // (nor does one that passes over the enemy it cannot get to: bots.cfg unreach)
+    if (b && g_pLTServer->GetTime() < b->nw.roamUntil)
+        return true;
+    if (!g_cfg.killMove)
+        return false;
     return b && b->stage == 0 && g_pLTServer->GetTime() < b->killMoveUntil;
 }
 
@@ -14369,6 +23517,21 @@ bool BotMgr_HugRoam(CAI* pAI)
     const CharacterMovementState cms = pAI->GetMovement()->GetMovementState();
     return cms != CMS_FACEHUG && cms != CMS_FACEHUG_ATTACH &&
            !(g_pLTServer->GetObjectUserFlags(pAI->m_hObject) & USRFLG_CHAR_FACEHUG);
+}
+
+// Community maps can hold the single-player AI's AIVolumes: with any of them loaded, the game's own path search ran
+// instead of ours, through a few leftover boxes (UMP3: 41 maps, bots standing at their spawn). Asked before
+// BotMgr_PostStartWorld loads the graph, so it looks for the map's .nav file.
+bool BotMgr_IgnoreAIVolumes()
+{
+    if (!g_pGameServerShell || !g_pGameServerShell->GetGameType().IsMultiplayer())
+        return false;
+    const std::string path = "botnav\\" + CurrentMapName() + ".nav";
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f)
+        return false;
+    fclose(f);
+    return true;
 }
 
 BotNav* BotMgr_GetNav()
@@ -14394,12 +23557,24 @@ bool WallBeside(const Vec3& f, const LTVector& side, float h, LTVector* at, LTVe
     IntersectInfo info;
     q.m_From = LTVector(f.x, f.y + h, f.z);
     q.m_To = q.m_From + side * kWallRunReach;
-    q.m_Flags = IGNORE_NONSOLID;
+    q.m_Flags = IGNORE_NONSOLID | INTERSECT_HPOLY;
     if (!g_pLTServer->IntersectSegment(&q, &info))
         return false;
     const LTVector n = info.m_Plane.m_Normal;
     if (fabsf(n.y) > 0.15f || n.Dot(side) > -0.9f)
         return false;   // not a vertical wall facing the way
+    // bots.cfg wallflag: a wall the map forbids to climb (CharacterMovement refuses it): the Runner slid to and fro at its foot,
+    // up to 25 s (UMP3 ai_kaze002_baka)
+    if (g_cfg.wallFlag && info.m_hPoly != INVALID_HPOLY)
+    {
+        uint32 flags = 0;
+        g_pLTServer->Common()->GetPolySurfaceFlags(info.m_hPoly, flags);
+        if (flags & SURF_NOWALLWALK)
+        {
+            ++g_wallForbid;
+            return false;
+        }
+    }
     *at = info.m_Point;
     *normal = n;
     return true;
@@ -14413,13 +23588,532 @@ const float kStanceCrouch = 0.5f;     // the crouched share of it
 const float kStanceSpeed = 300.0f;    // to time the steps: between crouched-running (260) and running (350)
 const float kStanceRange = 600.0f;    // path length shaped (the path is recomputed about every 0.6 s while chasing)
 const float kStanceMaxDist = 2000.0f; // farther, a gun's spread makes the head no special target
+// bots.cfg dropclear: where a body that comes off a ledge lands. A drop's landing waypoint can lie under the upper floor's
+// brim or beside it, and the point past it (below) in a wall: the bot reached the landing (a MoveTo ignores height) with
+// its box still resting on the brim, and stood there (UMP3 dm_lobby -1880 584 2191, Predators). When something of the
+// upper floor is under the box at the landing, the nearest point (at most kDropLandMax away, on the drop's side) where
+// nothing is, on the same lower floor and with a clear way from the landing. Computed once a drop and width.
+const float kDropLandMax = 48.0f;
+std::map<std::string, Vec3> g_dropLand;   // for the map in g_dropLandMap
+std::string g_dropLandMap;
+const float kDropLandSlack = 2.0f;        // a side that just touches the brim holds the body too (avp2world -152 839 40)
+
+// (a corner behind a wall is no way down either: a ray that starts inside a solid hits nothing, tds_dm_pod 520 -2253 1288)
+bool FallsTo(const Vec3& q, const Vec3& from, float half, HOBJECT self)
+{
+    const float top = from.y;
+    half += kDropLandSlack;
+    for (int k = 0; k < 5; ++k)
+    {
+        const float dx = k == 4 ? 0.0f : (k & 1) ? half : -half, dz = k == 4 ? 0.0f : (k & 2) ? half : -half;
+        if (RayHit(LTVector(q.x + dx, top + 12.0f, q.z + dz), LTVector(q.x + dx, q.y + 28.0f, q.z + dz), self) ||
+            RayHit(LTVector(from.x, top + 40.0f, from.z), LTVector(q.x + dx, top + 12.0f, q.z + dz), self))
+            return false;
+    }
+    return true;
+}
+
+// (false: nowhere)
+bool FindLanding(const Vec3& portal, const Vec3& land, float dirX, float dirZ, float half, HOBJECT self, Vec3* out)
+{
+    *out = land;
+    if (FallsTo(land, portal, half, self))
+        return true;
+    // (bots.cfg landback: at last back towards the edge: dm_bw.lab4 -250 -185 -826, a hole 80 wide and the landing 20 from its far side: an
+    // Alien 48 wide stood across it, and the drop was blocked for everybody)
+    for (int pass = 0; pass < (g_cfg.landBack ? 2 : 1); ++pass)
+    for (float d = 8.0f; d <= kDropLandMax; d += 8.0f)
+    {
+        const float least = pass ? -1.1f : -0.1f;
+        float bestDot = least;
+        for (int k = 0; k < 8; ++k)
+        {
+            const float a = k * 0.785398f, cx = cosf(a), cz = sinf(a), dot = cx * dirX + cz * dirZ;
+            const Vec3 q(land.x + cx * d, land.y, land.z + cz * d);
+            if (dot <= bestDot || !FallsTo(q, portal, half, self) ||
+                RayHit(LTVector(land.x, land.y + 36.0f, land.z), LTVector(q.x, q.y + 36.0f, q.z), self) ||
+                !RayHit(LTVector(q.x, q.y + 28.0f, q.z), LTVector(q.x, q.y - 28.0f, q.z), self))
+                continue;
+            bestDot = dot;
+            *out = q;
+        }
+        if (bestDot > least)
+            return true;
+    }
+    return false;
+}
+
+// bots.cfg springhang: a ledge a Predator springs onto may be a slab or a beam with open floor under it (UMP3 dm_bw.arenas -88 64 -2264:
+// 0 of 17 jumps, dm_harbourhall 0 of 15). With no wall to push against it moved on under the ledge while it crouched, and hit its
+// underside with its head. A player stands clear of the lip, jumps straight up and steers in once past it. True for such a
+// ledge: *at is where the body clears the lip on the way up. Once a link.
+const float kHangRoom = 14.0f;    // my choice, from the lip to the body: AirAccel 500 brings it 12 units further before its feet are up 192
+std::map<std::string, std::pair<bool, Vec3> > g_springSpots;
+std::string g_springSpotMap;
+bool SpringSpot(const Vec3& enter, const Vec3& exit, float half, HOBJECT self, Vec3* at)
+{
+    float dx = exit.x - enter.x, dz = exit.z - enter.z;
+    const float d = sqrtf(dx * dx + dz * dz), y1 = exit.y - 10.0f;
+    if (d < 1.0f || y1 - enter.y < 70.0f)
+        return false;
+    dx /= d;
+    dz /= d;
+    float back = 64.0f;
+    LTVector q;
+    for (; back >= 0.0f; back -= 16.0f)
+    {
+        q = LTVector(enter.x - dx * back, enter.y + 40.0f, enter.z - dz * back);
+        if (!RayHit(LTVector(enter.x, q.y, enter.z), q, self) && !RayHit(q, LTVector(q.x, y1, q.z), self))
+            break;
+    }
+    LTVector hit;
+    if (back < 0.0f || !RayHit(LTVector(q.x, y1, q.z), LTVector(exit.x, y1, exit.z), self, &hit))
+        return false;
+    const float lip = (hit.x - q.x) * dx + (hit.z - q.z) * dz;
+    bool open = false;
+    for (float h = enter.y + 40.0f; h < y1 - 24.0f && !open; h += 24.0f)
+        open = !RayHit(LTVector(q.x, h, q.z), LTVector(q.x + dx * (lip + 6.0f), h, q.z + dz * (lip + 6.0f)), self);
+    if (!open)
+        return false;
+    const float room[4] = {kHangRoom, 10.0f, 20.0f, 6.0f};
+    for (int i = 0; i < 4; ++i)
+    {
+        const float s = min(lip - half - room[i], back);   // (the graph's own spot when that is further out)
+        Vec3 c(q.x + dx * s, enter.y, q.z + dz * s);
+        LTVector floor;
+        if (!RayHit(LTVector(c.x, c.y + 28.0f, c.z), LTVector(c.x, c.y - 28.0f, c.z), self, &floor))
+            continue;
+        c.y = floor.y;
+        if (RayHit(LTVector(enter.x, enter.y + 36.0f, enter.z), LTVector(c.x, c.y + 36.0f, c.z), self) || !FallsTo(c, exit, half, self))
+            continue;
+        *at = c;
+        return true;
+    }
+    return false;
+}
+
+bool SpringTakeoff(const Vec3& enter, const Vec3& exit, float half, HOBJECT self, Vec3* at)
+{
+    if (g_springSpotMap != g_map)
+    {
+        g_springSpots.clear();
+        g_springSpotMap = g_map;
+    }
+    char key[96];
+    sprintf(key, "%.0f %.0f %.0f %.0f %.0f %.0f %.0f", enter.x, enter.y, enter.z, exit.x, exit.y, exit.z, half);
+    std::map<std::string, std::pair<bool, Vec3> >::iterator it = g_springSpots.find(key);
+    if (it == g_springSpots.end())
+    {
+        Vec3 c = enter;
+        const bool hang = SpringSpot(enter, exit, half, self, &c);
+        it = g_springSpots.insert(std::make_pair(std::string(key), std::make_pair(hang, c))).first;
+        if (g_cfg.debug && hang)
+            Log("SPRINGHANG %.0f %.0f %.0f -> %.0f %.0f %.0f: open underneath, from %.0f %.0f %.0f", enter.x, enter.y, enter.z, exit.x, exit.y,
+                exit.z, c.x, c.y, c.z);
+    }
+    *at = it->second.second;
+    return it->second.first;
+}
+
+int g_dropDoors = 0;
+// (BotNav::PreferDrops)
+bool DropLands(const Vec3& portal, const Vec3& from, const Vec3& to, float half)
+{
+    const float dx = to.x - from.x, dz = to.z - from.z, d = sqrtf(dx * dx + dz * dz);
+    Vec3 q;
+    if (portal.y - to.y < 40.0f || FindLanding(portal, to, d > 1.0f ? dx / d : 0.0f, d > 1.0f ? dz / d : 0.0f, half, LTNULL, &q))
+        return true;
+    if (!g_cfg.dropDoor)
+        return false;
+    // bots.cfg dropdoor: the map has just loaded, its doors are shut. A ledge right behind one (UMP3 fortress2_evac 1832
+    // 680 -552) lost its drops for the whole map, the only way to the evac locks. The generator knows which doors open.
+    g_rayNoDoors = true;
+    const bool open = FindLanding(portal, to, d > 1.0f ? dx / d : 0.0f, d > 1.0f ? dz / d : 0.0f, half, LTNULL, &q);
+    g_rayNoDoors = false;
+    if (open)
+        ++g_dropDoors;
+    return open;
+}
+
+// bots.cfg lowland: off a step or a low platform the landing is the waypoint below plus the half width and 8 on along the drop; only that
+// point was looked at, not the body round it. Where a wall is near (UMP3 9thcmd_dm_subway_beta, platforms 32 high along a passage 104
+// wide) the point lay 11 to 18 short of the wall, and the body, 15 or 24 to a side, pushed there until the link was avoided. As far on as
+// the body has room, the waypoint itself when it has none.
+Vec3 LowLanding(const Vec3& portal, const Vec3& node, const Vec3& past, float half, HOBJECT self)
+{
+    const LTVector from(node.x, (max)(node.y + 36.0f, portal.y + 4.0f), node.z);   // over the step it comes from
+    const float side = half + 1.0f;
+    for (int k = 8; k > 0; --k)
+    {
+        const float t = (float)k / 8.0f;
+        const Vec3 q(node.x + (past.x - node.x) * t, node.y, node.z + (past.z - node.z) * t);
+        bool room = true;
+        for (int c = 0; c < 4 && room; ++c)
+            room = !RayHit(from, LTVector(q.x + ((c & 1) ? side : -side), from.y, q.z + ((c & 2) ? side : -side)), self);
+        if (room)
+        {
+            if (k < 8)
+                ++g_lowLands;
+            return q;
+        }
+    }
+    ++g_lowLands;
+    return node;
+}
+
+Vec3 DropLanding(const Vec3& portal, const Vec3& land, float dirX, float dirZ, float half, HOBJECT self)
+{
+    if (!g_cfg.dropClear || portal.y - land.y < 40.0f)
+        return land;
+    if (g_dropLandMap != g_map)
+    {
+        g_dropLand.clear();
+        g_dropLandMap = g_map;
+    }
+    char key[96];
+    sprintf(key, "%.0f %.0f %.0f %.0f %.0f %.0f", portal.x, portal.z, land.x, land.y, land.z, half);
+    std::map<std::string, Vec3>::iterator it = g_dropLand.find(key);
+    if (it != g_dropLand.end())
+        return it->second;
+    // bots.cfg landopen: a grate that fills the hole is gone when the body falls. Every ray ended on it, so the landing stayed at the
+    // waypoint, 12 past the brim, for the whole match (=arc=hadleyshope 232 -1993 584: a Predalien lay on the broken grate's brim)
+    Vec3 best;
+    g_rayNoBreaks = g_cfg.landOpen;
+    const bool found = FindLanding(portal, land, dirX, dirZ, half, self, &best);
+    g_rayNoBreaks = false;
+    if (g_cfg.debug && (!found || best.x != land.x || best.z != land.z))
+        Log("DROPLAND %.0f %.0f %.0f -> %.0f %.0f %.0f half=%.0f: %s %.0f %.0f", portal.x, portal.y, portal.z, land.x, land.y, land.z,
+            half, found ? "moved to" : "left", best.x, best.z);
+    g_dropLand[key] = best;
+    return best;
+}
+
 const float kHdLandRadius = 24.0f;    // the half-width navbuild's hd landings clear the edge for (its hd_radius)
 }
 
-LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
+// The swim waypoint of someone who stands on the bed of a pool and does not swim (a Predalien is 140 high, its waist clears 112 of
+// water: UMP3 9thcmd_evac_subway_beta). StartNode knew no swim waypoints and gave the deck 128 over its feet: it pushed against
+// the pool's wall until it was removed. -1: not in such water.
+int BedNode(CAI* pAI, const Vec3& feet)
+{
+    CharacterMovement* m = pAI->GetMovement();
+    if (!g_cfg.bedStart || !g_cfg.swim || m->GetMovementState() == CMS_SWIMMING || !m->IsInLiquidContainer(CM_CONTAINER_LOWER))
+        return -1;
+    const int n = g_nav.Nearest(feet, true);
+    return g_nav.IsSwim(n) && avp2bots::DistXZ(g_nav.Node(n).pos, feet) < 96.0f && g_nav.SwimSurface(n) - feet.y > 60.0f ? n : -1;
+}
+
+// The swim waypoint a swimmer's path starts from. At a pool's wall, bobbing at the surface, it is a moment in the water and a moment
+// in a fall, and the pool's rim beside it is as near as the water's own waypoints: its path began on the rim, without the climb or the
+// jump out, and it pushed against the wall below (UMP3 9thcmd_evac_subway_beta: 75 of 98 SWIMSTUCK of that kind). -1: not swimming.
+// (bots.cfg wetstart)
+int WetNode(CAI* pAI, const Vec3& feet)
+{
+    const Bot* b = g_cfg.wetStart && g_cfg.swim ? FindBot(pAI->m_hObject) : 0;
+    if (!b || !b->sw.in || g_pLTServer->GetTime() - b->sw.lastWet > 1.0f || pAI->GetMovement()->IsStandingOn())
+        return -1;
+    const LTVector p = pAI->GetPosition();
+    int best = -1;
+    float bestD = 96.0f;
+    for (int i = 0; i < g_nav.NodeCount(); ++i)
+    {
+        if (!g_nav.IsSwim(i) || g_nav.IsBlocked(i))
+            continue;
+        const Vec3& n = g_nav.Node(i).pos;
+        const float d = avp2bots::DistXZ(n, feet), up = g_nav.SwimSurface(i) - feet.y;
+        if (d >= bestD || up < 24.0f || up > 200.0f || RayHit(p, LTVector(n.x, p.y, n.z), pAI->m_hObject))
+            continue;
+        best = i;
+        bestD = d;
+    }
+    return best;
+}
+
+// The waypoint a bot's path starts from: the nearest one its body can walk to in a straight line. The nearest of all may
+// stand behind a wall (UMP3 survivortower 574 1096 136: 127 units away through one): the bot pushed against the wall, was
+// given the same path again, and so on until it was removed. The nearest one when none is in reach.
+
+int StartNode(CAI* pAI)
+{
+    const LTVector p = pAI->GetPosition();
+    const LTVector dims = pAI->GetDims();
+    const Vec3 feet(p.x, p.y - dims.y, p.z);
+    const int wet = BotMgr_AcidNode(pAI);
+    if (wet >= 0)
+        return wet;
+    // (bots.cfg dropturn) on its way down from a ledge: from the floor below, not from the ledge again
+    if (g_cfg.dropTurn && !pAI->GetMovement()->IsStandingOn())
+        if (const Bot* db = FindBot(pAI->m_hObject))
+        {
+            const Vec3* land = db->dtUntil > 0.0f ? &db->dtLand : db->dropWatch >= 0 && db->dropWatch < (int)db->drops.size() ? &db->drops[db->dropWatch].second : 0;
+            if (land && avp2bots::DistXZ(feet, *land) < 32.0f && feet.y > land->y)
+            {
+                const int n = g_nav.Nearest(*land, false);
+                if (n >= 0)
+                    return n;
+            }
+        }
+    const int bed = BedNode(pAI, feet);
+    if (bed >= 0)
+        return bed;
+    // (bots.cfg waterstart) up to its middle in the water, it does not always swim: in a basin 400 deep (dm_harbourhall 216 -192 -308) a
+    // Predalien at the surface that ran against the side got its path from the quay above, through the wall, in turn with the water's
+    if (g_cfg.waterStart)
+    {
+        const int n = g_nav.Nearest(feet, true);
+        if (n >= 0 && g_nav.IsSwim(n) && feet.y < g_nav.SwimSurface(n) && avp2bots::DistXZ(g_nav.Node(n).pos, feet) <= 64.0f)
+        {
+            // (at the surface its middle is out of the water: when the ground's nearest waypoint is a wall's height above its feet)
+            const int g = pAI->GetMovement()->IsInLiquidContainer(CM_CONTAINER_MID) ? -1 : g_nav.Nearest(feet, false);
+            if (g < 0 || g_nav.Node(g).pos.y > feet.y + 40.0f || avp2bots::DistXZ(g_nav.Node(g).pos, feet) > 160.0f)
+                return n;
+        }
+    }
+    if (!g_cfg.stuckPush || pAI->GetUp().y <= 0.9f)
+        return g_nav.Nearest(feet, false);
+    std::vector<int> cands;
+    g_nav.NearestList(feet, 10, &cands);
+    const int nearest = cands.empty() ? -1 : cands[0];
+    if (const Bot* sb = FindBot(pAI->m_hObject))
+    {
+        // not the ones it got stuck on its way to lately (AvoidStart), unless there are no others
+        std::vector<int> left;
+        for (size_t i = 0; i < cands.size(); ++i)
+            if (std::find(sb->avoidLinks.begin(), sb->avoidLinks.end(), std::make_pair(-1, cands[i])) == sb->avoidLinks.end())
+                left.push_back(cands[i]);
+        if (!left.empty())
+            cands.swap(left);
+    }
+    int cut = -1;   // bots.cfg cornerstart: the one it would start from, on a corner its class has no way out of
+    for (size_t i = 0; i < cands.size(); ++i)
+    {
+        const Vec3& n = g_nav.Node(cands[i]).pos;
+        LTVector d(n.x - p.x, 0.0f, n.z - p.z);
+        const float len = d.Mag();
+        bool wall = false;
+        if (len > 8.0f)
+        {
+            const LTVector side = LTVector(d.z, 0.0f, -d.x) * ((dims.x - 4.0f) / len);
+            const LTVector to(n.x, n.y + dims.y, n.z);
+            for (int s = -1; s <= 1 && !wall; ++s)
+                wall = RayHit(p + side * (float)s, to + side * (float)s, pAI->m_hObject);
+            // and its head: an opening lower than the body (dm_slaughterhouse -472 -411 -624)
+            const LTVector top(0.0f, dims.y - 6.0f, 0.0f);
+            if (!wall && n.y < feet.y + 48.0f)
+                wall = RayHit(p + top, to + top, pAI->m_hObject);
+            // bots.cfg startrail: a railing's bar passes between the two (hangers2 1191 1608 -5078, 16 high at 74 over the feet, at the top
+            // of a ladder: the waypoint behind it was the nearest and Marines pushed against the bar until they were removed)
+            if (g_cfg.startRail && !wall && n.y < feet.y + 48.0f)
+            {
+                for (float h = 12.0f; h < dims.y - 8.0f && !wall; h += 14.0f)
+                    wall = RayHit(p + LTVector(0.0f, h, 0.0f), to + LTVector(0.0f, h, 0.0f), pAI->m_hObject);
+                const LTVector low(0.0f, 36.0f - dims.y, 0.0f);   // over a step; on level ground only
+                if (!wall && fabsf(n.y - feet.y) < 8.0f)
+                    wall = RayHit(p + low, to + low, pAI->m_hObject);
+            }
+        }
+        // (another waypoint than the nearest only where the graph goes on from: not a cut-off corner)
+        if (wall || (cands[i] != nearest && g_nav.ReachableCount(cands[i], 60, (!IsAlien(pAI) && g_cfg.ladders) ? 1 : 0, IsAlien(pAI)) < 60))
+            continue;
+        // the ledge beside a ladder (UMP3 rc_adarkkerfate_v1_4f 8 448 -88, a waypoint for Aliens only): humans on their way to the
+        // ladder came nearest to it, had no way anywhere and were taken away. One beside it on the same floor, if there is one
+        if (g_cfg.cornerStart && cut < 0 && cands.size() > 1 &&
+            g_nav.ReachableCount(cands[i], 60, (!IsAlien(pAI) && g_cfg.ladders) ? 1 : 0, IsAlien(pAI)) < 60)
+        {
+            cut = cands[i];
+            continue;
+        }
+        if (cut >= 0)
+        {
+            bool floor = len <= 110.0f && fabsf(n.y - feet.y) <= 24.0f;
+            for (int k = 1; k <= 3 && floor; ++k)
+            {
+                const LTVector q(p.x + d.x * 0.25f * (float)k, feet.y + 20.0f, p.z + d.z * 0.25f * (float)k);
+                floor = RayHit(q, LTVector(q.x, feet.y - 40.0f, q.z), pAI->m_hObject);
+            }
+            if (!floor)
+                continue;
+        }
+        if (cands[i] != nearest)
+            ++g_startWalls;
+        return cands[i];
+    }
+    if (cut >= 0)
+        return cut;
+    return cands.empty() ? g_nav.Nearest(feet, false) : cands[0];
+}
+
+// bots.cfg endwall: the last step of a path goes from its last waypoint to the place itself, a target or an item. The nearest waypoint
+// may stand across a railing, a window, a wall (hangers2 1153 1597 -5105, a Marine after a target on a ladder's top; 1617 610 -4005): the bot
+// pushed against that until the target had moved. The nearest one with a clear way, of those on the same floor; the nearest when none has.
+int g_endWalls = 0;
+int EndNode(CAI* pAI, const LTVector& vDest, int nearest)
+{
+    const LTVector dims = pAI->GetDims();
+    const Vec3 feet(vDest.x, vDest.y - dims.y, vDest.z);
+    if (!g_cfg.endWall || nearest < 0 || pAI->GetUp().y <= 0.9f || g_nav.IsSwim(nearest) || fabsf(g_nav.Node(nearest).pos.y - feet.y) > 48.0f)
+        return nearest;
+    std::vector<int> cands;
+    for (int i = -1; i < (int)cands.size(); ++i)
+    {
+        const int c = i < 0 ? nearest : cands[i];
+        const Vec3& n = g_nav.Node(c).pos;
+        const LTVector d(vDest.x - n.x, 0.0f, vDest.z - n.z);
+        const float len = d.Mag();
+        bool wall = i >= 0 && (c == nearest || fabsf(n.y - feet.y) > 48.0f || len > 256.0f || g_nav.IsSwim(c));
+        if (!wall && len > 8.0f)
+        {
+            const LTVector side = LTVector(d.z, 0.0f, -d.x) * ((dims.x - 4.0f) / len);
+            const LTVector from(n.x, n.y + dims.y, n.z);
+            for (int s = -1; s <= 1 && !wall; ++s)
+                wall = RayHit(from + side * (float)s, vDest + side * (float)s, pAI->m_hObject);
+            for (float h = 12.0f; h < dims.y - 5.0f && !wall; h += 14.0f)
+                wall = RayHit(from + LTVector(0.0f, h, 0.0f), vDest + LTVector(0.0f, h, 0.0f), pAI->m_hObject);
+        }
+        if (!wall)
+        {
+            if (c != nearest)
+                ++g_endWalls;
+            return c;
+        }
+        if (i < 0)
+            g_nav.NearestList(feet, 10, &cands);
+    }
+    return nearest;
+}
+
+// How much a step-off point at a ladder's top is raised so that the feet clear the ledge: 16 units, less under a low top:
+// 16 put a Predator's head into the lintel of a 120-high opening (dm_bw.alley+4years -3884 -1799 1478), for good. The
+// middle of what the opening leaves; BotMgr_LadderEps takes the other half as the tolerance.
+float LadderLift(const Vec3& exit, float dimY)
+{
+    IntersectQuery q;
+    IntersectInfo info;
+    q.m_From = LTVector(exit.x, exit.y + 24.0f, exit.z);
+    q.m_To = LTVector(exit.x, exit.y + 2.0f * dimY + 30.0f, exit.z);
+    q.m_Flags = IGNORE_NONSOLID;   // the world only
+    q.m_FilterFn = NULL;
+    if (!g_pLTServer->IntersectSegment(&q, &info))
+        return 16.0f;
+    const float room = info.m_Point.y - exit.y - 2.0f * dimY - 1.0f;
+    return room < 2.0f ? 1.0f : room > 32.0f ? 16.0f : room * 0.5f;
+}
+
+// What the low passages of the map ('ln' / 'lw' lines) must leave a character: its crouched height (every multiplayer
+// class is 62 high crouched but the Runner, 70 always), Predators and people by the crouch key, aliens on all fours.
+static BotNav::LowBody LowBodyOf(CAI* pAI)
+{
+    BotNav::LowBody l;
+    if (!g_cfg.lowWays || !g_lowWays || !pAI || !pAI->GetMovement() || !pAI->GetMovement()->GetCharacterButes())
+        return l;
+    CharacterMovement* m = pAI->GetMovement();
+    const bool alien = IsAlien(pAI);
+    const float stand = 2.0f * m->GetDimsSetting(CM_DIMS_STANDING).y;
+    float body = stand;
+    if (alien && g_cfg.wallwalk && m->GetCharacterButes()->m_bWallWalk)
+        body = 2.0f * m->GetDimsSetting(CM_DIMS_WALLWALK).y;
+    else if (!alien && stand < 124.0f)   // (an Exosuit does not crouch)
+        body = 2.0f * m->GetDimsSetting(CM_DIMS_CROUCHED).y;
+    if (body < 8.0f || body > stand)
+        body = stand;
+    l.body = body + 1.0f;
+    l.stand = stand + 2.0f;
+    l.jump = alien ? l.stand : body + 26.0f;   // (the arc of a jump under the opening's top)
+    l.scale = alien ? 1.4f : SpeciesOf(pAI) == Predator ? 4.0f : 3.0f;   // run speed / crouched speed
+    if (g_cfg.lowTest)
+    {
+        l.scale = 0.1f;
+        l.test = true;
+    }
+    return l;
+}
+
+BotLowScope::BotLowScope(CAI* pAI)
+{
+    const BotNav::LowBody& w = g_nav.Low();
+    m_was[0] = w.body; m_was[1] = w.jump; m_was[2] = w.stand; m_was[3] = w.scale; m_was[4] = w.test ? 1.0f : 0.0f;
+    g_nav.SetLow(LowBodyOf(pAI));
+}
+
+BotLowScope::~BotLowScope()
+{
+    BotNav::LowBody w;
+    w.body = m_was[0]; w.jump = m_was[1]; w.stand = m_was[2]; w.scale = m_was[3]; w.test = m_was[4] != 0.0f;
+    g_nav.SetLow(w);
+}
+
+// bots.cfg climbchase: two climbs along the same stretch of wall (a shaft's openings one above the other)
+static bool SameWall(const avp2bots::NavLink& l, const avp2bots::NavLink& m)
+{
+    return l.hasEnds && m.hasEnds && (l.kind == avp2bots::NAV_CLIMB || l.kind == avp2bots::NAV_CLIMBDOWN) &&
+           avp2bots::DistXZ(l.portal, m.portal) < 24.0f && l.normal.x * m.normal.x + l.normal.z * m.normal.z > 0.9f;
+}
+
+// bots.cfg climbkeep: the wall climb of its path an Alien is half way up or down
+static const avp2bots::NavLink* ClimbNow(Bot& b, CAI* ai)
+{
+    // (the engine's state goes to crawling and back when the wall is lost for a frame, at a rim or a rail)
+    const CharacterMovementState cms = ai->GetMovement()->GetMovementState();
+    if (!g_cfg.climbKeep || !IsAlien(ai) ||
+        (cms != CMS_WALLWALKING && !(g_cfg.climbChase && cms == CMS_CRAWLING && !ai->GetMovement()->IsStandingOn())))
+        return 0;
+    const LTVector& p = ai->GetPosition();
+    std::vector<std::pair<int, int> > legs(1, b.onClimb);
+    int from = b.pathStart;
+    for (size_t i = 0; i < b.pathNodes.size(); ++i)
+    {
+        legs.push_back(std::make_pair(from, b.pathNodes[i]));
+        from = b.pathNodes[i];
+    }
+    b.onClimb = std::make_pair(-1, -1);
+    for (size_t i = 0; i < legs.size(); ++i)
+    {
+        if (legs[i].first < 0 || legs[i].first >= g_nav.NodeCount() ||
+            std::find(b.avoidLinks.begin(), b.avoidLinks.end(), legs[i]) != b.avoidLinks.end())
+            continue;
+        const std::vector<avp2bots::NavLink>& ls = g_nav.Node(legs[i].first).links;
+        for (size_t k = 0; k < ls.size(); ++k)
+        {
+            const avp2bots::NavLink& l = ls[k];
+            if (l.to != legs[i].second || !l.hasEnds || (l.kind != avp2bots::NAV_CLIMB && l.kind != avp2bots::NAV_CLIMBDOWN))
+                continue;
+            const float lo = min(l.enter.y, l.exit.y), hi = max(l.enter.y, l.exit.y);
+            const float off = avp2bots::DistXZ(l.portal, Vec3(p.x, p.y, p.z));
+            // (climbchase: or on the same wall above that opening of a shaft, on its way down to it)
+            if (p.y < lo + 72.0f || p.y > hi + (g_cfg.climbChase && cms == CMS_WALLWALKING && off < 40.0f ? 700.0f : 48.0f) || off > 72.0f)
+                continue;
+            // on the ledge, upright: the climb is over (each new path of a chase glided to that same place again)
+            if (g_cfg.climbChase && ai->GetUp().y > 0.7f && p.y - ai->GetDims().y > hi - 24.0f)
+                continue;
+            b.onClimb = legs[i];
+            return &l;
+        }
+    }
+    return 0;
+}
+
+LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDestAsked, CAIPath* pPath)
 {
     if (!g_navLoaded || !pAI || !pPath)
         return LTFALSE;
+    LTVector vDest = vDestAsked;
+    // bots.cfg offedge: straight off what it stands on (OffEdge), then a path from the floor
+    if (Bot* ob = FindBot(pAI->m_hObject))
+        if (g_pLTServer->GetTime() < ob->nw.offUntil)
+        {
+            ob->pathNodes.clear();
+            ob->drops.clear();
+            ob->dropsHigh.clear();
+            ob->springs.clear();
+            ob->liftStops.clear();
+            ob->swimOuts.clear();
+            ob->dropWatch = ob->spWatch = -1;
+            pPath->ClearWaypoints();
+            CAIPathWaypoint off(CAINode::kInvalidID, CAIPathWaypoint::eInstructionMoveTo);
+            off.SetArgumentPosition(ob->nw.offGoal);
+            pPath->AddWaypoint(off);
+            return LTTRUE;
+        }
 
     const LTVector& p = pAI->GetPosition();
     const LTVector& dims = pAI->GetDims();
@@ -14428,14 +24122,35 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     // With crawl, it goes through them crouched instead, as a Predalien player does (an alien crouching is in
     // wall-walk mode: a cube of half its height, CharacterMovement::GetDimsSetting): evac_colony's alien spawn room
     // has no way out higher than 140, and Predaliens spawned there failed every path (5 a second).
-    const float tallH = g_cfg.headroom && 2.0f * dims.y > 124.0f ? 2.0f * dims.y : 0.0f;
+    // its standing height, also when it finds the path crouched (in the doorway, or getting up from the last crawl): by
+    // its crouched box the passage was high enough, and it stood up before the lintel and pushed against it
+    float standH = 2.0f * dims.y;
+    if (g_cfg.crawlReach && IsAlien(pAI) && BotMgr_IsBot(pAI->m_hObject))
+    {
+        const Bot* tb = FindBot(pAI->m_hObject);
+        if (tb && tb->stage == 0)
+            standH = 2.0f * pAI->GetMovement()->GetDimsSetting(CM_DIMS_STANDING).y;
+    }
+    const float tallH = g_cfg.headroom && standH > 124.0f ? standH : 0.0f;
     const bool crawl = tallH > 0.0f && g_cfg.crawl && g_cfg.wallwalk && IsAlien(pAI) &&
                        pAI->GetMovement()->GetCharacterButes()->m_bWallWalk;
+    const bool lowClimb = crawl && g_cfg.crawlClimb;   // wall climbs onto ledges too low to stand on, too
     struct AgentHeightScope
     {
-        AgentHeightScope(float h, bool crawlWalk) { g_nav.SetAgentHeight(h); g_nav.SetCrawlWalk(crawlWalk); }
-        ~AgentHeightScope() { g_nav.SetAgentHeight(0.0f); g_nav.SetCrawlWalk(false); }
-    } agentHeight(tallH, crawl);
+        AgentHeightScope(float h, bool crawlWalk, bool climbs, float ladder) { g_nav.SetAgentHeight(h); g_nav.SetCrawlWalk(crawlWalk); g_nav.SetCrawlClimb(climbs); g_nav.SetLadderHeight(ladder); }
+        ~AgentHeightScope() { g_nav.SetAgentHeight(0.0f); g_nav.SetCrawlWalk(false); g_nav.SetCrawlClimb(false); g_nav.SetLadderHeight(0.0f); }
+    } agentHeight(tallH, crawl, lowClimb, g_cfg.headroom ? 2.0f * dims.y + 14.0f : 0.0f);
+    struct AgentWidthScope
+    {
+        explicit AgentWidthScope(float w) : width(w) { g_nav.SetAgentWidth(w); }
+        ~AgentWidthScope() { g_nav.SetAgentWidth(0.0f); }
+        float width;
+    } agentWidth(BotMgr_AgentWidth(pAI));
+    // low passages (bots.cfg lowways): an alien goes through them as a crawl, the others crouched (LowUpkeep)
+    BotLowScope lowScope(pAI);
+    const BotNav::LowBody lowBody = g_nav.Low();
+    const bool lowCrawl = lowBody.body > 0.0f && g_cfg.wallwalk && IsAlien(pAI) &&
+                          pAI->GetMovement()->GetCharacterButes()->m_bWallWalk;
     // the links this bot got stuck on lately (bots.cfg stuckrepath)
     std::vector<std::pair<int, int> > avoid;
     if (Bot* vb = FindBot(pAI->m_hObject))
@@ -14448,15 +24163,92 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
                 vb->avoidUntil.erase(vb->avoidUntil.begin() + i);
             }
             else
-                avoid.push_back(vb->avoidLinks[i++]);
+            {
+                if (vb->avoidLinks[i].first >= 0)   // -1: a start waypoint (AvoidStart), StartNode's
+                    avoid.push_back(vb->avoidLinks[i]);
+                ++i;
+            }
     }
     struct AvoidScope
     {
         explicit AvoidScope(const std::vector<std::pair<int, int> >* v) { g_nav.SetAvoid(v); }
         ~AvoidScope() { g_nav.SetAvoid(0); }
     } avoidScope(avoid.empty() ? 0 : &avoid);
-    int a = g_nav.Nearest(Vec3(p.x, p.y - dims.y, p.z));
-    int b = g_nav.Nearest(Vec3(vDest.x, vDest.y - dims.y, vDest.z));
+    // the links that stuck two bots (bots.cfg linkbar), as long as something else leads there
+    const std::vector<std::pair<int, int> > own = avoid;
+    std::vector<std::pair<int, int> > bars = g_barredLinks;
+    if (FindBot(pAI->m_hObject))
+        ShutSides(bars);
+    std::vector<std::pair<int, int> > raised;
+    if (FindBot(pAI->m_hObject))
+    {
+        RaisedWalls(raised);
+        AddBlind(raised);
+    }
+    const bool barred = !bars.empty() && FindBot(pAI->m_hObject);
+    if (barred)
+    {
+        avoid.insert(avoid.end(), bars.begin(), bars.end());
+        g_nav.SetAvoid(&avoid);
+    }
+    // (someone on the ground is not at a swim waypoint: one beside a pier is nearer than the pier's own)
+    const int wet = WetNode(pAI, Vec3(p.x, p.y - dims.y, p.z));
+    const int wetNode = BotMgr_AcidNode(pAI);   // (bots.cfg acidout)
+    int a = wetNode >= 0 ? wetNode : wet;
+    if (a < 0)
+        a = pAI->GetMovement()->GetMovementState() == CMS_SWIMMING ? g_nav.Nearest(Vec3(p.x, p.y - dims.y, p.z)) : StartNode(pAI);
+    // Half way up a wall, a new path (a shot heard, the next place to roam to) began at the foot: the Alien let go of the wall and
+    // started again, or never got up a high one. With no enemy in mind it goes on up first, and the path begins there; else the
+    // path goes on from where it is when it takes the same climb (below).
+    Bot* const climbBot = FindBot(pAI->m_hObject);
+    const avp2bots::NavLink* const climbing = climbBot ? ClimbNow(*climbBot, pAI) : 0;
+    bool climbOn = climbing && !pAI->HasTarget();
+    if (climbOn)
+        a = climbing->to;
+    else if (climbing && g_cfg.waterStart && g_nav.IsSwim(climbBot->onClimb.first))
+        a = climbBot->onClimb.first;   // out of the water: the quay's floor behind the wall is nearer to its feet than the water's waypoint
+    const int bNear = g_nav.Nearest(Vec3(vDest.x, vDest.y - dims.y, vDest.z));
+    const int bClear = FindBot(pAI->m_hObject) ? EndNode(pAI, vDest, bNear) : bNear;
+    int b = bClear;
+    // on a lift: from the platform, at the end of its travel it is nearer to
+    if (!g_lifts.empty() && FindBot(pAI->m_hObject))
+    {
+        float top = 0.0f;
+        const int lift = LiftUnder(Vec3(p.x, p.y - dims.y, p.z), &top);
+        if (lift >= 0)
+        {
+            const avp2bots::LiftInfo& l = g_nav.Lifts()[lift];
+            a = l.node[fabsf(top - l.at[1].y) < fabsf(top - l.at[0].y) ? 1 : 0];
+        }
+    }
+    // a lift another bot waits for or rides is left to it by a bot that has a large area without lifts
+    if (!g_lifts.empty() && FindBot(pAI->m_hObject) && a >= 0 && g_nav.Node(a).lift < 0 &&
+        g_nav.HomeSize(a, g_cfg.ladders && !IsAlien(pAI), IsAlien(pAI) && BotMgr_CanWallWalk(pAI)) >= BotNav::kLiftHome)
+    {
+        const LTFLOAT t = g_pLTServer->GetTime();
+        for (size_t i = 0; i < g_bots.size(); ++i)
+        {
+            const Bot& o = g_bots[i];
+            if (!o.alive || o.hObj.GetHOBJECT() == pAI->m_hObject || o.liftAt < 0 || t - o.liftHoldAt > 1.0f)
+                continue;
+            const avp2bots::LiftInfo& l = g_nav.Lifts()[o.liftAt / 8];
+            avoid.push_back(std::make_pair(l.node[0], l.node[1]));
+            avoid.push_back(std::make_pair(l.node[1], l.node[0]));
+        }
+        g_nav.SetAvoid(avoid.empty() ? 0 : &avoid);
+    }
+    if (crawl && !g_lowBrims.empty())
+    {
+        for (size_t i = 0; i < g_lowBrims.size(); ++i)
+            if (g_lowBrims[i].head < tallH)
+                avoid.push_back(g_lowBrims[i].link);
+        g_nav.SetAvoid(avoid.empty() ? 0 : &avoid);
+    }
+    // on a ladder by a hatch it gave up on (bots.cfg ladderhatch): from its own side of the hatch
+    Vec3 hatchEnd;
+    const int hatchSide = HatchSideNode(pAI, &hatchEnd);
+    if (hatchSide >= 0)
+        a = hatchSide;
     // a wall ambush (BotMgr_AmbushPick): the path goes to the floor in front of the wall, then onto the wall point
     const AmbushSpot* ambush = 0;
     {
@@ -14472,8 +24264,43 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         }
     }
     const LTFLOAT now = g_pLTServer->GetTime();
+    // in a lift's cabin: from the waypoint of the floor it rests at; nowhere while it moves
+    int cabin = -1;      // the way that starts at the floor it rests at, or any of its ways while it moves
+    bool cabinHold = false;
+    Bot* cabinBot = g_cfg.liftCabin && !g_cabins.empty() ? FindBot(pAI->m_hObject) : 0;
+    if (cabinBot)
+    {
+        for (int i = 0; i < (int)g_cabins.size(); ++i)
+        {
+            if (!InCabin(i, p, dims.y))
+                continue;
+            const int here = CabinHere(i);
+            if (here < 0)
+            {
+                cabin = i;
+                cabinHold = true;
+                break;
+            }
+            a = here ? g_nav.Cabins()[i].a : g_nav.Cabins()[i].b;
+            cabin = i;
+            if (here)
+                break;
+        }
+        if (!cabinHold)
+            cabinBot->cabWant = -1;
+        if (cabin < 0)
+            cabinBot->cabRide = -1;
+    }
+    // bots.cfg unreach: a target nothing leads to is fought from a place that sees it
+    Bot* nwBot = g_cfg.unreach && !ambush && !cabinHold && hatchSide < 0 && pAI->HasTarget() ? FindBot(pAI->m_hObject) : 0;
+    if (nwBot && !NoWayAim(pAI, vDest))
+        nwBot = 0;
+    if (nwBot && !NoWaySpot(*nwBot, pAI, a, now, &b, &vDest))
+        return LTFALSE;
+    const bool nwSpot = nwBot && nwBot->nw.spot >= 0;
     std::map<HOBJECT, PathFail>::iterator cached = g_pathFails.find(pAI->m_hObject);
-    if (cached != g_pathFails.end() && cached->second.from == a && cached->second.to == b && now < cached->second.until)
+    if (hatchSide < 0 && cached != g_pathFails.end() && cached->second.from == a && cached->second.to == b &&
+        now < cached->second.until)
         return LTFALSE;
 
     // Aliens do not climb ladders, they climb walls; everyone else may climb ladders when enabled
@@ -14488,7 +24315,16 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         ~SpringScope() { g_nav.SetSprings(false); }
     } springScope(springBot && springBot->species == BOT_PREDATOR && springBot->stage == 0);
     std::vector<Bot::SpringLeg> pathSprings;
-    int springs = 0;
+    std::vector<Bot::SwimOutLeg> pathSwimOuts;
+    std::vector<Bot::LiftStop> pathLifts;
+    std::vector<int> pathBreaks;
+    // shut ways: only a bot that can break them (not a facehugger or a chestburster) plans through them
+    struct BreakerScope
+    {
+        explicit BreakerScope(bool on) { g_nav.SetBreaker(on); }
+        ~BreakerScope() { g_nav.SetBreaker(true); }
+    } breakerScope(g_breaks.empty() || (FindBot(pAI->m_hObject) && FindBot(pAI->m_hObject)->stage == 0));
+    int springs = 0, swims = 0;
     g_nav.SetClimbScale(g_cfg.climbCost / 2.0f);   // bots.cfg climbcost (the .nav's links cost 2x)
     g_nav.SetSpringScale(g_cfg.springCost);        // bots.cfg springcost
     // high drops (bots.cfg highdrop): a Predator takes no fall damage up to FallDistSafe 1024 (BasePredator), an alien
@@ -14499,6 +24335,15 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         explicit HighDropScope(bool on) { g_nav.SetHighDrops(on); }
         ~HighDropScope() { g_nav.SetHighDrops(false); }
     } highDropScope(dropBot && (dropBot->species == BOT_PREDATOR || dropBot->species == BOT_ALIEN) && dropBot->stage == 0);
+    // out of the water by a jump (bots.cfg swim): the rims the class gets onto
+    struct SwimRimScope
+    {
+        explicit SwimRimScope(float rim) { g_nav.SetSwimRim(rim); }
+        ~SwimRimScope() { g_nav.SetSwimRim(1e9f); }
+    } swimRimScope(SwimRimMax(dropBot ? dropBot : FindBot(pAI->m_hObject)));
+    // (one that stands on the bed does not swim up to the rim: only what a jump from the bed reaches, else a wall climb)
+    if (wet < 0 && a >= 0 && g_nav.IsSwim(a) && BedNode(pAI, Vec3(p.x, p.y - dims.y, p.z)) >= 0)
+        g_nav.SetSwimRim(std::min(SwimRimMax(FindBot(pAI->m_hObject)), kBedJump - (g_nav.SwimSurface(a) - (p.y - dims.y))));
     std::vector<Vec3> pts;
     std::vector<avp2bots::NavLinkKind> kinds;
     std::vector<avp2bots::NavLink> links;
@@ -14534,7 +24379,171 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             }
         }
     }
-    if (a < 0 || b < 0 || !g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias))
+    // In a chase the path began at the waypoint nearest to the wall, which may be on another floor or across the shaft
+    // (dm_loki_station: 2336, not the foot 2480): the first step was a walk there, and the Alien let go of the wall, fell to the
+    // foot and began again at every new path. It goes on by the end of the climb that is nearer to the target.
+    if (climbing && !climbOn && g_cfg.climbChase && !cabinHold && !ambush && b >= 0 && climbBot->onClimb.first >= 0)
+    {
+        const Vec3 feet(p.x, p.y - dims.y, p.z);
+        const int ends[2] = {climbing->to, climbBot->onClimb.first};
+        const Vec3 at[2] = {climbing->exit, climbing->enter};
+        float len[2] = {-1.0f, -1.0f};
+        for (int i = 0; i < 2; ++i)
+        {
+            std::vector<Vec3> way;
+            std::vector<int> wayNodes;
+            std::vector<avp2bots::NavLink> wayLinks;
+            if (!g_nav.FindPath(ends[i], b, &way, &wayNodes, 0, allowLadders, &wayLinks, allowClimb, pBias))
+                continue;
+            len[i] = avp2bots::Dist(feet, at[i]);
+            Vec3 q = at[i];
+            size_t k = 0;
+            // (another opening of the same shaft: along this wall, not by its foot)
+            if (!way.empty() && !wayLinks.empty() && SameWall(wayLinks[0], *climbing))
+            {
+                len[i] = avp2bots::Dist(feet, wayLinks[0].exit);
+                q = way[0];
+                k = 1;
+            }
+            for (; k < way.size(); ++k)
+            {
+                len[i] += avp2bots::Dist(q, way[k]);
+                q = way[k];
+            }
+        }
+        if (len[0] >= 0.0f && (len[1] < 0.0f || len[0] <= len[1]))
+        {
+            a = ends[0];
+            climbOn = true;
+        }
+        else if (len[1] >= 0.0f)
+            a = ends[1];
+        ++g_climbChases;
+        if (g_cfg.debug)
+            Log("CLIMBCHASE %s at %.0f %.0f %.0f: climb %d -> %d, on %.0f back %.0f", ObjectLabel(pAI->m_hObject).c_str(), p.x, p.y, p.z, ends[1], ends[0], len[0], len[1]);
+    }
+    bool found = !cabinHold && a >= 0 && b >= 0 && g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+    if (!found && !cabinHold && a >= 0 && bClear != bNear && b == bClear)
+    {
+        b = bNear;   // (bots.cfg endwall: no way to that one)
+        found = g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+    }
+    // the searches with relaxed rules cost as much as the first: at most one series a second for each AI
+    const bool retry = !found && !cabinHold && a >= 0 && b >= 0 && (cached == g_pathFails.end() || now - cached->second.lastRetry >= 1.0f);
+    if (!found && retry && agentWidth.width > 0.0f)
+    {
+        // only a passage narrower than the Alien leads there (the graph may be wrong by a little): try it
+        g_nav.SetAgentWidth(0.0f);
+        found = g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+    }
+    if (!found && retry && allowLadders && g_cfg.headroom)
+    {
+        // a ladder with a low top is better than no way out (dm_bw.alley+4years' sewers: the only exit)
+        g_nav.SetLadderHeight(0.0f);
+        found = g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+    }
+    if (!found && retry && barred)
+    {
+        // a barred link is the only way: this bot's own avoided links (and the lifts left to others) stay out first
+        std::vector<std::pair<int, int> > soft(avoid.begin() + own.size() + bars.size(), avoid.end());
+        soft.insert(soft.end(), own.begin(), own.end());
+        soft.insert(soft.end(), raised.begin(), raised.end());
+        g_nav.SetAvoid(soft.empty() ? 0 : &soft);
+        found = g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+        g_nav.SetAvoid(&avoid);
+    }
+    // a lift left to another bot or that did not answer stays avoided: with it back, the bot returned to it at once,
+    // left it again, and so on at every update
+    // (nor does a hatch that stayed shut: the bot climbed back under it, no longer pressing Use, and was removed there)
+    const Bot* hatchBot = FindBot(pAI->m_hObject);
+    const LadderRef* shutHatch = hatchBot && hatchBot->hatchFailRef >= 0 && hatchBot->hatchFailRef < (int)g_ladderRefs.size() &&
+        now < hatchBot->hatchFailUntil ? &g_ladderRefs[hatchBot->hatchFailRef] : 0;
+    // (nor the links through a wall that has come up: bots.cfg wallup)
+    const bool wallUp = !found && retry && hatchBot && WallStillUp(*hatchBot);
+    std::vector<std::pair<int, int> > hard;
+    if (!found && retry)
+        for (size_t i = 0; i < avoid.size(); ++i)
+            if ((avoid[i].first >= 0 && avoid[i].first < g_nav.NodeCount() && g_nav.Node(avoid[i].first).lift >= 0) ||
+                (avoid[i].second >= 0 && avoid[i].second < g_nav.NodeCount() && g_nav.Node(avoid[i].second).lift >= 0) ||
+                (wallUp && std::find(hatchBot->upLinks.begin(), hatchBot->upLinks.end(), avoid[i]) != hatchBot->upLinks.end()) ||
+                (shutHatch && ((avoid[i].first == shutHatch->a && avoid[i].second == shutHatch->b) ||
+                               (avoid[i].first == shutHatch->b && avoid[i].second == shutHatch->a))))
+                hard.push_back(avoid[i]);
+    hard.insert(hard.end(), raised.begin(), raised.end());
+    if (!found && retry && hard.size() < avoid.size())
+    {
+        // the links it got stuck on lately are the only way: better try them again than stand there for a minute
+        g_nav.SetAvoid(hard.empty() ? 0 : &hard);
+        found = g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+        static LTFLOAT s_lastLog = -100.0f;
+        if (found && (g_cfg.debug || now - s_lastLog >= 5.0f || now < s_lastLog))
+        {
+            s_lastLog = now;
+            Log("AVOIDRETRY %s %d -> %d: only a link it was stuck on leads there", ObjectLabel(pAI->m_hObject).c_str(), a, b);
+        }
+    }
+    if (!found && retry && g_nav.AnyBlocked())
+    {
+        // props stand on the only way (two ammo boxes on ras_odsurvival's start platform): walk round them. Waypoints are
+        // up to 64 units wide, a prop on one seldom fills it
+        g_nav.SetAvoid(hard.empty() ? 0 : &hard);
+        g_nav.SetPassBlocked(true);
+        found = g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+        g_nav.SetPassBlocked(false);
+    }
+    if (found && g_cfg.doorDeaf && !g_doors.empty() && !pathNodes.empty() && FindBot(pAI->m_hObject))
+    {
+        // a deaf door on the way (bots.cfg doordeaf): another way, if it is shorter than the wait
+        std::vector<std::pair<int, int> > shut;
+        float length = 0.0f, length2 = 0.0f;
+        const float wait = DeafWait(a, pathNodes, now, &shut, &length);
+        if (wait > 1.0f)
+        {
+            std::vector<std::pair<int, int> > away = avoid;
+            away.insert(away.end(), shut.begin(), shut.end());
+            std::vector<Vec3> pts2;
+            std::vector<avp2bots::NavLinkKind> kinds2;
+            std::vector<avp2bots::NavLink> links2;
+            std::vector<int> nodes2;
+            g_nav.SetAvoid(&away);
+            if (g_nav.FindPath(a, b, &pts2, &nodes2, &kinds2, allowLadders, &links2, allowClimb, pBias))
+            {
+                const float wait2 = DeafWait(a, nodes2, now, 0, &length2);
+                if (length2 + wait2 * kDeafSpeed < length + wait * kDeafSpeed)
+                {
+                    ++g_deafDetours;
+                    if (g_cfg.debug)
+                        Log("DEAFDETOUR %s %.0f instead of %.0f and %.1f s", ObjectLabel(pAI->m_hObject).c_str(), length2, length, wait);
+                    pts.swap(pts2);
+                    kinds.swap(kinds2);
+                    links.swap(links2);
+                    pathNodes.swap(nodes2);
+                }
+            }
+            g_nav.SetAvoid(avoid.empty() ? 0 : &avoid);
+        }
+    }
+    if (!found && !cabinHold && a >= 0 && a == wetNode)
+    {
+        // where it wants to go is out of reach: out of the liquid first
+        const int out = g_nav.AcidExit(a, allowLadders, allowClimb);
+        if (out >= 0 && g_nav.FindPath(a, out, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias))
+        {
+            found = true;
+            b = out;
+            const Vec3& q = g_nav.Node(out).pos;
+            vDest = LTVector(q.x, q.y + dims.y, q.z);
+        }
+    }
+    bool hatchOff = false;   // the path only leaves the ladder
+    if (!found && !cabinHold && hatchSide >= 0)
+    {
+        // nowhere to go from this side of the shut hatch: off the ladder at least (the steps are added below)
+        b = a;
+        found = g_nav.FindPath(a, b, &pts, &pathNodes, &kinds, allowLadders, &links, allowClimb, pBias);
+        hatchOff = found;
+    }
+    if (!found && !cabinHold)
     {
         // count the failure toward 'isolated' only when the bot stands on a small island of the graph
         // (failing to reach an unreachable target from the main area is normal)
@@ -14542,11 +24551,27 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         const int streak = !island ? 0
                          : (cached != g_pathFails.end() && cached->second.from == a) ? cached->second.streak + 1 : 1;
         const bool had = cached != g_pathFails.end();
-        PathFail f = {a, b, now + 2.0f, streak, had ? cached->second.lastLog : -100.0f, had ? cached->second.quiet : 0};
-        if (g_cfg.debug || now - f.lastLog >= 5.0f)
+        PathFail f = {a, b, now + 2.0f, streak, had ? cached->second.lastLog : -100.0f, had ? cached->second.quiet : 0,
+                      retry ? now : (had ? cached->second.lastRetry : -100.0f)};
+        bool handled = false;
+        if (nwSpot)
         {
-            Log("PATHFAIL ai=%s from=%d to=%d dest=%.0f %.0f %.0f (+%d not logged)", ObjectLabel(pAI->m_hObject).c_str(),
-                a, b, vDest.x, vDest.y, vDest.z, f.quiet);
+            PassOver(*nwBot, pAI->GetTarget().GetObject().GetHOBJECT(), ShotRange(*nwBot, pAI) <= 0.0f, now, "no way to the place");
+            handled = true;
+        }
+        else if (nwBot && !island)
+            handled = NoWayFailed(*nwBot, pAI, a, allowLadders, allowClimb, now, retry && hard.empty() && b >= 0);
+        if (!handled && (g_cfg.debug || now - f.lastLog >= 5.0f))
+        {
+            std::string slot = pAI->GetCurrentSlotName();
+            const Bot* rb = FindBot(pAI->m_hObject);
+            if (rb && rb->roamRule && slot == "BotRoam")
+                slot = slot + "/" + rb->roamRule;
+            Log("PATHFAIL ai=%s from=%d to=%d dest=%.0f %.0f %.0f (+%d not logged) tall=%.0f goal=%s target=%s", ObjectLabel(pAI->m_hObject).c_str(),
+                a, b, vDest.x, vDest.y, vDest.z, f.quiet, tallH, slot.empty() ? "-" : slot.c_str(),
+                pAI->HasTarget() ? ObjectLabel(pAI->GetTarget().GetObject().GetHOBJECT()).c_str() : "-");
+            if (g_cfg.debug && a >= 0 && b >= 0)
+                Log("PATHWHY %s", g_nav.WhyCut(a, b, allowLadders, allowClimb).c_str());
             f.lastLog = now;
             f.quiet = 0;
         }
@@ -14572,6 +24597,12 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         return LTFALSE;
     }
 
+    if (nwBot && !nwSpot)
+    {
+        nwBot->nw.target = (HOBJECT)LTNULL;
+        nwBot->nw.okAt = now;
+    }
+
     // One step per steering point (floor heights). Ladder links become: walk to the ladder's foot (or top),
     // climb with a LadderTo to the other end, step off to the next waypoint. Those steps are never dropped.
     struct Step
@@ -14586,6 +24617,48 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     float prevFloor = p.y - dims.y;
     int ladders = 0, climbs = 0, crawls = 0, stanced = 0;
     std::vector<size_t> ladderAt;   // the path's LadderTo steps and their ladders' portals
+    std::vector<Vec3> pathCrawls;
+    std::vector<std::pair<Vec3, Vec3> > pathLow;     // its legs under a low ceiling (LowUpkeep)
+    // link i leads through a passage lower than the bot stands, which it takes crawling (aliens)
+    const auto crawlLink = [&](size_t i) {
+        return i < links.size() && i < pathNodes.size() &&
+               ((crawl && (links[i].head < tallH || g_nav.NodeHead(pathNodes[i]) < tallH)) ||
+                (lowCrawl && links[i].low > 0.0f && links[i].low < lowBody.stand));
+    };
+    // ... or as a player with the crouch key down (bots.cfg lowduck): 48 wide as it stands and as the graph's ways are made for. The
+    // wall walker's box is a cube, 62 wide: at a wall or in a narrow way it took it inside the wall and lay there for 6 to 10 s
+    // (UMP3: dm_huntingground, dm_quarantine, dm_lab_tox). And off a low edge: the drop's moves stood it up, against the lintel
+    // (trinity_of_secrets 1480 -346 920). LowUpkeep holds it crouched and lets it up where it has room.
+    const auto duckLink = [&](size_t i) {
+        if (!g_cfg.lowDuck || !crawl || !crawlLink(i) || links[i].low > 0.0f)
+            return false;
+        if (kinds[i] == avp2bots::NAV_DROP || kinds[i] == avp2bots::NAV_JUMP)
+            return true;
+        if (kinds[i] != avp2bots::NAV_WALK)
+            return false;
+        if (g_cfg.lowDuck >= 2)
+            return true;
+        const std::pair<int, int> key(i ? pathNodes[i - 1] : a, pathNodes[i]);
+        std::map<std::pair<int, int>, char>::iterator it = g_cubeRoom.find(key);
+        if (it == g_cubeRoom.end())
+        {
+            const float half = pAI->GetMovement()->GetDimsSetting(CM_DIMS_WALLWALK).x;
+            const Vec3 at[3] = {key.first >= 0 ? g_nav.Node(key.first).pos : pts[2 * i], pts[2 * i], pts[2 * i + 1]};
+            bool room = CrouchesAt(at[0], at[0], half);
+            for (int k = 1; k < 3 && room; ++k)
+            {
+                const Vec3 mid((at[k - 1].x + at[k].x) * 0.5f, (at[k - 1].y + at[k].y) * 0.5f, (at[k - 1].z + at[k].z) * 0.5f);
+                room = CrouchesAt(at[k - 1], mid, half) && CrouchesAt(mid, at[k], half);
+            }
+            it = g_cubeRoom.insert(std::make_pair(key, (char)room)).first;
+        }
+        return it->second == 0;
+    };
+    // a jump whose arc (6 over the ledge) takes its head against the ceiling is made crouched too (dm_silo 601 -> 513: 144 there)
+    const auto lowLedge = [&](size_t i) {
+        return crawlLink(i) || (g_cfg.lowDuck && crawl && i < links.size() && i < pathNodes.size() && links[i].low <= 0.0f &&
+                                (links[i].head < tallH + 10.0f || g_nav.NodeHead(pathNodes[i]) < tallH + 10.0f));
+    };
     std::vector<std::pair<Vec3, Vec3> > pathDrops;   // its drops: portal, landing (FakeDropUpkeep)
     std::vector<char> pathDropsHigh;
     std::vector<Vec3> ladderPortal;
@@ -14620,30 +24693,209 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         }
     }
     const Vec3 up(0.0f, 1.0f, 0.0f);
+    bool cabinEnd = false;   // the path ends at a lift, not at vDest
+    if (cabin >= 0)
+    {
+        const BotNav::Cabin& lift = g_nav.Cabins()[cabin];
+        const bool ride = !cabinHold && !links.empty() && links[0].kind == avp2bots::NAV_CABIN &&
+                          g_nav.Cabins()[links[0].cabin].door == lift.door;
+        if (cabinHold || ride)
+        {
+            // stay in until it is at the other end
+            cabinEnd = true;
+            if (ride)
+            {
+                if (cabinBot->cabRide != links[0].cabin)
+                    cabinBot->cabSince = now;
+                cabinBot->cabRide = links[0].cabin;
+                kinds.clear();
+            }
+            Step s = {Vec3(p.x, p.y - dims.y, p.z), CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            steps.push_back(s);
+        }
+        else
+        {
+            Step s = {CabinHere(cabin) == 1 ? lift.enter : lift.exit, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            steps.push_back(s);
+            cabinBot->cabRide = -1;
+        }
+    }
     for (size_t i = 0; i < kinds.size(); ++i)
     {
         const Vec3& portal = pts[2 * i];
         const Vec3& node = pts[2 * i + 1];
-        if (kinds[i] == avp2bots::NAV_JUMP)
+        if (links[i].brk >= 0)
+            pathBreaks.push_back(links[i].brk);
+        if (!lowCrawl && i < links.size() && links[i].low > 0.0f && links[i].low < lowBody.stand)
         {
-            // run to the ledge, then jump onto the higher floor (the jump action takes a floor position)
-            Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            // crouched all the way between two waypoints of the passage, 72 units at its mouths
+            const int na = i ? pathNodes[i - 1] : a, nb = pathNodes[i];
+            const auto cut = [&](const Vec3& q, int n) {
+                const float d = avp2bots::Dist(q, portal);
+                return g_nav.LowHead(n) > 0.0f || d <= 72.0f ? q :
+                    Vec3(portal.x + (q.x - portal.x) * 72.0f / d, portal.y + (q.y - portal.y) * 72.0f / d,
+                         portal.z + (q.z - portal.z) * 72.0f / d);
+            };
+            pathLow.push_back(std::make_pair(cut(i ? pts[2 * i - 1] : Vec3(p.x, p.y - dims.y, p.z), na), portal));
+            pathLow.push_back(std::make_pair(portal, cut(node, nb)));
+        }
+        const bool duck = duckLink(i);
+        if (duck || (g_cfg.lowDuck && kinds[i] == avp2bots::NAV_JUMP && g_cfg.lowJump && crawl && lowLedge(i)))
+        {
+            const Vec3 from = i ? pts[2 * i - 1] : Vec3(p.x, p.y - dims.y, p.z);
+            pathLow.push_back(std::make_pair(from, portal));
+            pathLow.push_back(std::make_pair(portal, node));
+            crawls += duck;
+        }
+        if (kinds[i] == avp2bots::NAV_WALK && links[i].swim && !g_nav.IsSwim(pathNodes[i]))
+        {
+            // from the water onto a floor under it (a beach, a step): SwimUpkeep helps over a step
+            Bot::SwimOutLeg leg = {portal, node, i ? pathNodes[i - 1] : a, pathNodes[i], false};
+            pathSwimOuts.push_back(leg);
+        }
+        if (kinds[i] == avp2bots::NAV_JUMP && g_cfg.lowJump && crawl && lowLedge(i))
+        {
+            // a ledge too low for a Predalien to stand on (bots.cfg lowjump): crouched to where its crouched body (35 to each
+            // side) stands in front of it (the link's point is 16 from it), a crouched jump (BotMgr_LowJump), crouched there
+            const float half = pAI->GetMovement()->GetDimsSetting(g_cfg.lowDuck ? CM_DIMS_CROUCHED : CM_DIMS_WALLWALK).x;
+            const float away = avp2bots::DistXZ(portal, node);
+            const Vec3 prev = i > 0 ? g_nav.Node(pathNodes[i - 1]).pos : a >= 0 ? g_nav.Node(a).pos : portal;
+            Vec3 stand = portal;
+            for (float back = half - 15.0f; back > 0.0f && away > 1.0f && node.y > portal.y + 24.0f; back -= 5.0f)
+            {
+                const Vec3 at(portal.x + (portal.x - node.x) / away * back, portal.y, portal.z + (portal.z - node.z) / away * back);
+                if (CrouchesAt(prev, at, half))
+                {
+                    stand = at;
+                    break;
+                }
+            }
+            Step s1 = {stand, g_cfg.lowDuck ? CAIPathWaypoint::eInstructionMoveTo : CAIPathWaypoint::eInstructionWallWalkTo, true, !g_cfg.lowDuck, up};
             Step s2 = {node, CAIPathWaypoint::eInstructionJumpTo, true, false, up};
             steps.push_back(s1);
             steps.push_back(s2);
+            if (!g_cfg.lowDuck)
+                pathCrawls.push_back(stand);
+            pathCrawls.push_back(node);
+            ++crawls;
+        }
+        else if (kinds[i] == avp2bots::NAV_JUMP)
+        {
+            // run to the ledge, then jump onto the higher floor (the jump action takes a floor position)
+            // (bots.cfg jumparc: to where its body stands in front of the ledge; the link's point is 16 from it, an Alien came
+            // to a stop 8 short of it and pushed)
+            Vec3 stand = portal;
+            const float wide = pAI->GetMovement()->GetDimsSetting(CM_DIMS_STANDING).x - 15.0f;
+            const float away = avp2bots::DistXZ(portal, node);
+            if (g_cfg.jumpArc && wide > 2.0f && away > 1.0f && node.y > portal.y + 24.0f)
+            {
+                stand.x += (portal.x - node.x) * wide / away;
+                stand.z += (portal.z - node.z) * wide / away;
+            }
+            Step s1 = {stand, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            Step s2 = {node, CAIPathWaypoint::eInstructionJumpTo, true, false, up};
+            steps.push_back(s1);
+            steps.push_back(s2);
+        }
+        else if (kinds[i] == avp2bots::NAV_SWIMOUT)
+        {
+            // out of the water: to the link's point in the water, then for the floor point; SwimUpkeep holds the jump
+            // key on that leg (up to the surface, where it jumps), the move pushes over the rim
+            Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            Step s2 = {node, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            steps.push_back(s1);
+            steps.push_back(s2);
+            Bot::SwimOutLeg leg = {portal, node, i ? pathNodes[i - 1] : a, pathNodes[i], true};
+            pathSwimOuts.push_back(leg);
+            ++swims;
+        }
+        else if (kinds[i] == avp2bots::NAV_LIFT)
+        {
+            const int from = i ? pathNodes[i - 1] : a, to = pathNodes[i], k = links[i].lift;
+            const avp2bots::LiftInfo& l = g_nav.Lifts()[k];
+            const avp2bots::NavNode& nf = g_nav.Node(from);
+            const avp2bots::NavNode& nt = g_nav.Node(to);
+            if (nt.lift >= 0)
+            {
+                // onto the platform from the floor beside it (portal), or the ride to its other end
+                const bool on = nf.lift >= 0;
+                if (!on)
+                {
+                    Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+                    steps.push_back(s1);
+                    Bot::LiftStop wait = {portal, k, nt.liftLevel, 0, from, to};
+                    pathLifts.push_back(wait);
+                }
+                const bool jump = !on && l.at[nt.liftLevel].y - portal.y > 24.0f;
+                Step s2 = {l.at[nt.liftLevel], jump ? CAIPathWaypoint::eInstructionJumpTo : CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+                steps.push_back(s2);
+                Bot::LiftStop mid = {l.at[nt.liftLevel], k, nt.liftLevel, 1, from, to};
+                pathLifts.push_back(mid);
+            }
+            else
+            {
+                // off it, once it is at rest there
+                if (i == 0)
+                {
+                    Step s0 = {l.at[nf.liftLevel], CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+                    steps.push_back(s0);
+                    Bot::LiftStop mid = {l.at[nf.liftLevel], k, nf.liftLevel, 1, from, to};
+                    pathLifts.push_back(mid);
+                }
+                const bool jump = portal.y - l.at[nf.liftLevel].y > 24.0f;
+                Step s1 = {portal, jump ? CAIPathWaypoint::eInstructionJumpTo : CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+                Step s2 = {node, CAIPathWaypoint::eInstructionMoveTo, false, false, up};
+                steps.push_back(s1);
+                steps.push_back(s2);
+                Bot::LiftStop off = {portal, k, nf.liftLevel, 2, from, to};
+                pathLifts.push_back(off);
+            }
+        }
+        else if (kinds[i] == avp2bots::NAV_CABIN)
+        {
+            // to the lift, and in if its cabin is here; the path ends there (UpdateCabins)
+            const int lk = links[i].cabin;
+            cabinEnd = true;
+            Step s1 = {links[i].enter, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            steps.push_back(s1);
+            if (CabinHere(lk) == 1)
+            {
+                Step s2 = {portal, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+                steps.push_back(s2);
+            }
+            if (cabinBot)
+            {
+                if (cabinBot->cabWant != lk && avp2bots::DistXZ(links[i].enter, Vec3(p.x, p.y, p.z)) > 100.0f)
+                    cabinBot->cabSince = now;
+                cabinBot->cabWant = lk;
+            }
+            break;
+        }
+        else if (kinds[i] == avp2bots::NAV_TELEPORT)
+        {
+            // into the trigger: the path ends there, the bot finds the rest from the other side (UpdateTeleported)
+            Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            steps.push_back(s1);
+            break;
         }
         else if (kinds[i] == avp2bots::NAV_SPRING)
         {
             // A Predator's spring jump: to the floor at the wall, then on to the ledge; SpringUpkeep crouches and jumps
             // when the move heads for the ledge from the wall's foot (the move pushes it over the lip in the air)
             const avp2bots::NavLink& l = links[i];
-            Step s1 = {l.enter, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+            Bot::SpringLeg leg;
+            leg.enter = l.enter;
+            leg.exit = l.exit;
+            leg.from = i ? pathNodes[i - 1] : a;
+            leg.to = pathNodes[i];
+            if (g_cfg.springHang)
+                leg.hang = SpringTakeoff(l.enter, l.exit, pAI->GetMovement()->GetDimsSetting(CM_DIMS_STANDING).x, pAI->m_hObject, &leg.enter);
+            Step s1 = {leg.enter, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
             Step s2 = {l.exit, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
             Step s3 = {node, CAIPathWaypoint::eInstructionMoveTo, false, false, up};
             steps.push_back(s1);
             steps.push_back(s2);
             steps.push_back(s3);
-            Bot::SpringLeg leg = {l.enter, l.exit, i ? pathNodes[i - 1] : a, pathNodes[i]};
             pathSprings.push_back(leg);
             ++springs;
         }
@@ -14659,7 +24911,31 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             Step s2 = {portal, CAIPathWaypoint::eInstructionWallWalkTo, true, true, l.normal};
             Step s3 = {l.exit, CAIPathWaypoint::eInstructionWWJumpTo, true, true, up};
             Step s4 = {node, CAIPathWaypoint::eInstructionMoveTo, false, false, up};
+            if (lowClimb && (g_nav.NodeHead(pathNodes[i]) < tallH || (kinds[i] == avp2bots::NAV_CLIMBDOWN && g_nav.NodeHead(i ? pathNodes[i - 1] : a) < tallH)))
+            {
+                // a ledge too low to stand on (bots.cfg crawlclimb): the Predalien stays crouched there
+                Step& low = kinds[i] == avp2bots::NAV_CLIMB ? s4 : s1;
+                low.instruction = CAIPathWaypoint::eInstructionWallWalkTo;
+                low.fixed = low.floor = true;
+                pathCrawls.push_back(low.pos);
+            }
             steps.push_back(s1);
+            if (l.across)
+            {
+                // from one opening of a shaft to a higher one: a leap to the wall across, up along it, a leap to the opening
+                Step s0 = {Vec3(portal.x, l.lowY, portal.z), CAIPathWaypoint::eInstructionWWJumpTo, true, true, l.normal};
+                // The nav's point is on its cell's edge: 15 off a slanted wall the Alien hung in the air beside it and leapt again with
+                // every new path, 10 s (UMP3 dm_harbourhall 149 -56 -2581). The surface itself (bots.cfg leapwall)
+                LTVector at, n;
+                const LTVector in(-l.normal.x, 0.0f, -l.normal.z);
+                if (g_cfg.leapWall && WallBeside(Vec3(portal.x + l.normal.x * 16.0f, l.lowY, portal.z + l.normal.z * 16.0f), in, 0.0f, &at, &n) &&
+                    avp2bots::DistXZ(Vec3(at.x, at.y, at.z), portal) < 32.0f)
+                {
+                    s0.pos = Vec3(at.x, l.lowY, at.z);
+                    s0.normal = Vec3(n.x, n.y, n.z);
+                }
+                steps.push_back(s0);
+            }
             steps.push_back(s2);
             steps.push_back(s3);
             steps.push_back(s4);
@@ -14675,8 +24951,22 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             Step s2 = {portal, CAIPathWaypoint::eInstructionWWJumpTo, true, true, l.normal};
             Step s3 = {l.exit, CAIPathWaypoint::eInstructionWallWalkTo, true, true, up};
             Step s4 = {node, CAIPathWaypoint::eInstructionMoveTo, false, false, up};
+            if (lowClimb && (g_nav.NodeHead(pathNodes[i]) < tallH || (kinds[i] == avp2bots::NAV_CLIMBDOWN && g_nav.NodeHead(i ? pathNodes[i - 1] : a) < tallH)))
+            {
+                // a ledge too low to stand on (bots.cfg crawlclimb): the Predalien stays crouched there
+                Step& low = kinds[i] == avp2bots::NAV_CLIMB ? s4 : s1;
+                low.instruction = CAIPathWaypoint::eInstructionWallWalkTo;
+                low.fixed = low.floor = true;
+                pathCrawls.push_back(low.pos);
+            }
             steps.push_back(s1);
             steps.push_back(s2);
+            if (l.across)
+            {
+                Step s0 = {Vec3(portal.x, l.lowY, portal.z), CAIPathWaypoint::eInstructionWallWalkTo, true, true, l.normal};
+                steps.push_back(s0);
+                s3.instruction = CAIPathWaypoint::eInstructionWWJumpTo;
+            }
             steps.push_back(s3);
             steps.push_back(s4);
             ++climbs;
@@ -14690,7 +24980,7 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             const avp2bots::NavLink& l = links[i];
             const Vec3 enter = l.hasEnds ? l.enter : Vec3(portal.x, prevFloor, portal.z);
             const Vec3 exit = l.hasEnds ? l.exit : node;
-            const float rise = exit.y > enter.y ? 16.0f : 0.0f;
+            const float rise = exit.y > enter.y ? LadderLift(exit, dims.y) : 0.0f;
             Step s1 = {enter, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
             Step s2 = {Vec3(portal.x, exit.y, portal.z), CAIPathWaypoint::eInstructionLadderTo, true, false, up};
             Step s3 = {Vec3(exit.x, exit.y + rise, exit.z), CAIPathWaypoint::eInstructionMoveTo, true, true, up};
@@ -14703,8 +24993,11 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             steps.push_back(s4);
             ++ladders;
         }
-        else if (crawl && i < links.size() && i < pathNodes.size() &&
-                 (links[i].head < tallH || g_nav.NodeHead(pathNodes[i]) < tallH))
+        else if ((!duck && crawlLink(i)) ||
+                 // it stands up one link past the low one, not under the lintel
+                 (!duck && !(i > 0 && duckLink(i - 1)) && g_cfg.crawlReach && i > 0 && kinds[i] == avp2bots::NAV_WALK &&
+                  (kinds[i - 1] == avp2bots::NAV_WALK || (g_cfg.lowJump && crawl && kinds[i - 1] == avp2bots::NAV_JUMP)) &&
+                  crawlLink(i - 1)))
         {
             // a passage lower than the bot: crouched (wall-walk on the floor, positions on the surface); the next
             // MoveTo stands it up again. A drop (evac_fury151's attacker platforms end under a low lintel): crouched to
@@ -14721,15 +25014,60 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
                 }
                 Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
                 Step s2 = {node, CAIPathWaypoint::eInstructionMoveTo, false, false, up};
+                if (g_cfg.crawlDrop && portal.y - node.y >= 40.0f)
+                {
+                    // (dm_bw.arenas 2216 1280 744, the landing 8 past the brim: a Predalien walked to it and back up there for 14 s)
+                    const float ox = node.x - portal.x, oz = node.z - portal.z, ol = sqrtf(ox * ox + oz * oz);
+                    s2.pos = DropLanding(portal, node, ol > 1.0f ? ox / ol : 0.0f, ol > 1.0f ? oz / ol : 0.0f,
+                                         g_cfg.landOpen ? max(dims.x, 35.0f) : dims.x, pAI->m_hObject);   // (35: a Predalien's crouched box)
+                    s2.fixed = true;
+                    pathDrops.push_back(std::make_pair(portal, s2.pos));
+                    pathDropsHigh.push_back(links[i].high ? 1 : 0);
+                }
                 steps.push_back(s1);
                 steps.push_back(s2);
             }
             else
             {
+                // Crouch before the lintel, not under it: the crouched box is a cube as wide as it is high (70, standing
+                // 48), and an alien that already stands against the lintel has no room to take it: it pushed on standing
+                // (infestation_morgana_evac's alien spawn room: 70 % of the Predaliens' ways out of it failed)
+                const bool wasLow = (i > 0 && crawlLink(i - 1)) ||
+                                    (g_cfg.crawlRoom && i == 0 && a >= 0 && 2.0f * dims.y < standH - 8.0f && pAI->GetUp().y > 0.9f &&
+                                     fabsf(p.y - dims.y - g_nav.Node(a).pos.y) < 24.0f);   // it crouches there already
+                if (g_cfg.crawlEarly && !wasLow && (i == 0 || kinds[i - 1] == avp2bots::NAV_WALK))
+                {
+                    const Vec3 prev = a >= 0 && i == 0 ? g_nav.Node(a).pos : i > 0 ? pts[2 * i - 1] : portal;
+                    const float dx = prev.x - portal.x, dz = prev.z - portal.z, dl = sqrtf(dx * dx + dz * dz);
+                    const float back = dl <= 1.0f ? 0.0f : g_cfg.crawlRoom ? CrawlBack(prev, dx / dl, dz / dl, dl, standH) : 60.0f;
+                    if (back > 0.0f)
+                    {
+                        const Vec3 at(portal.x + dx / dl * back, prev.y, portal.z + dz / dl * back);
+                        const int n = g_nav.Nearest(at);
+                        if (n >= 0 && fabsf(g_nav.Node(n).pos.y - prev.y) <= 24.0f && avp2bots::DistXZ(g_nav.Node(n).pos, at) <= 40.0f &&
+                            ClearLine(LTVector(prev.x, prev.y + 40.0f, prev.z), LTVector(at.x, at.y + 40.0f, at.z)))
+                        {
+                            const float bx = p.x - portal.x, bz = p.z - portal.z;
+                            if (i > 0 && !steps.empty())
+                                steps.pop_back();
+                            if (i > 0 || bx * bx + bz * bz < 56.0f * 56.0f)
+                            {
+                                Step s0 = {at, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
+                                steps.push_back(s0);
+                            }
+                            Step sc = {Vec3(at.x + (portal.x - at.x) * 0.2f, at.y, at.z + (portal.z - at.z) * 0.2f),
+                                       CAIPathWaypoint::eInstructionWallWalkTo, true, true, up};
+                            steps.push_back(sc);
+                            pathCrawls.push_back(sc.pos);
+                        }
+                    }
+                }
                 Step s1 = {portal, CAIPathWaypoint::eInstructionWallWalkTo, true, true, up};
                 Step s2 = {node, CAIPathWaypoint::eInstructionWallWalkTo, true, true, up};
                 steps.push_back(s1);
                 steps.push_back(s2);
+                pathCrawls.push_back(portal);
+                pathCrawls.push_back(node);
             }
             ++crawls;
         }
@@ -14758,7 +25096,14 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             }
             const Vec3 from = i > 0 ? pts[2 * i - 1] : Vec3(p.x, p.y - dims.y, p.z);
             float dx = node.x - from.x, dz = node.z - from.z;
-            const float dl = sqrtf(dx * dx + dz * dz);
+            float dl = sqrtf(dx * dx + dz * dz);
+            if (g_cfg.dropClear && dl <= 24.0f)
+            {
+                // it hangs on the brim over the landing: the way off is the drop's own (avp2world -152 839 40)
+                dx = node.x - portal.x;
+                dz = node.z - portal.z;
+                dl = sqrtf(dx * dx + dz * dz);
+            }
             if (!hdLand && dl > 1.0f)
             {
                 dx /= dl;
@@ -14768,9 +25113,12 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
                 // still on the floor below, and nothing between the landing and that point (a wall, a crate, the
                 // ground rising: the move would stick there)
                 if (n >= 0 && fabsf(g_nav.Node(n).pos.y - node.y) <= 24.0f && avp2bots::DistXZ(g_nav.Node(n).pos, past) <= 40.0f &&
-                    ClearLine(LTVector(node.x, node.y + 36.0f, node.z), LTVector(past.x, past.y + 36.0f, past.z)))
-                    land = past;
+                    ClearLine(LTVector(node.x, node.y + 36.0f, node.z), LTVector(past.x, past.y + 36.0f, past.z)) &&
+                    (!g_cfg.dropClear || portal.y - node.y < 40.0f || FallsTo(past, portal, dims.x, pAI->m_hObject)))
+                    land = g_cfg.lowLand && portal.y - node.y < 40.0f ? LowLanding(portal, node, past, dims.x, pAI->m_hObject) : past;
             }
+            if (!hdLand && land.x == node.x && land.z == node.z)
+                land = DropLanding(portal, node, dl > 1.0f ? dx : 0.0f, dl > 1.0f ? dz : 0.0f, dims.x, pAI->m_hObject);
             Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
             Step s2 = {land, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
             steps.push_back(s1);
@@ -14778,7 +25126,7 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             pathDrops.push_back(std::make_pair(portal, land));
             pathDropsHigh.push_back(links[i].high ? 1 : 0);
         }
-        else if (stancePhase >= 0.0f && kinds[i] == avp2bots::NAV_WALK && stanceArc + avp2bots::Dist(stancePrev, portal) < kStanceRange &&
+        else if (!duck && stancePhase >= 0.0f && kinds[i] == avp2bots::NAV_WALK && stanceArc + avp2bots::Dist(stancePrev, portal) < kStanceRange &&
                  fmodf(stancePhase + (stanceArc + avp2bots::Dist(stancePrev, portal)) / kStanceSpeed, kStancePeriod) <
                      kStanceCrouch * kStancePeriod)
         {
@@ -14791,8 +25139,9 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         }
         else
         {
-            Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, false, false, up};
-            Step s2 = {node, CAIPathWaypoint::eInstructionMoveTo, false, false, up};
+            const bool keep = links[i].brk >= 0;   // straight through the opening
+            Step s1 = {portal, CAIPathWaypoint::eInstructionMoveTo, keep, false, up};
+            Step s2 = {node, CAIPathWaypoint::eInstructionMoveTo, keep, false, up};
             steps.push_back(s1);
             steps.push_back(s2);
         }
@@ -14805,6 +25154,12 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         // to the floor in front of the wall, then the WallWalkTo of a climb, which ends the path (see below)
         Step s1 = {ambush->enter, CAIPathWaypoint::eInstructionMoveTo, true, false, up};
         steps.push_back(s1);
+        if (ambush->leap && g_cfg.ambushLeap)
+        {
+            // (bots.cfg ambushleap: a balcony with no wall under it: 97 of 366 ambushes that got there found none)
+            Step s0 = {Vec3(ambush->wall.x, ambush->lowY, ambush->wall.z), CAIPathWaypoint::eInstructionWWJumpTo, true, true, ambush->normal};
+            steps.push_back(s0);
+        }
     }
     if (pBias)
     {
@@ -14912,6 +25267,52 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         }
     }
 
+    if (climbOn)
+    {
+        const avp2bots::NavLink& l = *climbing;
+        const bool upward = l.kind == avp2bots::NAV_CLIMB;
+        std::vector<Step> on;
+        const Step wall = {upward ? l.portal : Vec3(l.portal.x, l.lowY, l.portal.z), CAIPathWaypoint::eInstructionWallWalkTo, true, true, l.normal};
+        const Step end = {l.exit, upward || l.across ? CAIPathWaypoint::eInstructionWWJumpTo : CAIPathWaypoint::eInstructionWallWalkTo, true, true, up};
+        const bool lowEnd = tallH > 0.0f && g_nav.NodeHead(l.to) < tallH;
+        const Step off = {g_nav.Node(l.to).pos, lowEnd ? CAIPathWaypoint::eInstructionWallWalkTo : CAIPathWaypoint::eInstructionMoveTo, true, lowEnd, up};
+        if (upward || l.across)
+            on.push_back(wall);
+        on.push_back(end);
+        on.push_back(off);
+        if (lowEnd)
+            pathCrawls.push_back(off.pos);
+        steps.insert(steps.begin(), on.begin(), on.end());
+        ++climbs;
+    }
+    else if (g_cfg.leapWall && climbBot && allowClimb && !links.empty() && links[0].hasEnds && links[0].kind == avp2bots::NAV_CLIMB &&
+             links[0].across && pAI->GetMovement()->GetMovementState() == CMS_SPECIAL && p.y > links[0].lowY - 64.0f &&
+             avp2bots::DistXZ(links[0].portal, Vec3(p.x, p.y, p.z)) < 64.0f)
+    {
+        // (bots.cfg leapwall: on its leap to this very wall: not once more, on up from there)
+        for (size_t i = 0; i < steps.size() && i < 4; ++i)
+            if (steps[i].instruction == CAIPathWaypoint::eInstructionWallWalkTo)
+            {
+                steps.erase(steps.begin(), steps.begin() + i);
+                break;
+            }
+    }
+    else if (g_cfg.climbKeep && climbBot && allowClimb && !links.empty() && links[0].hasEnds &&
+             (links[0].kind == avp2bots::NAV_CLIMB || links[0].kind == avp2bots::NAV_CLIMBDOWN) &&
+             (pAI->GetMovement()->GetMovementState() == CMS_WALLWALKING || pAI->GetMovement()->GetMovementState() == CMS_CRAWLING ||
+              // (fallen off for a moment: it takes hold again where it is)
+              (g_cfg.climbChase && !pAI->GetMovement()->IsStandingOn() && pAI->GetMovement()->GetMovementState() >= CMS_PRE_FALLING &&
+               pAI->GetMovement()->GetMovementState() <= CMS_WWALK_LAND)) &&
+             p.y > min(links[0].enter.y, links[0].exit.y) + 96.0f &&
+             (p.y < max(links[0].enter.y, links[0].exit.y) + 32.0f || (g_cfg.climbChase && climbing && SameWall(links[0], *climbing))) &&
+             avp2bots::DistXZ(links[0].portal, Vec3(p.x, p.y, p.z)) < 96.0f)
+        for (size_t i = 0; i < steps.size() && i < 4; ++i)
+            if (steps[i].instruction == CAIPathWaypoint::eInstructionWallWalkTo)
+            {
+                steps.erase(steps.begin(), steps.begin() + i);
+                break;
+            }
+
     // A bot on a ladder (the attack goal can stop it there; a path is recomputed mid-climb) got a path that began with a
     // MoveTo toward the floor waypoint nearest it, which does nothing on a ladder: it hung there until its stuck checks
     // gave up (dm_dropzone, dm_depot, dm_auriga: the same ladders in every mode in prod). It starts with a LadderTo of
@@ -14924,7 +25325,9 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         const char* how = "none";
         size_t own = (size_t)-1;
         for (size_t k = 0; k < ladderAt.size() && own == (size_t)-1; ++k)
-            if (ladderAt[k] <= 8 && avp2bots::DistXZ(ladderPortal[k], me) < 64.0f)
+            if (ladderAt[k] <= 8 && (avp2bots::DistXZ(ladderPortal[k], me) < 64.0f ||
+                                     (ladderAt[k] > 0 && ladderAt[k] + 1 < steps.size() &&
+                                      LeanDist(steps[ladderAt[k] - 1].pos, steps[ladderAt[k] + 1].pos, me) < 64.0f)))
                 own = ladderAt[k];
         if (own != (size_t)-1)
         {
@@ -14935,9 +25338,9 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         {
             const avp2bots::NavLink* on = 0;
             float bestD = 64.0f;
-            for (int n = 0; n < g_nav.NodeCount(); ++n)
+            for (size_t n = 0; n < g_nav.LadderNodes().size(); ++n)
             {
-                const std::vector<avp2bots::NavLink>& ls = g_nav.Node(n).links;
+                const std::vector<avp2bots::NavLink>& ls = g_nav.Node(g_nav.LadderNodes()[n]).links;
                 for (size_t k = 0; k < ls.size(); ++k)
                 {
                     const avp2bots::NavLink& l = ls[k];
@@ -14945,7 +25348,7 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
                         continue;
                     const float lo = l.enter.y < l.exit.y ? l.enter.y : l.exit.y;
                     const float hi = l.enter.y < l.exit.y ? l.exit.y : l.enter.y;
-                    const float d = avp2bots::DistXZ(l.portal, me);
+                    const float d = min(avp2bots::DistXZ(l.portal, me), LeanDist(l.enter, l.exit, me));
                     if (d < bestD && me.y >= lo - 32.0f && me.y <= hi + 32.0f)
                     {
                         bestD = d;
@@ -14956,8 +25359,9 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
             if (on)
             {
                 const Vec3 first = steps.empty() ? Vec3(vDest.x, vDest.y - dims.y, vDest.z) : steps[0].pos;
-                const Vec3 end = avp2bots::Dist(on->enter, first) <= avp2bots::Dist(on->exit, first) ? on->enter : on->exit;
-                const float rise = end.y > me.y ? 16.0f : 0.0f;
+                const Vec3 end = hatchSide >= 0 ? hatchEnd :
+                    avp2bots::Dist(on->enter, first) <= avp2bots::Dist(on->exit, first) ? on->enter : on->exit;
+                const float rise = end.y > me.y ? LadderLift(end, dims.y) : 0.0f;
                 Step s2 = {Vec3(on->portal.x, end.y, on->portal.z), CAIPathWaypoint::eInstructionLadderTo, true, false, up};
                 Step s3 = {Vec3(end.x, end.y + rise, end.z), CAIPathWaypoint::eInstructionMoveTo, true, true, up};
                 steps.insert(steps.begin(), s3);
@@ -14965,16 +25369,169 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
                 ++ladders;
                 how = end.y > me.y ? "up" : "down";
             }
+            else if (g_cfg.ladderLet && climbBot && !steps.empty())
+            {
+                // a ladder's volume outside the graph (a moat's side, a ladder without a landing the generator accepts) held the
+                // bot: a MoveTo or a jump does nothing on a ladder (dm_acid_dream 2280 -16 -4648: 62 paths in a row; observation
+                // -1457 256 232). A player climbs on to the ledge above, or lets go.
+                const Vec3 first = steps[0].pos;
+                IntersectQuery q;
+                IntersectInfo info;
+                q.m_From = LTVector(me.x, me.y + 8.0f, me.z);
+                q.m_To = LTVector(me.x, me.y - 320.0f, me.z);
+                q.m_Flags = IGNORE_NONSOLID | INTERSECT_OBJECTS;
+                if (first.y > me.y + 24.0f && first.y < me.y + 400.0f && avp2bots::DistXZ(first, me) < 72.0f)
+                {
+                    Step s2 = {Vec3(me.x, first.y, me.z), CAIPathWaypoint::eInstructionLadderTo, true, false, up};
+                    Step s3 = {Vec3(first.x, first.y + LadderLift(first, dims.y), first.z), CAIPathWaypoint::eInstructionMoveTo, true, true, up};
+                    steps[0] = s3;
+                    steps.insert(steps.begin(), s2);
+                    ++ladders;
+                    how = "on up";
+                }
+                else if (g_pLTServer->IntersectSegment(&q, &info))
+                {
+                    climbBot->ladderOff = g_pLTServer->GetTime() + 1.5f;
+                    how = "let go";
+                }
+            }
         }
         if (strcmp(how, "none") || g_cfg.debug)
             Log("LADDERRESUME ai=%s at %.0f %.0f %.0f: %s", ObjectLabel(pAI->m_hObject).c_str(), me.x, me.y, me.z, how);
     }
 
+    // the ways up and down a wall run where the wall-walk cube has room beside corners and rims (bots.cfg glideroom)
+    if (g_cfg.glideRoom && allowClimb)
+        for (size_t i = 0; i < steps.size() && i < 60; ++i)
+            if (fabsf(steps[i].normal.y) < 0.1f)
+            {
+                const Vec3 was = steps[i].pos;
+                steps[i].pos = GlideRoom(was, steps[i].normal, pAI->GetMovement()->GetDimsSetting(CM_DIMS_WALLWALK).y);
+                // and the walk to the foot of the wall ends in front of that place
+                if (i > 0 && steps[i - 1].instruction == CAIPathWaypoint::eInstructionMoveTo && steps[i].instruction == CAIPathWaypoint::eInstructionWallWalkTo &&
+                    fabsf(steps[i - 1].pos.x - was.x) * fabsf(steps[i].normal.z) + fabsf(steps[i - 1].pos.z - was.z) * fabsf(steps[i].normal.x) < 4.0f)
+                {
+                    steps[i - 1].pos.x += steps[i].pos.x - was.x;
+                    steps[i - 1].pos.z += steps[i].pos.z - was.z;
+                }
+            }
+
+    // The place in front of the wall where a climb begins is half a body from the wall; a ladder's plate on it took 4 of that, and the
+    // Alien ran against the plate without ever getting there (UMP3 9thcmd_evac_subway_beta, 9thcmd_evac_aquaducts): as far back as its
+    // body needs (bots.cfg footroom). The rays begin half a body behind the place: on evac_terraform_alphaclan it lay in the very plane of the
+    // ladder's front (2824 -608 -901), and a ray that begins on a face does not meet it
+    if (g_cfg.footRoom && allowClimb)
+        for (size_t i = 1, climb = 0; i < steps.size() && climb < 8; ++i)   // (not the first 60 steps only: an attacker's one path across the map)
+            if (steps[i].instruction == CAIPathWaypoint::eInstructionWallWalkTo && fabsf(steps[i].normal.y) < 0.1f &&
+                steps[i - 1].instruction == CAIPathWaypoint::eInstructionMoveTo && steps[i - 1].fixed)
+            {
+                ++climb;
+                Vec3& foot = steps[i - 1].pos;
+                const LTVector out(steps[i].normal.x, 0.0f, steps[i].normal.z);
+                float back = 0.0f;
+                for (int h = 0; h < 9; ++h)   // three heights, the middle and both sides (the plate may stand before one side only)
+                {
+                    const float side = (h / 3 - 1) * (dims.x - 1.0f);
+                    const LTVector at(foot.x + out.z * side + out.x * dims.x, foot.y + dims.y * (0.6f + 0.5f * (h % 3)),
+                                      foot.z - out.x * side + out.z * dims.x);
+                    IntersectQuery q;
+                    IntersectInfo info;
+                    q.m_From = at;
+                    q.m_To = at - out * (2.0f * dims.x + 1.0f);
+                    q.m_Flags = IGNORE_NONSOLID | INTERSECT_OBJECTS;
+                    q.m_FilterFn = LegRayFilter;
+                    q.m_pUserData = pAI->m_hObject;
+                    if (g_pLTServer->IntersectSegment(&q, &info))
+                        back = max(back, 2.0f * dims.x + 1.0f - (at - info.m_Point).Mag());
+                }
+                // (more than a few units: only where there is floor to stand on)
+                const LTVector to(foot.x + out.x * back, foot.y + 24.0f, foot.z + out.z * back);
+                if (back > 0.0f && back <= dims.x + 4.0f && (back <= 12.0f || RayHit(to, to - LTVector(0.0f, 48.0f, 0.0f), pAI->m_hObject)))
+                {
+                    foot.x += out.x * back;
+                    foot.z += out.z * back;
+                }
+            }
+
+    // A shaft's openings one above the other are waypoints, a climb from each to the next (navbuild's climbs are 800 high at most):
+    // up dm_loki_station's shaft an Alien glided into every opening and out again, and a chase's new path in the middle of such a
+    // glide let it fall to the foot. A player climbs on. The links stay as they are (what a stuck bot avoids goes by them).
+    // (bots.cfg climbmerge)
+    if (g_cfg.climbMerge && allowClimb)
+    {
+        const float cube = pAI->GetMovement()->GetDimsSetting(CM_DIMS_WALLWALK).y;
+        for (size_t i = 0; i + 2 < steps.size() && i < 60; ++i)
+        {
+            if (fabsf(steps[i].normal.y) > 0.1f)
+                continue;
+            const bool rise = steps[i].instruction == CAIPathWaypoint::eInstructionWallWalkTo;
+            if (rise && steps[i + 1].instruction != CAIPathWaypoint::eInstructionWWJumpTo)
+                continue;
+            // up: from the end of a climb (before the glide into the opening) to the end of the next; down: from the glide out on to
+            // the wall to the glide out of the next opening below
+            for (size_t j = i + 2; j < steps.size() && j <= i + 12; ++j)
+            {
+                const Step& s = steps[j];
+                if (s.instruction != CAIPathWaypoint::eInstructionMoveTo && s.instruction != CAIPathWaypoint::eInstructionWallWalkTo &&
+                    s.instruction != CAIPathWaypoint::eInstructionWWJumpTo)
+                    break;
+                const bool wall = fabsf(s.normal.y) < 0.1f && avp2bots::DistXZ(s.pos, steps[i].pos) < 24.0f &&
+                                  s.normal.x * steps[i].normal.x + s.normal.z * steps[i].normal.z > 0.95f;
+                if (wall && s.instruction == steps[i].instruction && (rise ? s.pos.y > steps[i].pos.y + 40.0f : s.pos.y < steps[i].pos.y - 40.0f))
+                {
+                    if (WallGoesOn(steps[i].pos, s.pos, s.normal, cube))
+                    {
+                        // (down: its first glide stays, the next step is the one after the lower opening's glide)
+                        steps.erase(steps.begin() + i + (rise ? 0 : 1), steps.begin() + j + (rise ? 0 : 1));
+                        ++g_climbMerges;
+                        --i;    // (and the next after it)
+                    }
+                    break;
+                }
+                // in between: the opening and the few steps in it
+                if (!wall && avp2bots::Dist(s.pos, steps[i + 1].pos) > 160.0f)
+                    break;
+            }
+        }
+    }
+
+    if (g_cfg.crawlSide && !pathCrawls.empty())
+    {
+        const float cube = pAI->GetMovement()->GetDimsSetting(CM_DIMS_WALLWALK).y;
+        for (size_t i = 0; i < steps.size() && i < 60; ++i)
+            if (steps[i].instruction == CAIPathWaypoint::eInstructionWallWalkTo && steps[i].normal.y > 0.9f)
+                for (size_t k = 0; k < pathCrawls.size(); ++k)
+                    if (avp2bots::Dist(steps[i].pos, pathCrawls[k]) < 1.0f)
+                    {
+                        steps[i].pos = pathCrawls[k] = CrawlSpot(steps[i].pos, cube);
+                        break;
+                    }
+    }
+
     // drop plain steering points that barely change direction (keeps the AI from stuttering every 32 units)
     std::vector<Step> simple;
     Vec3 prev(p.x, p.y - dims.y, p.z);
+    const auto crawled = [&](const Step& s) {
+        if (s.instruction == CAIPathWaypoint::eInstructionWallWalkTo && s.normal.y > 0.9f)
+            for (size_t k = 0; k < pathCrawls.size(); ++k)
+                if (avp2bots::Dist(s.pos, pathCrawls[k]) < 1.0f)
+                    return true;
+        return false;
+    };
     for (size_t i = 0; i < steps.size(); ++i)
     {
+        // a crouched way straight on: one step (each one ended with a stop, and the Predalien got up in between: 32 to 48 units a
+        // step, about 45 units/s through pitchblack's 1100-unit start hall)
+        if (g_cfg.crawlMerge && i + 1 < steps.size() && !simple.empty() && crawled(simple.back()) && crawled(steps[i]) && crawled(steps[i + 1]))
+        {
+            const Vec3& cur = steps[i].pos;
+            const Vec3& nxt = steps[i + 1].pos;
+            const float ax = cur.x - prev.x, az = cur.z - prev.z, bx = nxt.x - cur.x, bz = nxt.z - cur.z;
+            const float la = sqrtf(ax * ax + az * az), lb = sqrtf(bx * bx + bz * bz);
+            if (la < 1.0f || lb < 1.0f || ((ax * bx + az * bz) / (la * lb) > 0.995f && fabsf(cur.y - prev.y) < 8.0f &&
+                                           fabsf(nxt.y - cur.y) < 8.0f && avp2bots::Dist(prev, nxt) < 512.0f))
+                continue;
+        }
         if (!steps[i].fixed && i + 1 < steps.size() && !simple.empty())
         {
             const Vec3& cur = steps[i].pos;
@@ -14991,6 +25548,19 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
         prev = steps[i].pos;
     }
 
+    // Out of a liquid that hurts by the straight way: past the points in the open pool it could swim by (one that its body is kept a
+    // few units from, beside a wall, held it for 7 s: every new path began there again)
+    if (wetNode >= 0 && a == wetNode)
+    {
+        size_t skip = 0;
+        while (skip + 1 < simple.size() && skip < 16 && simple[skip].instruction == CAIPathWaypoint::eInstructionMoveTo &&
+               simple[skip + 1].instruction == CAIPathWaypoint::eInstructionMoveTo && fabsf(simple[skip + 1].pos.y - g_nav.Node(a).pos.y) < 8.0f &&
+               avp2bots::DistXZ(Vec3(p.x, p.y, p.z), simple[skip + 1].pos) < 1000.0f &&
+               !BodyBlocked(pAI, p, LTVector(simple[skip + 1].pos.x, p.y, simple[skip + 1].pos.z), 1000.0f))
+            ++skip;
+        simple.erase(simple.begin(), simple.begin() + skip);
+    }
+
     // A path is recomputed often while chasing (about every 0.6 s): its first steering points may already be
     // behind the bot, which then turned back and forth around the same waypoint. Skip a leading plain step when
     // the bot is no farther from the step after it than the step itself is (special steps are kept).
@@ -15001,7 +25571,26 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
                simple[skip].instruction == CAIPathWaypoint::eInstructionMoveTo &&
                fabsf(simple[skip].pos.y - me.y) < 32.0f &&
                avp2bots::DistXZ(me, simple[skip + 1].pos) <= avp2bots::DistXZ(simple[skip].pos, simple[skip + 1].pos) + 8.0f)
+        {
+            // bots.cfg skipclear: a wall's corner between the bot, beside its path after a fight, and the next step: back to the
+            // way between the two at the nearest place (and a bit further on), or to the step itself
+            const Vec3 s0 = simple[skip].pos, s1 = simple[skip + 1].pos;
+            if (g_cfg.skipClear && pAI->GetUp().y > 0.9f && BodyBlocked(pAI, p, LTVector(s1.x, s1.y + dims.y, s1.z), 600.0f))
+            {
+                const float ex = s1.x - s0.x, ez = s1.z - s0.z, l = sqrtf(ex * ex + ez * ez);
+                float t = l > 1.0f ? ((me.x - s0.x) * ex + (me.z - s0.z) * ez) / l + 32.0f : 0.0f;
+                if (t > 0.0f && t < l)
+                {
+                    t /= l;
+                    const Vec3 q(s0.x + ex * t, s0.y + (s1.y - s0.y) * t, s0.z + ez * t);
+                    if (!BodyBlocked(pAI, p, LTVector(q.x, q.y + dims.y, q.z), 600.0f))
+                        simple[skip].pos = q;
+                }
+                ++g_skipKept;
+                break;
+            }
             ++skip;
+        }
         if (skip)
             simple.erase(simple.begin(), simple.begin() + skip);
     }
@@ -15009,11 +25598,34 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     if (Bot* db = FindBot(pAI->m_hObject))
     {
         db->drops = pathDrops;
+        db->dropsBack.assign(pathDrops.size(), 0);
+        for (size_t i = 0; i < pathDrops.size(); ++i)
+            for (size_t k = 0; k + 1 < simple.size(); ++k)
+                if (avp2bots::Dist(simple[k].pos, pathDrops[i].second) < 1.0f)
+                {
+                    db->dropsBack[i] = g_cfg.dropTurn && DropBack(pathDrops[i].first, pathDrops[i].second, simple[k + 1].pos, pAI->m_hObject);
+                    break;
+                }
+        db->dtDrop = -1;
+        db->crawlSteps = pathCrawls;
+        db->lowLegs = pathLow;
+        for (size_t i = 0; i < links.size(); ++i)
+            if (links[i].low > 0.0f)
+            {
+                ++g_lowPaths;
+                break;
+            }
         db->dropsHigh = pathDropsHigh;
         db->dropWatch = -1;
         db->springs = pathSprings;
+        db->liftStops = pathLifts;
+        db->breakLegs = pathBreaks;
+        if (!pathBreaks.empty())
+            ++g_brkPaths;
         db->spWatch = -1;
+        db->swimOuts = pathSwimOuts;
         db->pathNodes = pathNodes;
+        db->pathStart = a;
     }
     pPath->ClearWaypoints();
     // AddWaypoint pushes to the front: add the destination first, then the steps backwards
@@ -15028,7 +25640,47 @@ LTBOOL BotMgr_FindPath(CAI* pAI, const LTVector& vDest, CAIPath* pPath)
     else
     {
         CAIPathWaypoint last(CAINode::kInvalidID, CAIPathWaypoint::eInstructionMoveTo);
-        last.SetArgumentPosition(vDest);
+        if (hatchOff && a >= 0)
+            last.SetArgumentPosition(LTVector(g_nav.Node(a).pos.x, g_nav.Node(a).pos.y + dims.y, g_nav.Node(a).pos.z));
+        else if (cabinEnd && !simple.empty())
+            last.SetArgumentPosition(LTVector(simple.back().pos.x, simple.back().pos.y + dims.y, simple.back().pos.z));
+        else
+        {
+            // The Investigate goal walks to the very place it heard something at, a hungry Alien to the middle of a body, and that may be nearer
+            // to a wall than its own body can get: it is there within one unit only, so two Marines pushed against that wall for 13 s
+            // (evac_terraform_alphaclan). As far as the body gets on the last leg (bots.cfg endroom).
+            LTVector end = vDest;
+            const Bot* eb = g_cfg.endRoom && b >= 0 ? FindBot(pAI->m_hObject) : 0;
+            if (eb && (eb->feedBody.GetHOBJECT() || std::string(pAI->GetCurrentSlotName()) == "Investigate"))
+            {
+                const LTVector from(g_nav.Node(b).pos.x, g_nav.Node(b).pos.y + dims.y, g_nav.Node(b).pos.z);
+                LTVector dir = vDest - from;
+                dir.y = 0.0f;
+                const float len = dir.Mag();
+                if (len > 1.0f)
+                {
+                    dir /= len;
+                    const LTVector side(dir.z, 0.0f, -dir.x);
+                    float room = len;
+                    g_rayNoDoors = true;
+                    for (int s = 0; s < 6; ++s)
+                    {
+                        const LTVector at = from + side * ((s % 3 - 1) * (dims.x - 1.0f)) + LTVector(0.0f, s < 3 ? 0.0f : 30.0f - dims.y, 0.0f);
+                        LTVector hit;
+                        if (RayHit(at, at + dir * (len + dims.x + 1.0f), pAI->m_hObject, &hit))
+                            room = min(room, (hit - at).Mag() - dims.x - 1.0f);
+                    }
+                    g_rayNoDoors = false;
+                    if (room < len)
+                    {
+                        end = from + dir * max(room, 0.0f);
+                        if (g_cfg.debug)
+                            Log("ENDROOM %s ends %.0f before %.0f %.0f %.0f", ObjectLabel(pAI->m_hObject).c_str(), len - max(room, 0.0f), vDest.x, vDest.y, vDest.z);
+                    }
+                }
+            }
+            last.SetArgumentPosition(end);
+        }
         pPath->AddWaypoint(last);
     }
     for (int i = (int)simple.size() - 1; i >= 0; --i)
@@ -15165,14 +25817,15 @@ bool BotMgr_Command(const char* text, char* reply, int replySize)
 
     const bool known = !_stricmp(cmd, "addbot") || !_stricmp(cmd, "removebot") || !_stricmp(cmd, "kickbot") ||
                        !_stricmp(cmd, "bots") || !_stricmp(cmd, "botlist") || !_stricmp(cmd, "botcount") ||
-                       !_stricmp(cmd, "botreload") || !_stricmp(cmd, "bothelp") || !_stricmp(cmd, "botfill");
+                       !_stricmp(cmd, "botreload") || !_stricmp(cmd, "botlearnblock") || !_stricmp(cmd, "bothelp") || !_stricmp(cmd, "botfill");
     if (!known)
         return false;
 
     if (!_stricmp(cmd, "bothelp"))
     {
         Reply(reply, replySize, "bots: addbot [marine|alien|predator|corporate] [class] | removebot [name|species|all] | "
-                                "bots | botcount <marines> <aliens> <predators> [corporates] | botfill <players> | botreload");
+                                "bots | botcount <marines> <aliens> <predators> [corporates] | botfill <players> | botreload | "
+                                "botlearnblock <x> <y> <z> (test: takes a spot out of the graph)");
         return true;
     }
     if (!g_navLoaded)
@@ -15270,6 +25923,7 @@ bool BotMgr_Command(const char* text, char* reply, int replySize)
         }
         int n = atoi(argv[1]);
         g_cfg.fill = n < 0 ? 0 : (n > 16 ? 16 : n);
+        g_cfg.bigMapFill = 0;   // the number the admin typed holds on a large map too
         g_lastHumans = -1;
         if (g_cfg.fill > 0)
             ApplyFill();
@@ -15301,10 +25955,29 @@ bool BotMgr_Command(const char* text, char* reply, int replySize)
         return true;
     }
 
+    if (!_stricmp(cmd, "botlearnblock"))
+    {
+        // test aid: what LEARNBLOCK does when two bots got stuck with their feet at x y z
+        if (argc < 4)
+        {
+            Reply(reply, replySize, "bots: botlearnblock <x> <y> <z>");
+            return true;
+        }
+        const Vec3 c((float)atof(argv[1]), (float)atof(argv[2]), (float)atof(argv[3]));
+        int n = 0, links = 0;
+        const std::string cut = LearnBlock(Vec3(c.x - 48.0f, c.y - 48.0f, c.z - 48.0f), Vec3(c.x + 48.0f, c.y + 48.0f, c.z + 48.0f), &n, &links);
+        g_pathFails.clear();
+        if (cut.empty())
+            Reply(reply, replySize, "blocked: %d waypoints, %d links", n, links);
+        else
+            Reply(reply, replySize, "kept open: it would cut %s", cut.c_str());
+        return true;
+    }
     if (!_stricmp(cmd, "botreload"))
     {
         LoadConfig();
         g_nav.UseLadders(g_cfg.ladders);
+        g_nav.SetSwim(g_cfg.swim);
         NestedCreateFixUpkeep(); // the engine fixes switch at once too (a console command never runs inside a creation)
         EmptySoundsFixUpkeep();
         g_lastHumans = -1;

@@ -99,4 +99,65 @@
 | reachlevel, reachlevel2, reachlevel3 | AIStrategyMove.cpp | The move strategy counted a point reached from the AI's own height, and the path smoothing skipped every point on the AI's line seen from above: made for the AI's single-level volumes. A bot's point more than 48 units above it is reached only once it is up there. `reachlevel`. |
 | popwalk | AIActionMoveTo.cpp | A move action started within the character's AIPopDist of its point (24 for humans, synthetics and Predators) moves the AI there with MoveObject and is done at once, while the move strategy counts the point reached only within 1 unit of it: a step that stops the pop short (MoveObject does not step up) left the AI popping again at every update until its goal changed. For a bot (BotMgr_PopShort, bots.cfg `popwalk`) a pop that stopped short goes on as an ordinary move. |
 | approachrepath, approachrepathlast | AIStrategyApproachTarget.cpp | The Attack goal's approach kept its path until its repath timer or the path's end: a bot that cannot pass a link leaves it now in a fight too. `stuckpush`. |
+| firstworldinc, firstworld | MultiplayerMgr.cpp | Stock race: the server program loads the first world on its window thread without the engine lock its update thread uses (crash or hang at start). `FirstWorldLock` (bots/FirstWorld.cpp) finds that lock and holds it during the load; not found or busy, it loads as before and says so in `avp2bots_crash.txt`. |
+| weapontable, weapontableinc | AIButeMgr.h | AIs keep pointers into the weapon table, and `addweapon` made the `std::vector` move: a map's own AIs, there before the bots' weapons, then crashed the server. A `std::deque` never moves its entries. |
+| turretloop | Turret.cpp | Stock bug: a turret marked `NeverDestroy` whose gun is shot off damaged itself without end in one tick, and the server froze. It no longer damages itself. |
+| currentonce | Shared/CharacterMovement.cpp | An AI's movement is updated twice a tick, so a volume's Current pushed a bot twice as hard as a player (`BotMgr_CurrentOnce`). |
+| turnsback | AIStrategyMove.cpp | Path smoothing keeps a point where the path turns back to another level (`BotMgr_TurnsBack`): it skipped it because the three points are on one line seen from above, and the bot pushed against the wall upstairs. Adds to the line of `reachlevel3`, so it must come after it. |
+| crawlreach, crawlreach2 | AIStrategyMove.cpp | A Predalien's crouched steps are wall-walk steps, which the move strategy counted reached 105 units before their end: it stood up under the lintel. They end where they lead (`BotMgr_CrawlStep`). `crawlreach`. |
+| botcrouchlock, botcrouchset | AI.h, Shared/CharacterAnimation.cpp | A bot held crouched in a low passage (`BotCrouchLock`). The AI's animation styles of people and Predators have no crouched walk: with no tracker set the bot stood still, so it takes the players' set for its weapon (`BotMgr_CrouchSet`). `lowways`. |
+| lifthold | AIStrategyMove.cpp | `UpdateMoveTo`: a bot whose path takes a lift waits beside it, stands still on it and walks off at the other level (`BotMgr_LiftHold`). `lifts`, `liftcabin`. |
+| liftflags | Door.h | `BotStateFlags()` accessor: a lift's door flags. `lifts`. |
+| ladderfloor | AIActionMoveTo.cpp | `AIActionLadderTo::Update`, multiplayer: going down onto a slope, the box rests on the slope's high side above the target and the action never ended. Standing on something within 40 units of the target is down enough. |
+| ladderhold | AIActionMoveTo.cpp | `AIActionLadderTo::Update` asks `BotMgr_LadderHold` each frame: wait under a hatch, jump onto a ladder that starts above the floor, let go of its lower end, or end a climb that does not move any more. `ladderhatch`, `ladderjump`, `ladderstand`. |
+| ladderslide | AIActionMoveTo.cpp | The way to a ladder's spot goes round a corner of its frame: after 0.4 s without moving, one axis at a time (`BotMgr_LadderSlide`). `ladderslide`. |
+| doorcrush | Destructible.cpp | A bot takes no damage from a hinged door that swings into it (`BotMgr_DoorCrushIgnored`). Must come after `dmglog`. `doorcrush`. |
+| taskfriend | HackableLock.h, HackableWorldmodel.h, Trigger.h | Friend access for the Evac objectives: how many hits a lock still takes, whether a trigger is locked. `evactask`. |
+| botfirereact, botfullyaimed | AI.cpp, AI.h | A bot that still reacts to a new target holds its weapon on it instead of firing (`BotMgr_FireAction`); accessor for whether the AI's aim has arrived, from where the time counts. `firereact`. |
+| cloakcost1, cloakcost2, cloakcost3, cloakcost4 | Character.cpp | The energy to switch the cloak on, times `cloakcost`, for players and bots. |
+| discfreeinit, discfreevar | PredDisk.h | A disc's own speed factor (1 for a locked one). |
+| discfree, discfreecap | PredDisk.cpp | A disc thrown without a lock flies at its speed times `discspeedfree`, its speed limit too; as soon as it homes on something, its owner included, it has the game's speed. |
+| discleadinc, disclead | AIUtils.cpp | The bots' lead with the disc uses the same speed. `discspeedfree`. |
+| pointheld | AIStrategyMove.cpp | A path point counts as reached within 1 unit. A bot that the width of its body keeps a few units away pushed there for good (`BotMgr_PointHeld`). `pointheld`. |
+| propgo | ObstacleMgr.cpp | A bot with no way round a prop or a player stood still for good. Like other AIs it goes on after half a second (`BotMgr_PropGo`). `propgo`. |
+| laddereps2 | AIActionMoveTo.cpp | The 12 units of `ladderepsilon` become less under a low top (`BotMgr_LadderEps`), where a body 12 units too high hung under the lintel for good. A hook of its own: source trees that had the hooks before keep the text of `ladderepsilon`. |
+| ladderslant | AIActionMoveTo.cpp | A ladder that leans along a steep stair is climbed along its slope, not upright over its foot (`BotMgr_LadderSlant`). `ladderslant`. |
+| floorsnap | Shared/CharacterMovement.cpp | An AI whose body changes its size is put on the floor below it, however far that is. Not a bot on a wall or in the air (`BotMgr_FloorSnap`). `floorsnap`. |
+| wallhold | Shared/CharacterMovement.cpp | A wall walker lets go after 0.2 s of updates without the wall under it. A player's wall is looked for every frame, a bot's twice in one moment every 0.12 s: now every frame too (`BotMgr_WallHeld`). `wallhold`. |
+| wallplain | Shared/CharacterMovement.cpp | A bot that the engine turned to a ladder's volume goes on along its wall for a moment without the engine's turning (`BotMgr_WallPlain`). `wallturn`, `wallguard`. |
+| alienladder | Shared/CharacterMovement.cpp | A ladder's volume does not take hold of an Alien bot (`BotMgr_NoLadder`). `alienladder`. |
+| jumpstop, clipstop | AI.cpp | A bot's jump or climb glide ended with the speed of its last step (550 to 3000 units a second measured): it flew on, off the ledge or wall it had reached. It now ends without speed (`BotMgr_GlideStop`). `glidestop`. |
+| glidedims | AI.cpp | A climb glide gave the body the wall walker's size only at its end, which pushed a bot off the wall. Now from the start (`BotMgr_GlideDims`). `glidestop`. |
+| clipwet | AI.cpp | Whether a glide out of the water ends in water was read one frame too early (`BotMgr_ClipWet`). `clipwet`. |
+| botkillgone | Destructible.cpp | A player killed by the shot or the fire of a bot that is dead itself is that bot's kill, not a suicide (`BotMgr_PlayerKilledByGone`). `ghostkills`. |
+| shotowner, shotownerinit, shotownerset, shotownerforced, shotownerhit, shotownerblast, shotownerdisc | Projectile.h, Projectile.cpp, PredDisk.cpp | A projectile remembers the bot that fired it (`BotMgr_OwnerId`), also when that bot is dead or has respawned before it hits (`BotShotOwner`). `ghostkills`. |
+| npckeepattach | Character.cpp | Stock bug in multiplayer: an AI of the map that changes its character (a chestburster that grows, a `CHARACTER` trigger) lost the attachments its weapon pointers lead to, and the server crashed. It keeps them, as in single player. |
+| volplayers | VolumeBrush.cpp | Lava, electric fences and killing floors marked `DamagePlayersOnly` hurt a bot as they hurt a player (`BotMgr_VolumeHurts`). `volumehurt`. |
+| pushopening, pushclosing, pushrotate | RotatingDoor.cpp, KeyFramer.cpp | Engine fault: while a world model turns, the engine walks an object list that a pushed character's weapon can leave. The server crashed or hung. `PushGuard_Before` (bots/PushGuard.cpp) puts the lists in a safe order before each turn. `pushguard`. |
+| lowjump, lowjump2 | AIActionMisc.cpp | A Predalien bot jumps crouched onto a ledge too low for it to stand on, as a player with the crouch key down (`BotMgr_LowJump`). `lowjump`. |
+| glidehold, glidehold2 | AIActionMisc.cpp | A bot's leap onto a wall keeps the wall-walk key down, so that it holds on where the leap ends (`BotMgr_GlideHold`). `glidehold`. |
+| botmeleestale | AIActionMisc.cpp | A claw, spear or blade action whose target is gone ends (`BotMgr_MeleeStale`). It went on until its animation ended, and the bot stood still. `meleestale`. |
+| bottouch | Trigger.cpp | A trigger that only players may set off also takes a bot when it opens a door the graph goes through, or teleports (`BotMgr_MayTouchTrigger`). |
+| ignorevolumes, ignorevolumesadd | AIVolumeMgr.cpp | A multiplayer map with a bot graph does not load AIVolumes left over from a single-player map: with any of them the AI's own path search ran instead of the graph. |
+| botfacemove, botfacemoveinc | AIActionMoveTo.cpp | A path move turned the whole body along the path; a player looks at his enemy as he walks to it. `facemove`. |
+| botmovedest | AIStrategyMove.h | The point the move strategy steers to, for the debug log. |
+| animwait | Shared/CharacterAnimation.h | A new tracker set waits for the old one's animation to break or end; some never do, and the bot stood in place. `animwait`. |
+| animlayerleak | Shared/CharacterAnimation.cpp | Stock leak: every destroyed character left its 3 or 4 animation layers on the heap. |
+| botanimsub, botanimsubinc | Shared/CharacterAnimation.cpp | A bot without the animation asked for plays the same weapon's nearest one, not the last weapon's. `animfix`. |
+| botkeeppose | AI.cpp | A bot keeps its weapon pose through a weapon switch. `keeppose`. |
+| hearbreak | DestructibleModel.cpp | Bots hear a window or prop break. `hearbreak`. |
+| botspawnwatch | AISenseSee.cpp | A bot's sight passes over a spawn-protected player or bot. `spawnwatch`. |
+| botmeleeenter, botmeleeexit | AIAttack.cpp | A Predator bot runs up to a target lying in a net with its blade, and stays on it (`BotMgr_MeleeDistSqr`). `netplay`. |
+| botprojrange | AI.cpp | A bot's net and remote bombs are used beyond their barrel's Range of 300 (`BotMgr_ProjRangeSqr`). |
+| ladderfire | AIActionMoveTo.cpp | A bot shoots from a ladder. `ladderfire`. |
+| clipzero, jumpzero, jumpzerorot | AI.cpp | A climb or jump glide that ends where it starts divided 0 by 0: position and rotation were not numbers for a frame. |
+| botpickup | PickupObject.cpp | Marine bots take the health and armour pickups meant for players only (`BotMgr_CanTakePickup`). |
+| bothurt | AICombatGoal.cpp | A bot turns on the enemy that is hurting it. `hurtswitch`. |
+| bothurtbreak | AI.cpp | ... also in the middle of a move or a burst. `hurtbreak`. |
+| botnofear | AI.cpp | No single-player "fear" that drops the aim after a hard hit. `nofear`. |
+| discdodge | PredDisk.cpp | Bots that see a disc coming may jump aside. `discdodge`. |
+| botemp, botempupd | AI.cpp | An EMP keeps a Predator bot from moving, not from turning and firing, as a player. `stunfire`. |
+| botrootmove, botrootmoveemp | AI.cpp | A move under way when a stun begins is ended. |
+| botrooted, botrootedscope | AIAttack.cpp | A stunned bot fights from where it stands. |
+| botsfx | Character.h | A bot's scoreboard row id as its client id: its name under the crosshair, its team for the Smart Gun. `nametags`. |
 | (manual commit) | Destructible.cpp | Fix a `GetCanBeOnFire(-1)` out-of-bounds read (random crash at level load). |

@@ -35,9 +35,11 @@ def surf_category(flags: int) -> str:
         return "sky"
     if not flags & dat70.SURF_SOLID:
         return "nonsolid"
+    # (_nowallwalk: Aliens cannot climb it; CharacterMovement.cpp refuses SURF_NOWALLWALK polygons)
+    slick = "_nowallwalk" if flags & dat70.SURF_NOWALLWALK else ""
     if flags & dat70.SURF_INVISIBLE:
-        return "invisible_solid"
-    return "solid"
+        return "invisible_solid" + slick
+    return "solid" + slick
 
 
 # ------------------------------------------------------------------ OBJ ------
@@ -51,6 +53,11 @@ d 0.6
 newmtl sky
 Kd 0.45 0.65 0.95
 d 0.3
+newmtl solid_nowallwalk
+Kd 0.60 0.45 0.45
+newmtl invisible_solid_nowallwalk
+Kd 0.9 0.2 0.5
+d 0.4
 newmtl nonsolid
 Kd 0.30 0.85 0.45
 d 0.4
